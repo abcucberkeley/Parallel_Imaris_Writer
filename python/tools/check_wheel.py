@@ -13,12 +13,16 @@ build_manylinux_wheels.sh as well. Checked for each wheel, by its platform tag:
       libcppTiff.dll, libcppZarr.dll, libgomp-1.dll or libwinpthread-1.dll: cpp-tiff's and
       cpp-zarr's wheels ship DLLs of those names, and Windows takes an already loaded DLL of the
       same name for the one a library asks for;
+  * the license files: the wheel's .dist-info/licenses/ holds exactly the files setup.py lists
+    (license_files: LICENSE, THIRD_PARTY_NOTICES.md and licenses/), each the same as this folder's
+    (python/, whose copies the Tests workflow compares with the repository's);
   * no file of the wheel, binary or text (such as delvewheel's DELVEWHEEL record), holds a --forbid
     text, such as the folder the wheel was built in or the home folder: searched as given, on
     Windows also with / and \\ swapped, and with every backslash doubled (as a Python repr writes it).
 Exits with status 1 when a check fails. Only the standard library is needed.
 """
 import argparse
+import os
 import re
 import sys
 import zipfile
@@ -35,6 +39,16 @@ WINDOWS_ONLY = [('libwinpthread', r'libwinpthread-1-[0-9a-f]+\.dll$')]
 # DLL names cpp-tiff's and cpp-zarr's Windows wheels use (compared in lower case)
 TAKEN_DLL_NAMES = {'libcpptiff.dll', 'libcppzarr.dll', 'libgomp-1.dll', 'libwinpthread-1.dll'}
 BINARY_MAGIC = (b'\x7fELF', b'MZ', b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe')
+# The folder setup.py is in (python/), which holds the license files the wheels carry
+PACKAGE_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir))
+
+
+def license_files():
+    # setup.py's license_files, as paths relative to PACKAGE_DIR with '/' (as the wheel names them)
+    files = ['LICENSE', 'THIRD_PARTY_NOTICES.md']
+    for folder, _, names in os.walk(os.path.join(PACKAGE_DIR, 'licenses')):
+        files += [os.path.relpath(os.path.join(folder, n), PACKAGE_DIR).replace(os.sep, '/') for n in names]
+    return sorted(files)
 
 
 def platform_of(wheel):
@@ -84,6 +98,24 @@ def check(path, forbid):
             print('ok    console script parallelimariswriter')
         else:
             errors.append(f'{path}: no console script parallelimariswriter in the entry points')
+        # The license files, in <name>-<version>.dist-info/licenses/
+        prefix = re.compile(r'^[^/]+\.dist-info/licenses/')
+        held = sorted(prefix.sub('', n) for n in names if prefix.match(n) and not n.endswith('/'))
+        want = license_files()
+        if held != want:
+            errors.append(f'{path}: .dist-info/licenses/ holds {len(held)} files, expected {len(want)}: missing '
+                          f'{sorted(set(want) - set(held))}, not expected {sorted(set(held) - set(want))}')
+        differ = []
+        for n in names:
+            if prefix.match(n) and prefix.sub('', n) in want:
+                with open(os.path.join(PACKAGE_DIR, *prefix.sub('', n).split('/')), 'rb') as f:
+                    if z.read(n) != f.read():
+                        differ.append(n)
+        if differ:
+            errors.append(f'{path}: license files that differ from {PACKAGE_DIR}\'s: {differ}')
+        elif held == want:
+            print(f'ok    license files: {len(held)} in .dist-info/licenses/ (LICENSE, THIRD_PARTY_NOTICES.md, '
+                  'licenses/), the same as this folder\'s')
         if system == 'windows':
             taken = [n for n in names if n.rsplit('/', 1)[-1].lower() in TAKEN_DLL_NAMES]
             if taken:

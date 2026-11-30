@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.18)
 
 project(
   parallel-imaris-writer
-  VERSION 1.1.0
+  VERSION 1.2.0
   LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 11)
@@ -578,9 +578,11 @@ endif()
 
 set(RUNTIME_PERMS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 
-# The release folder, the flat folder that is shipped:  <build>/Parallel_Imaris_Writer/
+# The release folder, the folder that is shipped:  <build>/Parallel_Imaris_Writer/
 #   parallelimariswriter  libcppTiff.so  libcppZarr.so  libgomp.so.1     (macOS: .dylib; Windows: .exe,
 #   .dll and no libgomp)
+#   LICENSE  THIRD_PARTY_NOTICES.md  licenses/...                         (the license files, as in the
+#   repository: this project's and those of the works the binaries contain or ship with)
 # assembled by every build (target `release`, part of the default build) from fresh copies of the
 # build tree's files whenever one of them changed: the RPATH of each binary is exactly $ORIGIN
 # (@loader_path on macOS), on macOS they load the bundled libgomp, and in a Release (or MinSizeRel)
@@ -593,16 +595,23 @@ set(RELEASE_STRIP "")
 if(CMAKE_STRIP AND NOT PIW_SANITIZE AND NOT CMAKE_BUILD_TYPE MATCHES "^(Debug|RelWithDebInfo)$")
     set(RELEASE_STRIP "${CMAKE_STRIP}")
 endif()
+# (the license files: their names relative to the source folder, as the release folder has them)
+file(GLOB_RECURSE PIW_LICENSE_FILES LIST_DIRECTORIES false CONFIGURE_DEPENDS
+     RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/licenses/*")
+list(SORT PIW_LICENSE_FILES)
+set(PIW_DOCUMENTS LICENSE THIRD_PARTY_NOTICES.md ${PIW_LICENSE_FILES})
+list(TRANSFORM PIW_DOCUMENTS PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/" OUTPUT_VARIABLE PIW_DOCUMENT_PATHS)
 set(RELEASE_ARGS
     -DPLATFORM=${CMAKE_SYSTEM_NAME} -DRELEASE_DIR=${RELEASE_DIR}
     -DEXECUTABLE=$<TARGET_FILE:parallelimariswriter>
     "-DLIBRARIES=$<TARGET_FILE:cppTiff_shared>|$<TARGET_FILE:cppZarr_shared>"
+    -DDOCUMENTS_DIR=${CMAKE_CURRENT_SOURCE_DIR} "-DDOCUMENTS=LICENSE|THIRD_PARTY_NOTICES.md|licenses"
     -DSTRIP=${RELEASE_STRIP} -DOBJDUMP=${CMAKE_OBJDUMP})
 if(PIW_SANITIZE)
     list(APPEND RELEASE_ARGS -DKEEP_RPATH=ON)
 endif()
 set(RELEASE_DEPENDS parallelimariswriter cppTiff_shared cppZarr_shared
-    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/stage_release.cmake)
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/stage_release.cmake ${PIW_DOCUMENT_PATHS})
 if(BUNDLE_OPENMP)
     list(APPEND RELEASE_ARGS -DOPENMP_RUNTIME=${OPENMP_RUNTIME} -DOPENMP_RUNTIME_SONAME=${OPENMP_RUNTIME_SONAME})
     list(APPEND RELEASE_DEPENDS ${OPENMP_RUNTIME})
@@ -854,14 +863,16 @@ if(PIW_BUILD_TESTS)
         message(WARNING "nm or objdump not found: the runtimeIsolation test is not registered")
     endif()
 
-    # The release folder as shipped: its files, no absolute path of this build in any of them
-    # (source, build and dependency folders, the compilers), RPATH $ORIGIN / @loader_path alone, a
-    # binary libgomp, stripped (cmake/check_release.cmake). Not for a PIW_SANITIZE build, which is not
-    # shipped (and whose sanitizer records the source files' absolute paths).
+    # The release folder as shipped: its files (the binaries and the license files, each the same as
+    # the source folder's), no absolute path of this build in any of them (source, build and
+    # dependency folders, the compilers), RPATH $ORIGIN / @loader_path alone, a binary libgomp,
+    # stripped (cmake/check_release.cmake). Not for a PIW_SANITIZE build, which is not shipped (and
+    # whose sanitizer records the source files' absolute paths).
     set(PIW_RELEASE_FILES "$<TARGET_FILE_NAME:parallelimariswriter>|$<TARGET_FILE_NAME:cppTiff_shared>|$<TARGET_FILE_NAME:cppZarr_shared>")
     if(BUNDLE_OPENMP)
         string(APPEND PIW_RELEASE_FILES "|${OPENMP_RUNTIME_SONAME}")
     endif()
+    string(REPLACE ";" "|" PIW_RELEASE_DOCUMENTS "${PIW_DOCUMENTS}")
     set(PIW_STRIPPED OFF)
     if(RELEASE_STRIP)
         set(PIW_STRIPPED ON)
@@ -869,6 +880,7 @@ if(PIW_BUILD_TESTS)
     if(NOT PIW_SANITIZE)
         add_test(NAME releaseFolder COMMAND ${CMAKE_COMMAND}
             -DPLATFORM=${CMAKE_SYSTEM_NAME} -DRELEASE_DIR=${RELEASE_DIR} "-DEXPECTED=${PIW_RELEASE_FILES}"
+            "-DDOCUMENTS=${PIW_RELEASE_DOCUMENTS}" -DDOCUMENTS_DIR=${CMAKE_CURRENT_SOURCE_DIR}
             "-DFORBIDDEN=${CMAKE_SOURCE_DIR}|${CMAKE_BINARY_DIR}|${FETCHCONTENT_BASE_DIR}|${CMAKE_C_COMPILER}|${CMAKE_CXX_COMPILER}"
             -DOPENMP_RUNTIME=${OPENMP_RUNTIME_SONAME} -DOBJDUMP=${CMAKE_OBJDUMP} -DSTRIPPED=${PIW_STRIPPED}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_release.cmake)

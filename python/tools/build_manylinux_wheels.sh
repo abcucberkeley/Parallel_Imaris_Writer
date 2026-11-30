@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds, repairs and tests Linux wheels inside a manylinux container (docker or apptainer), e.g.
-#   docker run --rm -v "$PWD":/io -w /io/python quay.io/pypa/manylinux_2_28_x86_64 bash tools/build_manylinux_wheels.sh cp312 cp311
+#   docker run --rm -v "$PWD":/io -w /io/python quay.io/pypa/manylinux_2_28_x86_64:2026.06.04-1 bash tools/build_manylinux_wheels.sh cp312 cp311
 #   apptainer exec --cleanenv --bind <repo> --pwd <repo>/python manylinux_2_28.sif bash tools/build_manylinux_wheels.sh
 # Arguments: the Python versions (cp311, cp312, cp314t, ...; default every /opt/python/cp3* that
 # setup.py's python_requires allows, free-threaded builds included). For each: pip wheel (the CMake

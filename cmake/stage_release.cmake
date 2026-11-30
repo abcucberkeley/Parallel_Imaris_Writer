@@ -1,6 +1,6 @@
-# Assembles the release folder (the `release` target of CMakeLists.txt): one flat folder holding the
-# executable, libcppTiff and libcppZarr and (Linux, macOS) the OpenMP runtime, made from fresh copies of the
-# build tree's files:
+# Assembles the release folder (the `release` target of CMakeLists.txt): one folder holding the executable,
+# libcppTiff and libcppZarr and (Linux, macOS) the OpenMP runtime, made from fresh copies of the build tree's
+# files, and the license files (DOCUMENTS: files and folders of DOCUMENTS_DIR, copied as they are):
 #   * RPATH: exactly $ORIGIN (Linux) or @loader_path (macOS) in the executable and the two libraries, none
 #     in the OpenMP runtime (a compiler's own lib folder, which GCC installations can add to everything they
 #     link, and the runtime's build folders are removed);
@@ -11,6 +11,7 @@
 #
 #   cmake -DPLATFORM=<Linux|Darwin|Windows> -DRELEASE_DIR=<dir> -DEXECUTABLE=<file>
 #         -DLIBRARIES=<file>|<file> [-DOPENMP_RUNTIME=<file> -DOPENMP_RUNTIME_SONAME=<name>]
+#         [-DDOCUMENTS_DIR=<dir> -DDOCUMENTS=<name>|<name>...]
 #         [-DSTRIP=<strip>] [-DOBJDUMP=<objdump>] [-DMACOS_BUNDLE_OPENMP=<script>] [-DKEEP_RPATH=ON]
 #         -P stage_release.cmake
 # KEEP_RPATH (sanitizer builds): the RPATHs stay as linked. Lists use "|" as separators.
@@ -49,6 +50,16 @@ endforeach()
 if(DEFINED OPENMP_RUNTIME AND NOT OPENMP_RUNTIME STREQUAL "")
     run("${CMAKE_COMMAND}" -E copy "${OPENMP_RUNTIME}" "${RELEASE_DIR}/${OPENMP_RUNTIME_SONAME}")
     list(APPEND staged "runtime=${RELEASE_DIR}/${OPENMP_RUNTIME_SONAME}")
+endif()
+# The license files (not binaries: no strip, RPATH or signature)
+if(DEFINED DOCUMENTS AND NOT DOCUMENTS STREQUAL "")
+    string(REPLACE "|" ";" DOCUMENTS "${DOCUMENTS}")
+    foreach(d IN LISTS DOCUMENTS)
+        if(NOT EXISTS "${DOCUMENTS_DIR}/${d}")
+            message(FATAL_ERROR "stage_release: ${DOCUMENTS_DIR}/${d} does not exist")
+        endif()
+        file(COPY "${DOCUMENTS_DIR}/${d}" DESTINATION "${RELEASE_DIR}")
+    endforeach()
 endif()
 if(NOT PLATFORM STREQUAL "Windows")
     # (a compiler's runtime can be installed read-only, as Homebrew's libgomp is)

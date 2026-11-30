@@ -145,12 +145,33 @@ ext_modules = [
 ]
 
 
+def long_description():
+    # The repository's README.md (next to the CMakeLists.txt found above): the project's page on PyPI. Its links
+    # are absolute, so they work there as on GitHub.
+    with open(os.path.join(cmake_source_dir, 'README.md'), encoding='utf-8') as f:
+        return f.read()
+
+
 setup(
     name='parallel-imaris-writer',
     version=cmake_version(),
     description='Write Imaris (.ims) files from TIFF and Zarr volumes, in parallel',
+    long_description=long_description(),
+    long_description_content_type='text/markdown',
     url='https://github.com/abcucberkeley/Parallel_Imaris_Writer',
-    license='Apache-2.0',
+    project_urls={
+        'Source': 'https://github.com/abcucberkeley/Parallel_Imaris_Writer',
+        'Issues': 'https://github.com/abcucberkeley/Parallel_Imaris_Writer/issues',
+    },
+    author='Matthew Mueller',
+    author_email='matthewmueller@berkeley.edu',
+    # The license as an SPDX expression (setuptools 77 and later write it as License-Expression; license= would
+    # write the older License field), and the license files, which the wheel carries in its .dist-info/licenses/
+    # folder: this project's, and those of the works built into the library, the readers and the module or bundled
+    # in the wheels, which THIRD_PARTY_NOTICES.md lists. They are copies of the repository's top-level files, kept
+    # here because setuptools takes no file from outside this folder; the Tests workflow checks that they match.
+    license_expression='Apache-2.0',
+    license_files=['LICENSE', 'THIRD_PARTY_NOTICES.md', 'licenses/**/*'],
     packages=find_packages(exclude=['tests']),
     ext_modules=ext_modules,
     cmdclass={'build_ext': BuildExt},
@@ -164,8 +185,21 @@ setup(
     entry_points={'console_scripts': ['parallelimariswriter = parallel_imaris_writer.__main__:main']},
     zip_safe=False,
     python_requires='>=3.9, <3.15',
+    # (no License :: classifier: setuptools refuses one next to license_expression)
     classifiers=[
+        'Intended Audience :: Science/Research',
+        'Topic :: Scientific/Engineering :: Image Processing',
+        'Operating System :: POSIX :: Linux',
+        'Operating System :: MacOS',
+        'Operating System :: Microsoft :: Windows',
+        'Programming Language :: C++',
         'Programming Language :: Python :: 3',
-        'Operating System :: OS Independent',
+        'Programming Language :: Python :: 3 :: Only',
+        'Programming Language :: Python :: 3.9',
+        'Programming Language :: Python :: 3.10',
+        'Programming Language :: Python :: 3.11',
+        'Programming Language :: Python :: 3.12',
+        'Programming Language :: Python :: 3.13',
+        'Programming Language :: Python :: 3.14',
     ],
 )

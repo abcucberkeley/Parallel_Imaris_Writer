@@ -14,7 +14,7 @@ Prebuilt release folders for Linux, Mac, and Windows are available from the [rel
 
 ## Python
 
-A Python package, `parallel_imaris_writer`, writes NumPy arrays to `.ims` files, converts TIFF and Zarr files as the command line does, reads `.ims` files back, and runs the [cluster steps](#cluster-steps-from-python). It is the same C++ code as the command line, and with the same inputs and options its files equal the command line's.
+A Python package, `parallel_imaris_writer`, writes NumPy arrays to `.ims` files, converts TIFF and Zarr files as the command line does, reads `.ims` files back, and runs the [cluster steps](https://github.com/abcucberkeley/Parallel_Imaris_Writer/blob/main/README.md#cluster-steps-from-python). It is the same C++ code as the command line, and with the same inputs and options its files equal the command line's.
 
 ### Prerequisites
 
@@ -25,7 +25,7 @@ A Python package, `parallel_imaris_writer`, writes NumPy arrays to `.ims` files,
 #### OS
 Linux (x86_64): distributions with glibc 2.28 or newer (manylinux_2_28)
 
-Mac Apple Silicon (M1, M2, etc.): wheels built by GitHub Actions need macOS 15 or newer, because the OpenMP runtime bundled into the wheel (Homebrew's gcc@13 libgomp on the build machine) sets the wheel's macOS version; wheels built on a macOS 13 machine install on macOS 13 and newer
+Mac Apple Silicon (M1, M2, etc.): macOS 14 or newer. The OpenMP runtime bundled into the wheel (Homebrew's gcc@13 libgomp, for macOS 14 in the released wheels) sets the wheel's macOS version; a wheel built from source takes that of the build machine's Homebrew libgomp
 
 Windows (x86_64): Windows 10 or newer
 
@@ -34,13 +34,13 @@ Windows (x86_64): Windows 10 or newer
 The package is not on PyPI yet. Until it is, install a wheel built by the Wheels workflow, or build one from source.
 
 #### A wheel from the Wheels workflow
-The [Wheels workflow](https://github.com/abcucberkeley/Parallel_Imaris_Writer/actions/workflows/wheels.yml) (run by hand, or on a `v*` tag) builds and tests wheels for every supported Python. Open a run, download the artifact of your system (`wheels-Linux`, `wheels-macOS` or `wheels-Windows`), unzip it, and install the wheel of your Python, e.g.
+The [Wheels workflow](https://github.com/abcucberkeley/Parallel_Imaris_Writer/actions/workflows/wheels.yml) (run by hand, or on a `v*` tag) builds and tests wheels for every supported Python, of any commit. Open a run, download the artifact of your system (`wheels-Linux`, `wheels-macOS` or `wheels-Windows`), unzip it, and install the wheel of your Python, e.g.
 ````
 pip install parallel_imaris_writer-<version>-cp312-cp312-<platform>.whl
 ````
 
 #### Build from source
-The wheel is built with CMake (fetched by pip on Linux and Mac); the dependencies are downloaded at the first build, as for the [CMake](#cmake) build. Compilers: gcc on Linux; Homebrew's gcc-13 on Mac (`brew install gcc@13`); on Windows MSYS2's UCRT64 environment (`pacman -S mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-libgomp mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja`) with its `ucrt64\bin` folder first on PATH. The simplest way is cibuildwheel, as the Wheels workflow runs it (on Linux it needs Docker or Podman; set `CIBW_BUILD`, e.g. `cp312-*`, to build fewer wheels):
+The wheel is built with CMake (fetched by pip on Linux and Mac); the dependencies are downloaded at the first build, as for the [CMake](https://github.com/abcucberkeley/Parallel_Imaris_Writer/blob/main/README.md#cmake) build. Compilers: gcc on Linux; Homebrew's gcc-13 on Mac (`brew install gcc@13`); on Windows MSYS2's UCRT64 environment (`pacman -S mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-libgomp mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja`) with its `ucrt64\bin` folder first on PATH. The simplest way is cibuildwheel, as the Wheels workflow runs it (on Linux it needs Docker or Podman; set `CIBW_BUILD`, e.g. `cp312-*`, to build fewer wheels):
 ````
 git clone https://github.com/abcucberkeley/Parallel_Imaris_Writer
 cd Parallel_Imaris_Writer
@@ -198,7 +198,7 @@ code = piw.run_cli(['verify', 'out/cli.ims'])
 ````
 
 #### Cluster steps from Python
-The [cluster steps](#plan-tasks-finish-any-job-system) are one function each: `cluster_plan` plans the conversion as stages of independent tasks, `cluster_task` runs one task (a single-node call: run each in a job of your own job system, in any process on any node, each stage after the one before), `cluster_status` says which tasks are not done, and `cluster_finish` writes the file. The functions never talk to Slurm or any other scheduler. A failed task raises and is simply run again; Ctrl-C stops a time-series task between blocks (a tile task finishes its tiles first). The time-series plan (the default) runs on Linux and Mac.
+The [cluster steps](https://github.com/abcucberkeley/Parallel_Imaris_Writer/blob/main/README.md#plan-tasks-finish-any-job-system) are one function each: `cluster_plan` plans the conversion as stages of independent tasks, `cluster_task` runs one task (a single-node call: run each in a job of your own job system, in any process on any node, each stage after the one before), `cluster_status` says which tasks are not done, and `cluster_finish` writes the file. The functions never talk to Slurm or any other scheduler. A failed task raises and is simply run again; Ctrl-C stops a time-series task between blocks (a tile task finishes its tiles first). The time-series plan (the default) runs on Linux and Mac.
 ````
 plan = piw.cluster_plan('workdir', folders='data', channel_patterns=['CamA', 'CamB'], file_name='cluster.ims',
                         voxel_size=(0.25, 0.108, 0.108))
@@ -227,7 +227,7 @@ cmake --build build -j
 ````
 The build type is `Release` unless `-DCMAKE_BUILD_TYPE` says otherwise, and `-DCMAKE_CXX_FLAGS=...` / `-DCMAKE_C_FLAGS=...` reach everything that is built, the fetched dependencies included.
 
-Every build also assembles the self-contained folder that is shipped, `build/Parallel_Imaris_Writer/` (the `release` target, part of the default build): the `parallelimariswriter` executable, `libcppTiff` and `libcppZarr`, and on Linux and Mac the OpenMP runtime (`libgomp`), ready to run in place and to be copied anywhere. `cmake --install build --prefix <dir>` installs the same files into `<dir>/bin`. In that folder:
+Every build also assembles the self-contained folder that is shipped, `build/Parallel_Imaris_Writer/` (the `release` target, part of the default build): the `parallelimariswriter` executable, `libcppTiff` and `libcppZarr`, and on Linux and Mac the OpenMP runtime (`libgomp`), ready to run in place and to be copied anywhere, and the license files (`LICENSE`, `THIRD_PARTY_NOTICES.md` and `licenses/`, see [License](https://github.com/abcucberkeley/Parallel_Imaris_Writer/blob/main/README.md#license)). `cmake --install build --prefix <dir>` installs the same files into `<dir>/bin`. In that folder:
 - the executable links its own C++ runtime, LZ4 and zlib statically (on Linux it uses the system's `libgcc_s`), and the `libcppTiff` and `libcppZarr` built with it keep theirs private (the `runtimeIsolation` test checks this);
 - the binaries find each other through an RPATH of exactly `$ORIGIN` (`@loader_path` on Mac), whatever library folders the compiler added at link time;
 - in a `Release` (or `MinSizeRel`) build they are stripped (no static symbol table or debug information; the dynamic symbols stay), and no file records the source or build folder: everything is compiled with `-ffile-prefix-map` (the `releaseFolder` test checks both).
@@ -320,7 +320,7 @@ Requirements and limits: the workdir and the output must be on one shared POSIX 
 
 The steps below are also available as one **plan** of independent **tasks**, which any job system (or a plain loop) can run; the same steps are library functions (`piw::clusterPlan`, `clusterTask`, `clusterStatus`, `clusterFinish` in `src/parallel.h`):
 
-1. **`plan <workdir> -F <folders> -P <patterns> [the converter's options]`** — finds and checks every input exactly as the converter does (reader, `-v`, `-b`, `-B`, `-C`, `-c`, `-t`, the [metadata](#metadata) options; `-o`/`-n` name the finished file, default `<workdir>/output.ims`) before anything is written, and writes `<workdir>/manifest.json` with its stages. Without `--tiles` it plans a time series: stage `convert`, one task per `(timepoint, channel)` (task `t*nC + c`). With **`--tiles X,Y,Z`** it plans one tiled volume per `(timepoint, channel)` (Zarr; uint8 or uint16, the packs store uint16 only): stages `level0`, `level1`, ..., each after the one before, with `--store mono|packs` (as `setup`'s), `--tiles-per-task N` and `--chunk-bytes N`.
+1. **`plan <workdir> -F <folders> -P <patterns> [the converter's options]`** — finds and checks every input exactly as the converter does (reader, `-v`, `-b`, `-B`, `-C`, `-c`, `-t`, the [metadata](https://github.com/abcucberkeley/Parallel_Imaris_Writer/blob/main/README.md#metadata) options; `-o`/`-n` name the finished file, default `<workdir>/output.ims`) before anything is written, and writes `<workdir>/manifest.json` with its stages. Without `--tiles` it plans a time series: stage `convert`, one task per `(timepoint, channel)` (task `t*nC + c`). With **`--tiles X,Y,Z`** it plans one tiled volume per `(timepoint, channel)` (Zarr; uint8 or uint16, the packs store uint16 only): stages `level0`, `level1`, ..., each after the one before, with `--store mono|packs` (as `setup`'s), `--tiles-per-task N` and `--chunk-bytes N`.
 2. **`task <workdir> <stage> <index> [--threads N] [--stage-dir DIR] [-C X,Y,Z]`** — runs one task (the stage by name or number): a time-series task converts its volume, stages the part in `/dev/shm` when it fits (raw size × 1.15 + 8 GB within 90% of the job's memory and of the free `/dev/shm`) or else in `<workdir>/stage`, places it and removes it; a tile task runs its tiles' workers. A task that is done is skipped and a failed one is simply run again. A `SIGTERM` that reaches the task stops its conversion between blocks and removes the part (`scancel` signals only the batch shell: see Staging below); a part that a killed task left in `/dev/shm` is removed by the next task that stages there.
 3. **`status <workdir>`** — per stage, the tasks not done, as `--array` ranges (exit code 3 while any is missing).
 4. **`finish <workdir> [out.ims] [--verify] [--threads N]`** — exit code 3, naming the missing tasks, until every task is done; then `monofinish` (or, for the packs store, the merge).
@@ -336,7 +336,7 @@ sbatch --dependency=afterany:<array job> -c 16 --wrap 'parallelimariswriter fini
 
 When each `(timepoint, channel)` volume can be converted by one node (stream it with `-C`), convert each one independently and move it into the single file:
 
-1. **`setup <folder> <patterns> <workdir> <cx,cy,cz> [vx,vy,vz] [--channel-names ... --start-time ...]`** — finds the `(channel, timepoint)` → `.zarr` inputs and writes `<workdir>/manifest.json`, with the metadata (channel names, colors, wavelengths, timepoint times) the converter would write for the same inputs and options. It takes the converter's metadata options (see [Metadata](#metadata)); every output made from the workdir carries that metadata. For any other input (TIFF, cropped with `-B`, ...) write the manifest with **`monoinit <workdir> <nT> <nC> <vx,vy,vz> [out.ims] [--channel-names ... --start-time ...]`** instead; it takes the same metadata options, but it has no input files to take names and times from: the channels are named `Channel 0`, `Channel 1`, ... unless `--channel-names` is given, and the timepoints are 1 s (or `--time-interval`) apart from `--start-time`, or else from the time `monoinit` runs (give `--start-time` to get the times a single-node conversion writes).
+1. **`setup <folder> <patterns> <workdir> <cx,cy,cz> [vx,vy,vz] [--channel-names ... --start-time ...]`** — finds the `(channel, timepoint)` → `.zarr` inputs and writes `<workdir>/manifest.json`, with the metadata (channel names, colors, wavelengths, timepoint times) the converter would write for the same inputs and options. It takes the converter's metadata options (see [Metadata](https://github.com/abcucberkeley/Parallel_Imaris_Writer/blob/main/README.md#metadata)); every output made from the workdir carries that metadata. For any other input (TIFF, cropped with `-B`, ...) write the manifest with **`monoinit <workdir> <nT> <nC> <vx,vy,vz> [out.ims] [--channel-names ... --start-time ...]`** instead; it takes the same metadata options, but it has no input files to take names and times from: the channels are named `Channel 0`, `Channel 1`, ... unless `--channel-names` is given, and the timepoints are 1 s (or `--time-interval`) apart from `--start-time`, or else from the time `monoinit` runs (give `--start-time` to get the times a single-node conversion writes).
 2. For each `(timepoint, channel)` — all at once, e.g. one array task each:
    - run the **normal converter** on that one volume into a part file (`-c 1 -t 1`, same options for every part);
    - **`monoplace <workdir> <t> <c> <part.ims> [--threads N]`** copies the part's compressed chunks into the single file and writes its sidecar (the task's commit point);
@@ -399,6 +399,10 @@ sbatch --dependency=afterok:<last level's array> -c 16 --wrap 'parallelimariswri
 - **Throughput.** The parallel steps are limited by the shared file system's write bandwidth into one file; `monofinish` is serial but writes only metadata (minutes even for millions of chunks). Splitting one HDF5 array across processes with MPI-IO does **not** help (HDF5's collective compressed writes are slower than a single writer).
 - **Chunk size.** Keep the default chunking: it matches the single-node converter's. Only the packs store's `monitor` (one writer) gets faster with fewer, bigger chunks — `PIW_CHUNK_BYTES=8388608` (8 MiB) — at some cost to Imaris' interactive-read speed, and its output is then chunked differently from a single-node conversion.
 - **Thumbnail and metadata.** All cluster outputs carry the same `/Thumbnail` preview image as the single-node converter, coloured with the channel colors, and the metadata (names, colors, wavelengths, times) that `setup` or `monoinit` resolved into the manifest. The single-file output's `ColorRange` comes from the histograms of every timepoint, as in a single-node conversion; the `linkparts` output takes each channel's range from its timepoint-0 part. The normal single-process converter (above) handles all supported readers and bit depths.
+
+## License
+
+Parallel_Imaris_Writer is licensed under the Apache License 2.0 ([LICENSE](https://github.com/abcucberkeley/Parallel_Imaris_Writer/blob/main/LICENSE)). Its program, libraries and wheels contain or ship with third-party works (ImarisWriter, HDF5, cpp-tiff, cpp-zarr and the libraries they build in, pybind11, and the GCC and MinGW-w64 runtime libraries), each under its own license: [THIRD_PARTY_NOTICES.md](https://github.com/abcucberkeley/Parallel_Imaris_Writer/blob/main/THIRD_PARTY_NOTICES.md) lists them and where each one ends up, and [licenses/](https://github.com/abcucberkeley/Parallel_Imaris_Writer/tree/main/licenses) holds their license files. Every release folder and wheel carries these files.
 
 ## Reference
 

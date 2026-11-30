@@ -1,0 +1,7 @@
+# The license files ship as they are (release folders and wheels): no line-ending conversion on any checkout
+/LICENSE -text
+/THIRD_PARTY_NOTICES.md -text
+/licenses/** -text
+/python/LICENSE -text
+/python/THIRD_PARTY_NOTICES.md -text
+/python/licenses/** -text

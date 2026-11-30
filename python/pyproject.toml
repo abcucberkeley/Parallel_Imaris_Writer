@@ -1,6 +1,7 @@
 [build-system]
 requires = [
-    "setuptools>=42",
+    # 77 is the first that takes license_expression and license_files' glob patterns (setup.py)
+    "setuptools>=77",
     # 2.12 for NumPy 2
     "pybind11>=2.12",
     # Linux and macOS build the native library with CMake (see setup.py); Windows uses
@@ -25,14 +26,20 @@ test-command = "python \"{package}/tests/test_python.py\""
 
 # In the manylinux_2_28 image; the library is found for the repair in the CMake build's install
 # folder (/project is the folder cibuildwheel was run from: the repository, or this folder with the
-# repository's files copied into it).
+# repository's files copied into it). The image is pinned to the one cpp-tiff's and cpp-zarr's wheels
+# are built in, so that the wheels bundle the same libgomp (the image's own, which auditwheel names
+# libgomp-e985bcbb.so.1.0.0 after its hash) and a process that loads all three packages runs one
+# OpenMP runtime. A change here goes with the same change in cpp-tiff and cpp-zarr.
 [tool.cibuildwheel.linux]
 archs = ["x86_64"]
 environment = {CXX="g++", CC="gcc", LD_LIBRARY_PATH="/project/python/build/install/lib:/project/build/install/lib:$LD_LIBRARY_PATH"}
+manylinux-x86_64-image = "quay.io/pypa/manylinux_2_28_x86_64:2026.06.04-1"
 
 # Homebrew's gcc@13. The wheels' macOS version is the one Homebrew's libgomp (bundled into the wheel)
-# was built for, read from it: the macOS release the build machine runs. (DYLD_LIBRARY_PATH is set
-# in the repair command itself: macOS drops it on the way through /bin/sh.)
+# was built for, read from it: the macOS release of the gcc@13 bottle installed, which is the build
+# machine's own unless another is installed (the Wheels workflow installs the macOS 14 bottle, so
+# its wheels are macosx_14_0). (DYLD_LIBRARY_PATH is set in the repair command itself: macOS drops it
+# on the way through /bin/sh.)
 [tool.cibuildwheel.macos]
 archs = ["arm64"]
 environment = {CXX="/opt/homebrew/bin/g++-13", CC="/opt/homebrew/bin/gcc-13", MACOSX_DEPLOYMENT_TARGET="$(sh -c 'otool -l $($CC -print-file-name=libgomp.dylib) | grep -m1 minos | tr -dc 0-9.')"}

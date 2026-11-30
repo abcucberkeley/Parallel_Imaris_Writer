@@ -1,5 +1,6 @@
 # Checks the release folder as cmake/stage_release.cmake assembled it (the releaseFolder test):
-#   * it holds exactly the expected files, flat;
+#   * it holds exactly the expected files: the binaries (EXPECTED) at its top level and the license files
+#     (DOCUMENTS, relative paths such as licenses/<name>/LICENSE), each the same as DOCUMENTS_DIR's;
 #   * no file contains an absolute path of the build: the source, build and dependency folders and the
 #     compilers (as given and with links resolved; on Windows with either slash and in any case);
 #   * Linux: the executable and libraries have the RPATH $ORIGIN and nothing else, the OpenMP runtime none
@@ -7,8 +8,10 @@
 #     nothing by an absolute path but the system's (/usr/lib, /System);
 #   * the OpenMP runtime is a binary (ELF or Mach-O), not a linker script;
 #   * STRIPPED: no debug information (Linux, Windows) and no static symbol table (Linux).
+# The checks of binaries apply to the EXPECTED files only.
 #
 #   cmake -DPLATFORM=<Linux|Darwin|Windows> -DRELEASE_DIR=<dir> -DEXPECTED=<name>|<name>...
+#         [-DDOCUMENTS=<path>|<path>... -DDOCUMENTS_DIR=<dir>]
 #         -DFORBIDDEN=<dir>|<dir>... [-DOPENMP_RUNTIME=<name>] [-DOBJDUMP=<objdump>] [-DSTRIPPED=ON|OFF]
 #         -P check_release.cmake
 # Lists use "|" as separators.
@@ -22,6 +25,7 @@ foreach(v PLATFORM RELEASE_DIR EXPECTED FORBIDDEN)
 endforeach()
 string(REPLACE "|" ";" EXPECTED "${EXPECTED}")
 string(REPLACE "|" ";" FORBIDDEN "${FORBIDDEN}")
+string(REPLACE "|" ";" DOCUMENTS "${DOCUMENTS}")
 
 set(gFailed FALSE)
 macro(fail text)
@@ -37,15 +41,34 @@ function(tool_output out)
     set(${out} "${text}" PARENT_SCOPE)
 endfunction()
 
-# The folder's contents
-file(GLOB present RELATIVE "${RELEASE_DIR}" "${RELEASE_DIR}/*")
+# The folder's contents (every file, in subfolders too)
+file(GLOB_RECURSE present LIST_DIRECTORIES false RELATIVE "${RELEASE_DIR}" "${RELEASE_DIR}/*")
 list(SORT present)
-set(want ${EXPECTED})
+set(want ${EXPECTED} ${DOCUMENTS})
 list(SORT want)
 message("Release folder ${RELEASE_DIR}: ${present}")
 if(NOT present STREQUAL want)
-    fail("the folder holds [${present}], expected [${want}]")
+    set(missing ${want})
+    set(extra ${present})
+    if(present)
+        list(REMOVE_ITEM missing ${present})
+        list(REMOVE_ITEM extra ${want})
+    endif()
+    fail("the folder holds [${present}], expected [${want}]; missing [${missing}], not expected [${extra}]")
 endif()
+
+# The license files: the source folder's
+foreach(name IN LISTS DOCUMENTS)
+    if(EXISTS "${RELEASE_DIR}/${name}")
+        file(SHA256 "${RELEASE_DIR}/${name}" have)
+        file(SHA256 "${DOCUMENTS_DIR}/${name}" expect)
+        if(NOT have STREQUAL expect)
+            fail("${name} differs from ${DOCUMENTS_DIR}/${name}")
+        endif()
+    endif()
+endforeach()
+list(LENGTH DOCUMENTS nDocuments)
+message("  ${nDocuments} license files")
 
 # The paths no file may contain, as a regular expression
 set(paths "")
@@ -107,8 +130,12 @@ foreach(name IN LISTS present)
     endif()
 endforeach()
 
-# RPATH and dependencies
-foreach(name IN LISTS present)
+# RPATH and dependencies (the binaries)
+set(binaries ${present})
+if(DOCUMENTS)
+    list(REMOVE_ITEM binaries ${DOCUMENTS})
+endif()
+foreach(name IN LISTS binaries)
     set(file "${RELEASE_DIR}/${name}")
     set(isRuntime FALSE)
     if(DEFINED OPENMP_RUNTIME AND name STREQUAL OPENMP_RUNTIME)
