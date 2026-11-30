@@ -25,7 +25,7 @@ A Python package, `parallel_imaris_writer`, writes NumPy arrays to `.ims` files,
 #### OS
 Linux (x86_64): distributions with glibc 2.28 or newer (manylinux_2_28)
 
-Mac Apple Silicon (M1, M2, etc.): macOS 14 or newer. The OpenMP runtime bundled into the wheel (Homebrew's gcc@13 libgomp, for macOS 14 in the released wheels) sets the wheel's macOS version; a wheel built from source takes that of the build machine's Homebrew libgomp
+Mac Apple Silicon (M1, M2, etc.): macOS 13 or newer. The OpenMP runtime bundled into the wheel (Homebrew's gcc@13 libgomp) sets the wheel's macOS version, and the released wheels are built on macOS 13; a wheel built elsewhere needs the macOS release it was built on or newer (the Wheels workflow's, built on GitHub's macOS 15 runner, need macOS 15)
 
 Windows (x86_64): Windows 10 or newer
 

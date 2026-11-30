@@ -29,9 +29,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS: GitHub retired its macOS 14 runners on 2026-11-02, so the wheels are built on
-        # macOS 15 with Homebrew's GCC for macOS 14 (its arm64_sonoma bottle, below): the wheels'
-        # macOS version is the one the bundled libgomp was built for (see pyproject.toml), 14.0.
+        # macOS: the oldest arm64 runner (GitHub retired its macOS 14 ones on 2026-11-02). These wheels
+        # need the macOS release the runner has, the one Homebrew's GCC was built for (see
+        # pyproject.toml): they test the build. The released macOS wheels are built on a macOS 13
+        # machine, as cpp-tiff's and cpp-zarr's are, and run on macOS 13 and newer.
         # cibuildwheel runs from PowerShell on Windows, so that MSYS2's UCRT64 folder stays first on
         # PATH (Git Bash puts Git's own folders before it), where delvewheel looks for MinGW's DLLs.
         include:
@@ -63,21 +64,14 @@ jobs:
         shell: pwsh
         run: '"${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin" >> $env:GITHUB_PATH'
 
-      # Same compiler as the release builds. Apple clang has no OpenMP. Homebrew's bottle for
-      # macOS 14 (arm64_sonoma), not the runner's own (macOS 15), so that the libgomp bundled into
-      # the wheels, and so the wheels, run on macOS 14 and newer; stops if its libgomp is not
-      # built for macOS 14.0.
-      - name: Set up GCC 13 for macOS 14 (macOS)
+      # Same compiler as the release builds. Apple clang has no OpenMP.
+      - name: Set up GCC 13 (macOS)
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          if brew list gcc@13 > /dev/null 2>&1; then brew uninstall --ignore-dependencies gcc@13; fi
-          brew fetch --bottle-tag=arm64_sonoma gcc@13
-          brew install "$(brew --cache --bottle-tag=arm64_sonoma gcc@13)"
+          brew list gcc@13 > /dev/null 2>&1 || brew install gcc@13
           ls -l /opt/homebrew/bin/gcc-13 /opt/homebrew/bin/g++-13
-          minos=$(otool -l "$(/opt/homebrew/bin/gcc-13 -print-file-name=libgomp.dylib)" | grep -m1 minos | tr -dc 0-9.)
-          echo "libgomp: minos $minos"
-          test "$minos" = "14.0"
+          otool -l "$(/opt/homebrew/bin/gcc-13 -print-file-name=libgomp.dylib)" | grep -m1 minos
 
       # The Python that runs cibuildwheel (the wheels are built with cibuildwheel's own Pythons)
       - uses: actions/setup-python@v7

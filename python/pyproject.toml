@@ -36,9 +36,9 @@ environment = {CXX="g++", CC="gcc", LD_LIBRARY_PATH="/project/python/build/insta
 manylinux-x86_64-image = "quay.io/pypa/manylinux_2_28_x86_64:2026.06.04-1"
 
 # Homebrew's gcc@13. The wheels' macOS version is the one Homebrew's libgomp (bundled into the wheel)
-# was built for, read from it: the macOS release of the gcc@13 bottle installed, which is the build
-# machine's own unless another is installed (the Wheels workflow installs the macOS 14 bottle, so
-# its wheels are macosx_14_0). (DYLD_LIBRARY_PATH is set in the repair command itself: macOS drops it
+# was built for, read from it: the macOS release the build machine runs (the released wheels are built
+# on macOS 13, so they are macosx_13_0; the Wheels workflow's, on GitHub's macOS 15 runner, are
+# macosx_15_0). (DYLD_LIBRARY_PATH is set in the repair command itself: macOS drops it
 # on the way through /bin/sh.)
 [tool.cibuildwheel.macos]
 archs = ["arm64"]

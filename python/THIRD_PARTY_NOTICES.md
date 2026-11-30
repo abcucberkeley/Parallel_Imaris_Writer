@@ -139,8 +139,8 @@ Windows libgcc too (on Linux they use the system's `libgcc_s`). libgomp is shipp
   `parallel_imaris_writer.libs/libgomp-e985bcbb.so.1.0.0`.
 - **Linux release folder** (`linux/`): `libgomp.so.1`, the libgomp the build was configured with (the releases: the
   same file as the Linux wheels').
-- **macOS wheels and release folder**: Homebrew's gcc@13 (https://formulae.brew.sh/formula/gcc@13; the wheels: its
-  bottle for macOS 14, GCC 13.4.0). The wheels carry `parallel_imaris_writer/.dylibs/libgomp.1.dylib`, `macArm/`
+- **macOS wheels and release folder**: Homebrew's gcc@13 (https://formulae.brew.sh/formula/gcc@13; the released wheels:
+  its build for macOS 13, GCC 13.3.0). The wheels carry `parallel_imaris_writer/.dylibs/libgomp.1.dylib`, `macArm/`
   carries `libgomp.1.dylib`.
 - **Windows wheels**: MSYS2's UCRT64 GCC (https://packages.msys2.org; GCC 16.2.0 when this list was made). They carry
   libgomp as `parallel_imaris_writer.libs/libgomp-1-<hash>.dll` (and libgcc's `libgcc_s_seh-1` where that libgomp
