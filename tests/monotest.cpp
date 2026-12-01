@@ -11,7 +11,7 @@
 //              the file equals the reference (imsCompare: every chunk, histogram, attribute, DataSetInfo
 //              group and /Thumbnail), every link is a hard link, the links and attributes of
 //              every object are stored in the reference's order (native-order listings match; see nativeOrder
-//              for the one exception), a placement after the finish fails, and finishing again reports
+//              for the exceptions), a placement after the finish fails, and finishing again reports
 //              "already finished".
 //   crop run : monoinit + 2 timepoints x 1 channel converted with -B, an image small enough that a single-node
 //              conversion of 2 timepoints chunks level 0 differently from the 1-timepoint parts: monofinish
@@ -114,11 +114,17 @@ static int run(const std::string& cmd, std::string* out = nullptr, const fs::pat
 static uint64_t fileSize(const fs::path& p){ struct stat st; return stat(p.c_str(), &st) == 0 ? (uint64_t)st.st_size : 0; }
 
 // ---- native-order (storage order) listings: the links of every group and the attributes of every object ----
-// Compared per object path. Two exceptions, compared as sets: the links of the /DataSet/.../Channel c groups
+// Compared per object path. Three exceptions, compared as sets: the links of the /DataSet/.../Channel c groups
 // (Data, Histogram, Histogram1024), whose storage order depends on how ImarisWriter's writer thread interleaves
-// them with the growing chunk indexes (three identical single-node conversions already differ there), and the
+// them with the growing chunk indexes (three identical single-node conversions already differ there), the
 // links of /DataSetInfo, whose order in a single-node file depends on the file's allocation history when its
-// metadata is written (two inputs give two orders for the same creation order).
+// metadata is written (two inputs give two orders for the same creation order), and the attributes of the
+// /DataSetInfo/Channel c groups. Both writers create those once each, in name order, with the same values, but
+// in this test's main run Channel 0's object header grows to exactly 520 bytes with none free: HDF5 grows it in
+// place only while the file space right after it is free, which depends on the file's allocation history (the
+// writer threads' order; a single-node file's size differs by tens of bytes from run to run). Otherwise HDF5
+// adds a header chunk and moves messages to it, and the single-node file stores Name before or right after
+// ColorRange (7 of 30 runs on the ARM Mac; mono's order never changed).
 struct Listing { std::map<std::string, std::string> attrs, links; std::vector<std::string> notHard; };
 static herr_t attrCb(hid_t, const char* name, const H5A_info_t*, void* ud){ ((std::vector<std::string>*)ud)->push_back(name); return 0; }
 struct LinkList { std::vector<std::string> names; std::vector<int> types; };
@@ -130,6 +136,7 @@ static void walkNative(hid_t f, const std::string& path, Listing& w){
     if(!o.valid()){ w.attrs[path] = "(cannot open)"; return; }
     std::vector<std::string> attrs; hsize_t idx = 0;
     H5Aiterate2(o, H5_INDEX_NAME, H5_ITER_NATIVE, &idx, attrCb, &attrs);
+    if(path.rfind("/DataSetInfo/Channel ", 0) == 0) std::sort(attrs.begin(), attrs.end());
     w.attrs[path] = joined(attrs);
     H5O_info2_t info; H5Oget_info3(o, &info, H5O_INFO_BASIC);
     if(info.type != H5O_TYPE_GROUP) return;
