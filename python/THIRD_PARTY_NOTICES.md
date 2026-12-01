@@ -28,10 +28,10 @@ In the wheels the libraries are in `parallel_imaris_writer.libs/` (Linux and Win
 | cpp-tiff | 1.8.1 | BSD-3-Clause | libcppTiff | `licenses/cpp-tiff-1.8.1/LICENSE` |
 | libtiff | 4.7.1 | libtiff | libcppTiff | `licenses/libtiff-4.7.1/LICENSE.md` |
 | libdeflate | 1.25 | MIT | libcppTiff | `licenses/libdeflate-1.25/COPYING` |
-| Zstandard (zstd) | 1.6.0 | BSD-3-Clause (of BSD-3-Clause OR GPL-2.0-only) | libcppTiff, libcppZarr (one copy in each; see the Zstandard copies below) | `licenses/zstd-1.6.0/LICENSE` |
+| Zstandard (zstd) | 1.6.0 | BSD-3-Clause (of BSD-3-Clause OR GPL-2.0-only); its dictionary builder's divsufsort (in libcppZarr): MIT | libcppTiff, libcppZarr (one copy in each; see the Zstandard copies below) | `licenses/zstd-1.6.0/LICENSE`, `licenses/zstd-1.6.0/divsufsort.c-header.txt` |
 | cpp-zarr | 1.8.1 | BSD-3-Clause | libcppZarr | `licenses/cpp-zarr-1.8.1/LICENSE` |
-| c-blosc | 1.21.6 | BSD-3-Clause, with parts under BSD-2-Clause (LZ4) and MIT (FastLZ, bitshuffle) | libcppZarr | `licenses/c-blosc-1.21.6/LICENSE.txt`, `licenses/c-blosc-1.21.6/LICENSES/` |
-| c-blosc2 | 2.23.1 | BSD-3-Clause, with parts under BSD-2-Clause (LZ4) and MIT (FastLZ, bitshuffle) | libcppZarr | `licenses/c-blosc2-2.23.1/LICENSE.txt`, `licenses/c-blosc2-2.23.1/LICENSES/` |
+| c-blosc | 1.21.6 | BSD-3-Clause, with parts under MIT (bitshuffle and, on Windows, its threads emulation); its LZ4 and FastLZ-derived BloscLZ are built but not linked | libcppZarr | `licenses/c-blosc-1.21.6/LICENSE.txt`, `licenses/c-blosc-1.21.6/LICENSES/`, `licenses/c-blosc-1.21.6/win32-pthread.c-header.txt` |
+| c-blosc2 | 2.23.1 | BSD-3-Clause, with parts under BSD-2-Clause (LZ4) and MIT (FastLZ, bitshuffle and, on Windows, its threads emulation) | libcppZarr | `licenses/c-blosc2-2.23.1/LICENSE.txt`, `licenses/c-blosc2-2.23.1/LICENSES/`, `licenses/c-blosc2-2.23.1/win32-threading.c-header.txt` |
 | zfp, in c-blosc2 | 0.5.5 | BSD-3-Clause | libcppZarr | `licenses/zfp-0.5.5/LICENSE` |
 | xxHash, in c-blosc2 | 0.8.2 | BSD-2-Clause | libcppZarr | `licenses/xxHash-0.8.2/LICENSE` |
 | nlohmann/json | 3.12.0 | MIT | libcppZarr | `licenses/nlohmann_json-3.12.0/LICENSE.MIT` |
@@ -69,7 +69,8 @@ under the same terms (c-blosc2's `LICENSES/LZ4.txt`).
 
 ## zlib 1.3.1
 
-Source: https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz
+Source: https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz (or the same tarball from its
+mirrors, https://zlib.net/fossils/zlib-1.3.1.tar.gz and https://distfiles.gentoo.org/distfiles/c7/zlib-1.3.1.tar.gz)
 
 Compiled statically into the program, the library, libcppTiff (for libtiff) and libcppZarr (for c-blosc, c-blosc2
 and cpp-zarr itself) on all platforms.
@@ -113,19 +114,27 @@ only):
   its `internal-complibs/`, LZ4 1.9.4 are built into its static library too, but not linked into libcppZarr:
   c-blosc2's library comes first on the link line and defines the same names, so c-blosc's calls go to c-blosc2's
   BloscLZ and LZ4 1.10.0 (the linker's map and the version strings in the library). Its bundled Zstandard 1.5.6 is not
-  built: c-blosc uses the Zstandard 1.6.0 below. Its zlib is not built either: c-blosc uses the zlib above. Its
-  `LICENSES/` folder is kept whole; the files that apply are `BITSHUFFLE.txt` and `ZLIB.txt`, and `LZ4.txt` and
-  `FASTLZ.txt` are those of the copies built but not linked (Snappy and zlib-ng are not built, and `STDINT.txt` is
-  for MSVC builds).
+  built: c-blosc uses the Zstandard 1.6.0 below. Its zlib is not built either: c-blosc uses the zlib above. On
+  Windows its `blosc.c` includes its threads emulation (`win32/pthread.c`, MIT, Copyright (C) 2009 Andrzej K.
+  Haczewski), whose terms are in that file's header: `win32-pthread.c-header.txt` is its first 29 lines, unchanged.
+  Its `LICENSES/` folder is kept whole; the file that applies is `BITSHUFFLE.txt`, `LZ4.txt` and `FASTLZ.txt` are
+  those of the copies built but not linked, and `ZLIB.txt` is that of its bundled zlib, which is not built (Snappy
+  and zlib-ng are not built either, and `STDINT.txt` is for MSVC builds).
 - **c-blosc2 2.23.1**: its BloscLZ, shuffle and bitshuffle code, its filters and codecs (the Blosc team's), and from
   its `internal-complibs/` LZ4 1.10.0. Its bundled Zstandard 1.5.7 is not built: c-blosc2 uses the Zstandard 1.6.0
   below (and zlib-ng is not built: c-blosc2 uses the zlib above).
   Its plugins carry two other works: the zfp 0.5.5 codec and, in the ndlz codec, xxHash 0.8.2, whose license files
   (c-blosc2 carries their sources but not these files) are from
   https://github.com/LLNL/zfp/releases/download/0.5.5/zfp-0.5.5.tar.gz and
-  https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.2.tar.gz. Its `LICENSES/` folder is kept whole.
+  https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.2.tar.gz. On Windows it compiles its threads emulation
+  (`win32/threading.c`, MIT, Copyright (C) 2009 Andrzej K. Haczewski) into libcppZarr, whose terms are in that file's
+  header: `win32-threading.c-header.txt` is its first 29 lines, unchanged. Its `LICENSES/` folder is kept whole.
 - **Zstandard 1.6.0**: cpp-zarr compiles it from zstd's release tarball into a static library of its own, which
-  c-blosc, c-blosc2 and cpp-zarr itself (the Zarr `zstd` codec) all use.
+  c-blosc, c-blosc2 and cpp-zarr itself (the Zarr `zstd` codec) all use. c-blosc2 calls its dictionary builder, so
+  libcppZarr also contains that builder's `divsufsort.c` (libdivsufsort-lite, MIT, Copyright (c) 2003-2008 Yuta
+  Mori), whose terms are in that file's header and not in zstd's `LICENSE`: `divsufsort.c-header.txt` is the first
+  25 lines of zstd 1.6.0's `lib/dictBuilder/divsufsort.c`, unchanged. libcppTiff does not link the dictionary
+  builder.
 - **nlohmann/json 3.12.0**: header-only, compiled in. MIT; the parts of its headers by other authors are MIT too, by
   their SPDX tags.
 - **libuuid 1.0.3** (the standalone libuuid of util-linux): "Modified BSD", Copyright (C) 1996-1999, 2007 Theodore

@@ -155,8 +155,8 @@ jobs:
       # (cpp-tiff 1.7.3's and cpp-zarr 1.7.3's macOS wheels crashed each other in one process, without
       # this package too: both exported their C++ runtime's template code, and the second module ran
       # the first's copy. Since 1.8.0 each keeps its runtime private, and the two work together in
-      # either order: macOS 13 arm64, Python 3.12, with 1.8.0.) Install asks for 1.8.1 or newer, the
-      # versions this package's own readers are built from (with zstd 1.6.0), so that the tests, the
+      # either order: macOS 13 arm64, Python 3.12, with 1.8.0.) Install asks for 1.8.1 (what this
+      # package's readers are built from, with zstd 1.6.0) or newer, so that the tests, the
       # import-order test included, run next to those.
       - name: Python tests
         working-directory: ${{ runner.temp }}
