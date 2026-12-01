@@ -6,7 +6,7 @@ name: Wheels
 # as it is built, its contents are listed and checked (python/tools/check_wheel.py), and the wheels
 # are kept as the run's artifacts. Then each system's wheel is installed for Python 3.12 and 3.14
 # next to numpy, scipy, cpp-tiff and cpp-zarr from PyPI and the tests run again, the import-order
-# test included (see the last step for macOS). Nothing is uploaded to PyPI.
+# test included. Nothing is uploaded to PyPI.
 
 on:
   workflow_dispatch:
@@ -147,34 +147,17 @@ jobs:
 
       - name: Install
         run: |
-          python -m pip install numpy scipy cpp-tiff cpp-zarr
+          python -m pip install numpy scipy 'cpp-tiff>=1.8.1' 'cpp-zarr>=1.8.1'
           python -m pip install --no-index --find-links wheelhouse parallel-imaris-writer
           python -m pip list
 
       # From another folder than the checkout, so that the installed package is the one imported.
-      # cpp-tiff 1.7.3's and cpp-zarr 1.7.3's macOS wheels crash each other in one process, without
-      # this package too (the second module's write runs the first's copy of pybind11's code: both
-      # export it; fixed in their sources, not released yet). Where the two crash, the tests run with
-      # each of them alone, which skips the import-order test, and a warning says so.
+      # (cpp-tiff 1.7.3's and cpp-zarr 1.7.3's macOS wheels crashed each other in one process, without
+      # this package too: both exported their C++ runtime's template code, and the second module ran
+      # the first's copy. Since 1.8.0 each keeps its runtime private, and the two work together in
+      # either order: macOS 13 arm64, Python 3.12, with 1.8.0.) Install asks for 1.8.1 or newer, the
+      # versions this package's own readers are built from (with zstd 1.6.0), so that the tests, the
+      # import-order test included, run next to those.
       - name: Python tests
         working-directory: ${{ runner.temp }}
-        run: |
-          TEST="$GITHUB_WORKSPACE/python/tests/test_python.py"
-          cat > siblings.py <<'EOF'
-          import os, tempfile, numpy as np, cppzarr, cpptiff
-          d = tempfile.mkdtemp()
-          a = np.arange(20 * 30 * 40, dtype=np.uint16).reshape(20, 30, 40)
-          cppzarr.write_zarr(os.path.join(d, 'a.zarr'), a)
-          cpptiff.write_tiff(os.path.join(d, 'a.tif'), a)
-          print('cpp-zarr and cpp-tiff work in one process')
-          EOF
-          if python siblings.py; then
-            python "$TEST"
-          else
-            echo "::warning::cpp-tiff and cpp-zarr crash each other in one process here (without this package): the tests run with each of them alone, the import-order test skipped"
-            python -m pip uninstall -y cpp-tiff
-            python "$TEST"
-            python -m pip install cpp-tiff
-            python -m pip uninstall -y cpp-zarr
-            python "$TEST"
-          fi
+        run: python "$GITHUB_WORKSPACE/python/tests/test_python.py"

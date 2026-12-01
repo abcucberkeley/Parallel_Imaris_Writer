@@ -171,27 +171,43 @@ endif()
 # Point blosc2 at the shared zlib via find_package(ZLIB) instead.
 set(PREFER_EXTERNAL_ZLIB ON CACHE BOOL "" FORCE)
 # The two libraries link their C++ runtime (libstdc++), LZ4, zlib, blosc, zstd and libtiff
-# statically and, as their releases are built, export all of it. Built here they export only
+# statically, and up to 1.7.3 exported all of it (1.8.0 keeps the C++ runtime private by default, and
+# on Linux cpp-tiff 1.8.1 its zstd, libdeflate and zlib too; cpp-tiff still exports the libtiff API,
+# and on macOS both export zstd's). Built here they export only
 # their own API (piw_reader_exports below), and every program and library of this project brings
 # its own runtime, LZ4 and zlib (piw_link_like_executable): none of them binds a symbol of these
 # to a reader library. Bound to the readers' copies, a program ran two C++ runtimes at once (on
 # macOS iostreams, locales and std::filesystem copies aborted silently), and the LZ4 compressing
 # every .ims chunk was whichever one cpp-zarr bundled. tests/runtime_isolation.cmake checks it.
-# CPPZARR_PRIVATE_RUNTIME is cpp-zarr's own switch for this on Linux (--exclude-libs,ALL); left off
-# on macOS, where newer cpp-zarr versions add an unexported-symbols list that our exported-symbols
-# list (piw_reader_exports) already covers.
-if(APPLE)
-  set(CPPZARR_PRIVATE_RUNTIME OFF CACHE BOOL "" FORCE)
-else()
-  set(CPPZARR_PRIVATE_RUNTIME ON CACHE BOOL "" FORCE)
-endif()
+# CPPTIFF_PRIVATE_RUNTIME and CPPZARR_PRIVATE_RUNTIME, the libraries' own switches for this (on by
+# default since 1.8.0: a version script on Linux, an unexported-symbols list on macOS), are off:
+# piw_reader_exports gives both readers a version script and an exported-symbols list of its own,
+# which keep the runtime private already, and a second one fails the link (GNU ld: "anonymous
+# version tag cannot be combined with other version tags"; ld64 refuses an exported- and an
+# unexported-symbols list together). Windows ignores both. What cpp-tiff 1.8.1 adds on Linux
+# whatever its switch says, --exclude-libs for its zstd, libdeflate and zlib archives, is no version
+# script and goes with ours (whose --exclude-libs,ALL covers those archives already).
+# zstd (1.8.1): each library links one zstd 1.6.0, from zstd's release tarball, which both declare
+# as the FetchContent dependency "zstd". cpp-tiff's declaration comes first and is the one used: it
+# fetches the tarball and builds libzstd.a for libtiff with zstd's own CMake (SOURCE_SUBDIR); cpp-zarr
+# then finds "zstd" populated, compiles its own static library (zstdstaticCPPZARR) from the same
+# sources (its configure stops if they are not zstd 1.6.0), and gives it to c-blosc and c-blosc2 as
+# their external zstd (PREFER_EXTERNAL_ZSTD, ZSTD_INCLUDE_DIR, ZSTD_LIBRARY and ZSTD_DIR, forced; its
+# configure stops too if either compiles its bundled 1.5.6 or 1.5.7). So cpp-tiff stays first below:
+# had cpp-zarr populated "zstd" first, cpp-tiff's FetchContent_MakeAvailable(zstd) would not add
+# zstd's CMake project and its libzstd.a would not exist. Both force ZSTD_INCLUDE_DIR and
+# ZSTD_LIBRARY, each just before its own dependencies read them (libtiff, then c-blosc and c-blosc2),
+# so each gets its library's zstd; this file sets none of the blosc or zstd options, only
+# PREFER_EXTERNAL_ZLIB above, which the zstd wiring does not touch.
+set(CPPTIFF_PRIVATE_RUNTIME OFF CACHE BOOL "" FORCE)
+set(CPPZARR_PRIVATE_RUNTIME OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(cpptiff
     GIT_REPOSITORY https://github.com/abcucberkeley/cpp-tiff.git
-    GIT_TAG        v1.7.3
+    GIT_TAG        v1.8.1
 )
 FetchContent_Declare(cppzarr
     GIT_REPOSITORY https://github.com/abcucberkeley/cpp-zarr.git
-    GIT_TAG        v1.7.3
+    GIT_TAG        v1.8.1
 )
 FetchContent_MakeAvailable(cpptiff cppzarr)
 
