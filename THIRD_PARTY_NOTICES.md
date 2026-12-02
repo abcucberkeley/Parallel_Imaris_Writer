@@ -117,7 +117,7 @@ only):
   built: c-blosc uses the Zstandard 1.6.0 below. Its zlib is not built either: c-blosc uses the zlib above. On
   Windows its `blosc.c` includes its threads emulation (`win32/pthread.c`, MIT, Copyright (C) 2009 Andrzej K.
   Haczewski), whose terms are in that file's header: `win32-pthread.c-header.txt` is its first 29 lines, unchanged.
-  Its `LICENSES/` folder is kept whole; the file that applies is `BITSHUFFLE.txt`, `LZ4.txt` and `FASTLZ.txt` are
+  Its `LICENSES/` folder is kept whole; the file that applies is `BITSHUFFLE.txt`; `LZ4.txt` and `FASTLZ.txt` are
   those of the copies built but not linked, and `ZLIB.txt` is that of its bundled zlib, which is not built (Snappy
   and zlib-ng are not built either, and `STDINT.txt` is for MSVC builds).
 - **c-blosc2 2.23.1**: its BloscLZ, shuffle and bitshuffle code, its filters and codecs (the Blosc team's), and from

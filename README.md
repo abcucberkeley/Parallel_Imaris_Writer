@@ -31,7 +31,12 @@ Windows (x86_64): Windows 10 or newer
 
 ### Installation
 
-The package is not on PyPI yet. Until it is, install a wheel built by the Wheels workflow, or build one from source.
+#### From PyPI
+````
+pip install parallel-imaris-writer
+````
+
+The package also installs the command line as the `parallelimariswriter` command (the same as `python -m parallel_imaris_writer`).
 
 #### A wheel from the Wheels workflow
 The [Wheels workflow](https://github.com/abcucberkeley/Parallel_Imaris_Writer/actions/workflows/wheels.yml) (run by hand, or on a `v*` tag) builds and tests wheels for every supported Python, of any commit. Open a run, download the artifact of your system (`wheels-Linux`, `wheels-macOS` or `wheels-Windows`), unzip it, and install the wheel of your Python, e.g.
@@ -49,13 +54,6 @@ cibuildwheel python --output-dir wheelhouse
 pip install wheelhouse/parallel_imaris_writer-<version>-cp312-cp312-<platform>.whl
 ````
 Or with pip in `python/`: `pip wheel . --no-deps -w dist` (on Mac with `CC=gcc-13 CXX=g++-13`), then bundle the library into the wheel with `auditwheel repair` (Linux), `delocate-wheel` (Mac) or `delvewheel repair` (Windows), pointing them at `python/build/install/lib` (`python/build/install/bin` on Windows), and install the repaired wheel. `python/tools/build_manylinux_wheels.sh` does all of this for Linux inside a manylinux container. A plain `pip install .` does not bundle the library into the package.
-
-#### From PyPI (once it is there)
-````
-pip install parallel-imaris-writer
-````
-
-The package also installs the command line as the `parallelimariswriter` command (the same as `python -m parallel_imaris_writer`).
 
 ### Conventions
 
