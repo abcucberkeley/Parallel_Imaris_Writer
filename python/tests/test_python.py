@@ -12,8 +12,10 @@ Sections:
               process_block_size, block_size, input_bbox (the array's crop), order='F', input_axes and
               x_on_imaris_x (read back with it too); two channels and three time points by patterns in
               name order; the command line with the same options; compressed inputs from cpp-zarr and
-              cpp-tiff when installed; errors (no match, no metadata, a truncated chunk, a box outside,
-              inputs of different sizes, mixed orders, ...) leave nothing behind
+              cpp-tiff when installed, and cpp-zarr's Zarr v3 in F and C order, with and without shards
+              (input_axes from the transpose codec, also inside sharding_indexed); errors (no match, no
+              metadata, a truncated chunk, a box outside, inputs of different sizes, mixed orders, ...)
+              leave nothing behind
   dataset     convert_dataset as PetaKit5D's MATLAB dataset wrapper: the file and path of its command
               line, overwrite, result_dir_name, TIFF datasets, a missing match (None, a warning), a
               list of datasets and one in two folders, inputs of different sizes refused before any
@@ -571,6 +573,47 @@ def test_convert(tmp):
               'cppzarr.write_zarr (zstd) of the (y, x, z) image, and of the array in C order: the same file')
     except ImportError:
         skip('compressed Zarrs: cpp-zarr is not installed')
+
+    # With cpp-zarr: Zarr v3 arrays, input_axes from their order. An F-order array stores its
+    # chunks with a transpose codec, inside sharding_indexed when sharded (as cpp-zarr's writers,
+    # MATLAB's too with 'zarr_format', 3, and zarr-python put it); every axis has its own size and
+    # voxel size, so swapped axes cannot pass
+    try:
+        import cppzarr
+        v3 = os.path.join(tmp, 'v3')
+        os.makedirs(v3)
+        b = sample((7, 11, 13), np.uint16, seed=31)     # (z, y, x)
+        bimg = np.transpose(b, (1, 2, 0))                # (y, x, z)
+        bvoxel = (1.9, 0.7, 0.3)                          # (dz, dy, dx)
+        bref = write('v3ref', b, voxel_size=bvoxel)
+        for name, data, order, chunks, shards in (('f', bimg, 'F', (4, 8, 4), None),
+                                                  ('fs', bimg, 'F', (4, 4, 4), (8, 8, 4)),
+                                                  ('c', b, 'C', (4, 8, 4), None),
+                                                  ('cs', b, 'C', (4, 4, 4), (4, 8, 8))):
+            path = os.path.join(v3, f'CamA_{name}.zarr')
+            cppzarr.write_zarr(path, data, order=order, zarr_format=3, chunks=chunks, shards=shards)
+            with open(os.path.join(path, 'zarr.json')) as f:
+                codecs = json.load(f)['codecs']
+            # (the codecs as the test means them: the transpose only in the shards' codecs if sharded)
+            chunk_codecs = codecs[0]['configuration']['codecs'] if shards else codecs
+            stored = [c['configuration']['order'] for c in chunk_codecs if c.get('name') == 'transpose']
+            what = f"a Zarr v3 in {order} order{' with shards' if shards else ''}, transpose {stored}"
+            check(codecs[0]['name'] == ('sharding_indexed' if shards else 'transpose' if order == 'F' else 'bytes')
+                  and stored == ([[2, 1, 0]] if order == 'F' else []), what + ': written as expected')
+            check(same_file(bref, convert('v3' + name, files=path, voxel_size=bvoxel, channel_names=['CamA'])),
+                  what + ': the file of write_ims of its (z, y, x) array')
+        # The command line (its inputs (y, x, z), -v dy,dx,dz) on the sharded F-order array
+        sf = os.path.join(tmp, 'v3sf')
+        os.makedirs(sf)
+        shutil.copytree(os.path.join(v3, 'CamA_fs.zarr'), os.path.join(sf, 'CamA_t0000.zarr'))
+        r = subprocess.run([sys.executable, '-m', 'parallel_imaris_writer', '-P', 'CamA', '-F', sf, '-o', v3,
+                            '-n', 'cli', '-r', 'zarr', '-v', '0.7,0.3,1.9'],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        p = convert('v3sf', folders=sf, channel_patterns='CamA', voxel_size=bvoxel, start_time=None)
+        check(r.returncode == 0 and same_file(os.path.join(v3, 'cli.ims'), p),
+              f'the command line on the sharded F-order Zarr v3: the file of convert_to_ims (exit code {r.returncode})')
+    except ImportError:
+        skip('Zarr v3 input: cpp-zarr is not installed')
     try:
         import cpptiff
         ct = os.path.join(tmp, 'lzw.tif')

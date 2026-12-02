@@ -475,9 +475,39 @@ def _file_grid(files):
     return [_paths(channel, 'files[channel]') for channel in items]
 
 
+def _v3_name(codec):
+    # A Zarr v3 codec's name: {"name": ..., "configuration": {...}}, or just its name
+    name = codec.get('name') if isinstance(codec, Mapping) else codec
+    if not isinstance(name, str):
+        raise ValueError('a codec without a name')
+    return name
+
+
+def _v3_transpose(codecs, ndim):
+    # The stored axes of the transpose codec that leads a list of Zarr v3 codecs (None: none) and
+    # the codecs after it, as cpp-zarr's parseV3Codecs reads them; ValueError for what it refuses
+    # (no codecs, a codec without a name, two transposes, an order that is not "C", "F" or a
+    # permutation of the axes)
+    if not isinstance(codecs, list) or not codecs:
+        raise ValueError('no codecs')
+    axes, i = None, 0
+    while i < len(codecs) and _v3_name(codecs[i]) == 'transpose':
+        config = codecs[i].get('configuration') if isinstance(codecs[i], Mapping) else None
+        order = config.get('order') if isinstance(config, Mapping) else None
+        if axes is not None or not (order in ('C', 'F') or (
+                isinstance(order, list) and all(type(d) is int for d in order) and sorted(order) == list(range(ndim)))):
+            raise ValueError('a transpose codec cpp-zarr refuses')
+        axes = list(range(ndim)) if order == 'C' else list(range(ndim - 1, -1, -1)) if order == 'F' else order
+        i += 1
+    return axes, codecs[i:]
+
+
 def _zarr_order(path):
-    # 'C' or 'F' of a Zarr's metadata (v2 .zarray "order"; v3 zarr.json: F when a transpose codec
-    # reverses the axes, as cpp-zarr reads it), None when it has none that can be read
+    # 'C' or 'F' of a Zarr's metadata, as cpp-zarr reads it: v2 .zarray "order"; v3 zarr.json F when
+    # the transpose codec of its chunks (inside sharding_indexed for a sharded array, where
+    # cpp-zarr writes it) reverses the axes, C without one or for another permutation. None when it
+    # has none that can be read, or a transpose or sharding cpp-zarr refuses (a transpose outside
+    # the shards, shards inside shards): such arrays are left to the library, which refuses them
     try:
         with open(os.path.join(path, '.zarray'), 'rb') as f:
             order = json.load(f).get('order')
@@ -488,11 +518,14 @@ def _zarr_order(path):
         with open(os.path.join(path, 'zarr.json'), 'rb') as f:
             meta = json.load(f)
         ndim = len(meta['shape'])
-        for codec in meta.get('codecs') or []:
-            if isinstance(codec, Mapping) and codec.get('name') == 'transpose':
-                order = (codec.get('configuration') or {}).get('order')
-                return 'F' if order == 'F' or order == list(range(ndim - 1, -1, -1)) else 'C'
-        return 'C'
+        axes, rest = _v3_transpose(meta['codecs'], ndim)
+        if rest and _v3_name(rest[0]) == 'sharding_indexed':
+            if axes is not None:
+                return None
+            axes, rest = _v3_transpose(rest[0]['configuration']['codecs'], ndim)
+            if rest and _v3_name(rest[0]) == 'sharding_indexed':
+                return None
+        return 'F' if ndim > 1 and axes == list(range(ndim - 1, -1, -1)) else 'C'
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
