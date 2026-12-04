@@ -1,6 +1,7 @@
 // Placement VFD for the single-file cluster output: see monovfd.h for the file layout and the driver rules.
 #include "monovfd.h"
 #include "H5FDdevelop.h"
+#include "h5plugins.h"   // piwNoFilterPlugins
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -30,7 +31,7 @@ const int LZ4_FILTER=32004;
 size_t lz4Noop(unsigned,size_t,const unsigned int*,size_t,size_t*,void**){ return 0; }
 const H5Z_class2_t NOOP_LZ4={H5Z_CLASS_T_VERS,(H5Z_filter_t)LZ4_FILTER,1,1,
     "HDF5 lz4 filter; see http://www.hdfgroup.org/services/contributions.html",NULL,NULL,(H5Z_func_t)lz4Noop};
-bool ensureLZ4(){ return H5Zfilter_avail(LZ4_FILTER)>0||H5Zregister(&NOOP_LZ4)>=0; }
+bool ensureLZ4(){ piwNoFilterPlugins(); return H5Zfilter_avail(LZ4_FILTER)>0||H5Zregister(&NOOP_LZ4)>=0; }
 
 hid_t fileType(unsigned dtype){
     switch(dtype){ case MONO_U8: return H5T_STD_U8LE; case MONO_U16: return H5T_STD_U16LE;

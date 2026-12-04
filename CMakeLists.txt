@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.18)
+cmake_minimum_required(VERSION 3.26)   # HDF5 2.x needs 3.26
 
 project(
   parallel-imaris-writer
@@ -147,7 +147,7 @@ set(LZ4_INCLUDE_DIR "${lz4_SOURCE_DIR}/lib")
 # (eCompressionAlgorithmLShuffleLZ4), and H5Pset_deflate still links fine without
 # the deflate filter -- so we skip the fragile "point HDF5 at an in-tree zlib" wiring.
 # ---------------------------------------------------------------------------
-set(HDF5_ENABLE_Z_LIB_SUPPORT OFF CACHE BOOL "" FORCE)
+set(HDF5_ENABLE_ZLIB_SUPPORT OFF CACHE BOOL "" FORCE)
 set(HDF5_ENABLE_SZIP_SUPPORT  OFF CACHE BOOL "" FORCE)
 set(HDF5_BUILD_HL_LIB   OFF CACHE BOOL "" FORCE)
 set(HDF5_BUILD_CPP_LIB  OFF CACHE BOOL "" FORCE)
@@ -160,11 +160,18 @@ set(BUILD_TESTING       OFF CACHE BOOL "" FORCE)
 # HDF5's _Float16 support uses FLT16_MAX, which GCC 15's MinGW headers don't define
 # (the HDF5 build fails); the .ims files never store 16-bit floats.
 set(HDF5_ENABLE_NONSTANDARD_FEATURE_FLOAT16 OFF CACHE BOOL "" FORCE)
+# Without thread support, as 1.14 was built: with it, HDF5 2.3 keeps one error stack per thread, while
+# ImarisWriter turns HDF5's error printing off once, on the thread that creates the converter, and writes
+# from its writer thread (which probes for each dataset with H5Dopen first), so every probe would print
+# HDF5-DIAG text. PIW calls HDF5 from one thread at a time, as before.
+set(HDF5_ENABLE_THREADS OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(hdf5
-    URL      https://github.com/HDFGroup/hdf5/releases/download/hdf5_1.14.6/hdf5-1.14.6.tar.gz
-    URL_HASH SHA256=e4defbac30f50d64e1556374aa49e574417c9e72c6b1de7a4ff88c4b1bea6e9b
+    URL      https://github.com/HDFGroup/hdf5/releases/download/2.3.0/hdf5-2.3.0.tar.gz
+    URL_HASH SHA256=cd462ef0578927ae75f9e010a806b0dd28f19152db2abf6919cb94f9d5b9b8b0
 )
 FetchContent_MakeAvailable(hdf5)
+# HDF5's config/CacheURLs.cmake caches ZLIB_VERSION "1.3.2", which libtiff's FindZLIB would report for PIW's zlib.
+unset(ZLIB_VERSION CACHE)
 # HDF5 compiles its configure summary into every binary that links it (H5build_settings.c, printed
 # when a program's HDF5 headers and library disagree); the compilers' absolute paths in it are
 # replaced by their file names.

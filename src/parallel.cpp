@@ -597,7 +597,7 @@ static Status readPartLevel(const std::string& p,size_t r,const Vec3& S,std::vec
             hsize_t off[3]={cz*b[2],cy*b[1],cx*b[0]}, n=0; uint32_t fm=0;
             if(H5Dget_chunk_storage_size(d,off,&n)<0||n==0){ s=bad; break; }
             cbuf.resize((size_t)n);
-            if(H5Dread_chunk(d,H5P_DEFAULT,off,&fm,cbuf.data())<0){ s=bad; break; }
+            if(piwReadRawChunk(d,off,&fm,cbuf.data(),cbuf.size())<0){ s=bad; break; }
             Status ds=decodeChunk(cbuf.data(),cbuf.size(),vox,raw);
             if(!ds.ok()) s=Status::fail("thumbnail: "+p+":"+dp+": "+ds.message);
             else chunkToVolume((const uint16_t*)vox.data(),b,cx,cy,cz,size,vol.data());

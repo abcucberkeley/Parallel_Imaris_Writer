@@ -26,6 +26,7 @@
 #include "parallelimariswriter.h"
 #include "imsmeta.h"
 #include "piwfile.h"
+#include "h5plugins.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -845,6 +846,7 @@ Status ImsWriter::open(DataType aDataType, const bpConverterTypesC_Size5D& aImag
     bpConverterTypesC_String aApplicationVersion = PIW_VERSION;
     bpConverterTypesC_ProgressCallback aProgressCallback = mCallbacks.progress ? onProgress : NULL;
 
+    piwNoFilterPlugins();   // before ImarisWriter registers its LZ4 filter
     mConverter = bpImageConverterC_Create(
                 vType, &mImageSize, &aSample,
                 &aDimensionSequence, &mBlockSize,

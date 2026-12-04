@@ -725,7 +725,7 @@ Status dataCrc(hid_t aDataset, const std::string& aPath, uint64_t& aChunks, uint
         putLittleEndian(vHeader + 24, vChunk.size);
         vBytes.resize((size_t)vChunk.size);
         uint32_t vMask = 0;
-        if(vChunk.size && H5Dread_chunk(aDataset, H5P_DEFAULT, vChunk.offset, &vMask, vBytes.data()) < 0){
+        if(vChunk.size && piwReadRawChunk(aDataset, vChunk.offset, &vMask, vBytes.data(), vBytes.size()) < 0){
             return Status(Code::ReadFailed, "could not read a chunk of " + aPath);
         }
         vChunk.crc = crcBytes(crcBytes(crc32(0L, Z_NULL, 0), vHeader, sizeof(vHeader)), vBytes.data(), vBytes.size());
@@ -1087,7 +1087,7 @@ Status readLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepoint
                 if(vRaw.stored){
                     vRaw.bytes.resize((size_t)vStored);
                     uint32_t vReadMask = 0;
-                    if(H5Dread_chunk(vData, H5P_DEFAULT, vOffset, &vReadMask, vRaw.bytes.data()) < 0){
+                    if(piwReadRawChunk(vData, vOffset, &vReadMask, vRaw.bytes.data(), vRaw.bytes.size()) < 0){
                         return Status(Code::ReadFailed, "could not read a chunk of " + vPath);
                     }
                     vRaw.mask = vReadMask;

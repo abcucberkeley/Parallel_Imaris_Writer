@@ -225,8 +225,9 @@ static bool sameData(const fs::path& fa, const fs::path& fb){
                         std::printf("  DIFFERS: %s chunk %llu size/coord\n", path, (unsigned long long)i); ok=false; break;
                     }
                     std::vector<char> ba(sza), bb(szb); unsigned fm;
-                    H5Dread_chunk(da, H5P_DEFAULT, off, &fm, ba.data());
-                    H5Dread_chunk(db, H5P_DEFAULT, off, &fm, bb.data());
+                    if(piwReadRawChunk(da, off, &fm, ba.data(), ba.size()) < 0 || piwReadRawChunk(db, off, &fm, bb.data(), bb.size()) < 0){
+                        std::printf("  DIFFERS: %s chunk %llu cannot be read\n", path, (unsigned long long)i); ok=false; break;
+                    }
                     if(ba != bb){ std::printf("  DIFFERS: %s chunk %llu bytes\n", path, (unsigned long long)i); ok=false; break; }
                     ++nchunks;
                 }

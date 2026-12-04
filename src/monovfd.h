@@ -24,9 +24,10 @@
 //              must not touch [1 MiB, rawEnd) and is written.
 //   truncate : requires EOA >= rawEnd; the file ends at EOA. Close fsyncs.
 //
-// HDF5 is pinned at 1.14.6. This relies on H5FD__alloc_real calling the driver's `alloc` for raw data and on
-// raw allocations bypassing the aggregators (no AGGREGATE_SMALLDATA); monocoretest re-validates both, so
-// run it after any HDF5 bump. Linux and macOS only: on Windows every function reports "not supported".
+// HDF5 is pinned at 2.3.0 (monoCore, mono, cluster, types and monoScale pass with it, as with 1.14.6). This
+// relies on H5FD__alloc_real calling the driver's `alloc` for raw data and on raw allocations bypassing the
+// aggregators (no AGGREGATE_SMALLDATA); monocoretest re-validates both, so run it after any HDF5 bump.
+// Linux and macOS only: on Windows every function reports "not supported".
 // Not thread-safe (HDF5 is not either): one session per file, used from one thread.
 #include "hdf5.h"
 #include <cstddef>

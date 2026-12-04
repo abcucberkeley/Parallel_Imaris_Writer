@@ -141,4 +141,7 @@ heap-use-after-free in `bpMemoryManager::ReturnMemory`, from `bpThreadPool::Trea
     (V18, V18) too. With HDF5 1.14 this changes nothing: the library raised the default low bound to
     V18 on opening a file with a version-2 superblock, which every output has. HDF5 2.x no longer
     does, and its defaults allow newer formats than 1.14 wrote. The `fileFormat` test checks the
-    structures that follow from the pin (`tests/formattest.cpp`).
+    structures that follow from the pin (`tests/formattest.cpp`). With HDF5 2.3.0 the pin is a
+    safeguard: the default reopen, with the bounds (V18, V200), writes the same structures for every
+    object PIW creates, so the test would not notice a lost pin; it would notice a later library
+    whose defaults write other structures.

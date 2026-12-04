@@ -22,7 +22,7 @@ In the wheels the libraries are in `parallel_imaris_writer.libs/` (Linux and Win
 | Component | Version | License (SPDX) | In | License file(s) |
 |---|---|---|---|---|
 | ImarisWriter | commit `b128e6e` (with Parallel_Imaris_Writer's modified files) | Apache-2.0 | the program, the library | `licenses/ImarisWriter-b128e6e/LICENSE.txt`, `licenses/ImarisWriter-b128e6e/NOTICE` |
-| HDF5 | 1.14.6 | BSD-3-Clause-style (HDF5's own terms, with LBNL's for parts) | the program, the library | `licenses/hdf5-1.14.6/COPYING`, `licenses/hdf5-1.14.6/COPYING_LBNL_HDF5` |
+| HDF5 | 2.3.0 | BSD-3-Clause | the program, the library | `licenses/hdf5-2.3.0/LICENSE` |
 | LZ4 | 1.10.0 | BSD-2-Clause (its `lib/`) | the program, the library, libcppZarr (in c-blosc2) | `licenses/lz4-1.10.0/LICENSE`, `licenses/lz4-1.10.0/lib/LICENSE` |
 | zlib | 1.4 | Zlib | the program, the library, libcppTiff, libcppZarr | `licenses/zlib-1.4/LICENSE` |
 | cpp-tiff | 1.8.1 | BSD-3-Clause | libcppTiff | `licenses/cpp-tiff-1.8.1/LICENSE` |
@@ -50,13 +50,12 @@ Compiled statically into the program and the library (all platforms). A few of i
 copies kept in this repository's `third_party/imariswriter/overrides/`, whose README lists the changes; `NOTICE` (a
 copy of `third_party/imariswriter/NOTICE`) says so. `LICENSE.txt` is ImarisWriter's own.
 
-## HDF5 1.14.6
+## HDF5 2.3.0
 
-Source: https://github.com/HDFGroup/hdf5/releases/download/hdf5_1.14.6/hdf5-1.14.6.tar.gz
+Source: https://github.com/HDFGroup/hdf5/releases/download/2.3.0/hdf5-2.3.0.tar.gz
 
-Its C library, compiled statically into the program and the library (all platforms). `COPYING` names the
-contributors; limited portions come with the terms of their developer, LBNL, in `COPYING_LBNL_HDF5` (as `COPYING`
-says).
+Its C library, compiled statically into the program and the library (all platforms). `LICENSE` holds its terms
+and names the contributors.
 
 ## LZ4 1.10.0
 

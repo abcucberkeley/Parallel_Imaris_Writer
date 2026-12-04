@@ -49,6 +49,7 @@
 #include <vector>
 
 #include "hdf5.h"
+#include "../src/h5rawchunk.h"   // piwReadRawChunk: H5Dread_chunk of HDF5 1.14 and 2.x
 #include "lz4.h"
 
 namespace imsutil {
@@ -287,7 +288,7 @@ inline bool listChunks(hid_t d, std::vector<Chunk>& out){
 inline bool readRawChunk(hid_t d, const Chunk& c, std::vector<uint8_t>& buf){
     buf.resize((size_t)c.size);
     uint32_t fm = 0;
-    return H5Dread_chunk(d, H5P_DEFAULT, c.off, &fm, buf.data()) >= 0;
+    return piwReadRawChunk(d, c.off, &fm, buf.data(), buf.size()) >= 0;
 }
 inline std::string offStr(const hsize_t* o){
     return "(z,y,x)=(" + std::to_string((unsigned long long)o[0]) + "," + std::to_string((unsigned long long)o[1]) +

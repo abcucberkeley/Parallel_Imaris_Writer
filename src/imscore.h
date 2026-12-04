@@ -9,6 +9,8 @@
 // directory, and takes its options as arguments (the environment variables are only defaults, e.g.
 // chunkBudgetBytes() for PIW_CHUNK_BYTES).
 #include "hdf5.h"
+#include "h5rawchunk.h"   // piwReadRawChunk: H5Dread_chunk of HDF5 1.14 and 2.x
+#include "h5plugins.h"    // piwNoFilterPlugins
 #include <lz4.h>
 #include <nlohmann/json.hpp>
 #include "bpDeriche.h"
@@ -487,6 +489,7 @@ inline size_t lz4_noop(unsigned,size_t,const unsigned int*,size_t,size_t*,void**
 // The LZ4 filter id is registered with a no-op body: chunks are always written/read raw (H5D*_chunk).
 inline bool registerLZ4(){
     static const H5Z_class2_t H5Z_LZ4[1]={{H5Z_CLASS_T_VERS,(H5Z_filter_t)FID,1,1,"HDF5 lz4 filter; see http://www.hdfgroup.org/services/contributions.html",NULL,NULL,(H5Z_func_t)lz4_noop}};
+    piwNoFilterPlugins();
     htri_t avail; { H5Quiet q; avail=H5Zfilter_avail(FID); }
     return avail>0||H5Zregister(H5Z_LZ4)>=0;
 }
