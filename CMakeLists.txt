@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.26)   # HDF5 2.x needs 3.26
 
 project(
   parallel-imaris-writer
-  VERSION 1.2.0
+  VERSION 1.3.0
   LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 11)

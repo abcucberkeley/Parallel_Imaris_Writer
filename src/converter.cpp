@@ -496,7 +496,9 @@ public:
 private:
     Writeback(const Writeback&);
     Writeback& operator=(const Writeback&);
-    void run(int aFd);
+#if defined(__linux__)
+    void run(int aFd);   // the helper thread (Linux only: elsewhere start and stop do nothing)
+#endif
 
     std::mutex mMutex;
     std::condition_variable mWake;
@@ -546,7 +548,6 @@ void Writeback::stop(){
 }
 #else
 void Writeback::start(const std::string&){}
-void Writeback::run(int){}
 void Writeback::stop(){}
 #endif
 
