@@ -25,6 +25,7 @@
 #include "parallelreadzarr.h"
 #include "parallelimariswriter.h"
 #include "imsmeta.h"
+#include "piwfile.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -300,7 +301,12 @@ std::string sizeText(const uint64_t aSize[3]){
 // Removes the partial output after a failure (only a regular file: never a folder of that name).
 void removeOutput(const std::string& aFile){
     struct stat vInfo;
-    if(stat(aFile.c_str(), &vInfo) == 0 && (vInfo.st_mode & S_IFMT) == S_IFREG) remove(aFile.c_str());
+    if(stat(aFile.c_str(), &vInfo) != 0 || (vInfo.st_mode & S_IFMT) != S_IFREG) return;
+    #ifdef _WIN32
+    detail::removeFile(aFile);   // waited for while another program holds the file (piwfile.h)
+    #else
+    remove(aFile.c_str());
+    #endif
 }
 
 // The name a file is written under until it is complete: "<name>.partial", in the same folder.
@@ -317,19 +323,23 @@ Status checkOutputName(const std::string& aFile){
     return Status();
 }
 
-// Renames the complete file to its name, replacing a file of that name (POSIX rename does so in
-// one step; on Windows, where rename does not replace, that file is removed first).
+// Renames the complete file to its name, replacing a file of that name in one step (POSIX rename; on
+// Windows one move that replaces it, waited for while another program holds either file: piwfile.h).
+// When it fails, a file of that name is still there as it was.
 Status renameOutput(const std::string& aFrom, const std::string& aTo){
     #ifdef _WIN32
-    struct stat vInfo;
-    if(stat(aTo.c_str(), &vInfo) == 0 && remove(aTo.c_str()) != 0){
-        return Status(Code::WriteFailed, "Could not replace " + aTo + " with the written file: " + strerror(errno) +
-                      " (is it open in another program?).");
+    const unsigned long vError = detail::replaceFile(aFrom, aTo);
+    if(vError){
+        struct stat vInfo;   // (a read-only file in the way is not held by another program)
+        const bool vTaken = stat(aTo.c_str(), &vInfo) == 0 && (vInfo.st_mode & S_IFMT) == S_IFREG && (vInfo.st_mode & S_IWRITE);
+        return Status(Code::WriteFailed, "Could not rename the written file " + aFrom + " to " + aTo + ": " +
+                      detail::windowsErrorText(vError) + (vTaken ? " (is " + aTo + " open in another program?)." : "."));
     }
-    #endif
+    #else
     if(rename(aFrom.c_str(), aTo.c_str()) != 0){
         return Status(Code::WriteFailed, "Could not rename the written file " + aFrom + " to " + aTo + ": " + strerror(errno) + ".");
     }
+    #endif
     return Status();
 }
 
@@ -854,6 +864,8 @@ void ImsWriter::writeMetadata(){
 
 Status ImsWriter::finish(){
     const Clock::time_point vStart = Clock::now();
+    // One line at the start of each step, so that a slow or stuck end shows where it is.
+    say(mCallbacks, "Finishing the file\n");
     writeMetadata();   // bpImageConverterC_Finish closes the file
     Status vStatus = checkErrors();
     mWriteback.stop();   // joined before the file is checked, renamed or removed
@@ -866,11 +878,13 @@ Status ImsWriter::finish(){
     mFinishSeconds = secondsSince(vStart);
     if(!vStatus.ok()) return vStatus;
     if(mVerify){
+        say(mCallbacks, "Checking the written file\n");
         const Clock::time_point vCheck = Clock::now();
         vStatus = verifyWritten();
         mVerifySeconds = secondsSince(vCheck);
         if(!vStatus.ok()) return vStatus;
     }
+    say(mCallbacks, "Renaming to %s\n", mOutputFile.c_str());
     vStatus = renameOutput(mPartialFile, mOutputFile);
     if(vStatus.ok()){
         mFinished = true;
@@ -1167,26 +1181,18 @@ Status listFolder(const std::string& aFolder, const std::string& aReader,
         const bool vTake = aReader == "tiff" ? isTiffName(dp->d_name) : aReader == "zarr" ? isZarrName(dp->d_name) :
                            isTiffName(dp->d_name) || isZarrName(dp->d_name);
         if(!vTake) continue;
-        #ifdef _WIN32
-        aEntries.push_back(std::make_pair(std::string(dp->d_name), aFolder + "\\" + dp->d_name));
-        #else
-        aEntries.push_back(std::make_pair(std::string(dp->d_name), aFolder + "/" + dp->d_name));
-        #endif
+        aEntries.push_back(std::make_pair(std::string(dp->d_name), detail::joinPath(aFolder, dp->d_name)));
     }
     closedir(dir);
     return Status();
 }
 
-// strcmp order, with Windows' '\' compared as '/' so files sort the same on every platform.
+// strcmp order, with Windows' '\' compared as '/' so files sort the same on every platform (a 0x5C that is the
+// trail byte of a double-byte character is not a '\': piwfile.h's forwardSlashes).
 bool lessPath(const std::string& aA, const std::string& aB){
     #ifdef _WIN32
-    const size_t n = std::min(aA.size(), aB.size());
-    for(size_t i = 0; i < n; ++i){
-        const unsigned char a = aA[i] == '\\' ? '/' : (unsigned char)aA[i];
-        const unsigned char b = aB[i] == '\\' ? '/' : (unsigned char)aB[i];
-        if(a != b) return a < b;
-    }
-    return aA.size() < aB.size();
+    const unsigned vCodePage = detail::fileApiCodePage();
+    return strcmp(detail::forwardSlashes(aA, vCodePage).c_str(), detail::forwardSlashes(aB, vCodePage).c_str()) < 0;
     #else
     return strcmp(aA.c_str(), aB.c_str()) < 0;
     #endif

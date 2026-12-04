@@ -12,6 +12,7 @@
 #include "imsmeta.h"
 #include "monoclaim.h"
 #include "monoidx.h"
+#include "piwfile.h"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -67,7 +68,7 @@ std::string absPath(const std::string& p){
     char b[4096];
 #ifdef _WIN32
     if(!_getcwd(b,sizeof b)) return p;
-    return std::string(b)+"\\"+p;
+    return piw::detail::joinPath(b,p);   // the current folder with '/', as every path PIW builds (piwfile.h)
 #else
     if(!getcwd(b,sizeof b)) return p;
     std::string q=p; while(q.compare(0,2,"./")==0) q.erase(0,2);
@@ -227,7 +228,7 @@ Status journalState(const std::string& wd,bool& sealed,bool& finished,std::strin
 bool singleFile(const PlanFile& pf){ return pf.kind=="series"||pf.store=="mono"; }
 piw::ClusterPlan planOf(const PlanFile& pf){
     piw::ClusterPlan p; p.workdir=pf.wd; p.kind=pf.kind; p.store=pf.kind=="series"?std::string("mono"):pf.store;
-    p.outputFile=!pf.output.empty()?pf.output:pf.wd+"/output.ims";
+    p.outputFile=!pf.output.empty()?pf.output:piw::detail::joinPath(pf.wd,"output.ims");
     p.timepoints=pf.nT; p.channels=pf.nC; p.levels=pf.levels; for(int a=0;a<3;a++) p.size[a]=pf.size[a];
     p.dataType=pf.type; p.stages=pf.stages;
     p.inputAxes=pf.convert.inputAxes; p.xOnImarisX=pf.convert.xOnImarisX;
@@ -383,7 +384,7 @@ Status planValidated(const piw::ClusterPlanOptions& o,piw::ClusterPlan* plan){
     }
     if(co.channelNames.empty()&&o.patterns.size()==co.files.size()) co.channelNames=o.patterns;   // as the command line
     for(std::vector<std::string>& ch:co.files) for(std::string& f:ch) f=absPath(f);
-    co.outputFile=absPath(co.outputFile.empty()?wd+"/output.ims":co.outputFile);
+    co.outputFile=absPath(co.outputFile.empty()?piw::detail::joinPath(wd,"output.ims"):co.outputFile);
     uint64_t size[3]={0,0,0}; piw::DataType type=piw::DataType::UInt16; imsmeta::Metadata md;
     Status s=piw::detail::inspectConversion(co,size,type,md); if(!s.ok()) return s;
     const int nC=(int)co.files.size(), nT=(int)co.files[0].size();
@@ -516,7 +517,7 @@ Status clusterFinish(const std::string& workdir,const std::string& outputFile,co
         const double t0=seconds();
         MonoFinishResult res;
         PlanFile pf; Status s=readPlanFile(workdir,pf); if(!s.ok()) return s;
-        res.outputFile=!outputFile.empty()?outputFile:!pf.output.empty()?pf.output:pf.wd+"/output.ims";
+        res.outputFile=!outputFile.empty()?outputFile:!pf.output.empty()?pf.output:piw::detail::joinPath(pf.wd,"output.ims");
         res.timepoints=pf.nT; res.channels=pf.nC; res.levels=pf.levels;
         bool sealed=false, finished=false; std::string ff;
         if(singleFile(pf)){ s=journalState(pf.wd,sealed,finished,ff); if(!s.ok()) return s; }

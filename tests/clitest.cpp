@@ -13,6 +13,12 @@
 //     given twice, .tiff and .TIF, a folder holding X.tif and X.zarr (only the reader's files), two
 //     folders (2 + 1 files), 12 time points created in shuffled order (ordered by name), '%' in a
 //     file and in a folder name, a space in a path, 100 channels
+//   - paths: timepoints.txt's list, the output verified by its name and that name in --no-overwrite's
+//     line, for -F and -o as the system writes them and with a trailing separator, on Windows also
+//     with '/' and with '/' and '\' mixed: the folder, '/' and the name (on Windows with '/' only);
+//     the output ends with the lines of the file's end (finishing, checking, renaming to that name)
+//   - Windows: arguments arrive as typed (no wildcard expansion): -F and -o as \\?\ folders convert, a
+//     pattern holding '*' is not found under that name
 //   - output: a folder nested three levels deep (created), a folder that cannot be created, a
 //     timepoints.txt that cannot be written (a warning only)
 //   - inputs that used to crash: bad zarr metadata, a corrupt chunk, a TIFF that is not a TIFF
@@ -29,8 +35,10 @@
 //     file, copies of a complete file without one chunk of a Data dataset, without
 //     /DataSetInfo/TimeInfo and without one (timepoint, channel) group (exit 1, one ERROR line each
 //     that names what is missing)
-//   - POSIX only: "~/" with HOME set for the child, an unreadable input folder and an unwritable
-//     output folder (skipped when running as root)
+//   - POSIX only: "~/" with HOME set for the child; ~ as os.path.expanduser takes it (~/x with HOME
+//     set with a trailing '/', unset and empty, ~<current user>/x, ~root/x, an unknown user, a ~ in
+//     the middle: the ERROR line names the expanded path); an unreadable input folder and an
+//     unwritable output folder (skipped when running as root)
 // C stdio for file I/O (no iostreams, no std::filesystem copies: see failtest.cpp). The executable
 // is started with posix_spawn, or _spawnv on Windows (no shell, so no quoting of '%' or spaces).
 //   usage: cliTest <path-to-parallelimariswriter> [workdir]
@@ -53,6 +61,7 @@
 #include <sys/stat.h>
 #else
 #include <fcntl.h>
+#include <pwd.h>
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -76,6 +85,13 @@ static void check(bool ok, const std::string& what){
 }
 
 static std::string native(const fs::path& p){ return fs::path(p).make_preferred().string(); }
+// A path as the converter builds it from a folder: on Windows with '/' in place of every '\'.
+static std::string slashed(std::string p){
+#ifdef _WIN32
+    std::replace(p.begin(), p.end(), '\\', '/');
+#endif
+    return p;
+}
 
 // --- inputs ---
 
@@ -192,18 +208,25 @@ static std::string quoteArg(const std::string& a){
 }
 #endif
 
+// HOME for the child (POSIX only): kHomeKeep leaves it as it is, kHomeUnset removes it, kHomeValue sets
+// it to run's home (which may be empty).
+enum HomeMode { kHomeKeep, kHomeUnset, kHomeValue };
+
 // Runs the executable with args (stdout and stderr to their own log files). home: HOME for the
-// child (POSIX only; empty: unchanged).
-static RunResult run(const std::vector<std::string>& args, const std::string& home = std::string()){
+// child (POSIX only; empty: unchanged, unless mode says otherwise).
+static RunResult run(const std::vector<std::string>& args, const std::string& home = std::string(),
+                     HomeMode mode = kHomeKeep){
+    if(mode == kHomeKeep && !home.empty()) mode = kHomeValue;
     const int n = gRun++;
     const fs::path outLog = gLogs/("run" + std::to_string(n) + ".out"), errLog = gLogs/("run" + std::to_string(n) + ".err");
     std::string cmd = "$";
     for(const std::string& a : args) cmd += " '" + a + "'";
-    std::printf("  [run %d]%s %s\n", n, home.empty() ? "" : (" HOME=" + home).c_str(), cmd.c_str());
+    std::printf("  [run %d]%s %s\n", n, mode == kHomeKeep ? "" : mode == kHomeUnset ? " (HOME unset)" : (" HOME=" + home).c_str(),
+                cmd.c_str());
     std::fflush(stdout);
     RunResult r;
 #ifdef _WIN32
-    (void)home;
+    (void)home; (void)mode;
     std::vector<std::string> store = {quoteArg(gExe)};
     for(const std::string& a : args) store.push_back(quoteArg(a));
     std::vector<const char*> argv;
@@ -228,8 +251,8 @@ static RunResult run(const std::vector<std::string>& args, const std::string& ho
     for(std::string& a : store) argv.push_back(&a[0]);
     argv.push_back(nullptr);
     std::vector<std::string> envStore;
-    for(char** e = environ; *e; ++e) if(home.empty() || std::strncmp(*e, "HOME=", 5) != 0) envStore.push_back(*e);
-    if(!home.empty()) envStore.push_back("HOME=" + home);
+    for(char** e = environ; *e; ++e) if(mode == kHomeKeep || std::strncmp(*e, "HOME=", 5) != 0) envStore.push_back(*e);
+    if(mode == kHomeValue) envStore.push_back("HOME=" + home);
     std::vector<char*> envp;
     for(std::string& e : envStore) envp.push_back(&e[0]);
     envp.push_back(nullptr);
@@ -324,6 +347,16 @@ static bool sameData(const fs::path& a, const fs::path& b){
 
 #ifndef _WIN32
 static bool isRoot(){ return geteuid() == 0; }
+
+// A user's home folder from the user database without its trailing '/' (the current user's for an empty
+// name); nullopt when there is no such user.
+static std::optional<std::string> homeOf(const std::string& user){
+    const struct passwd* pw = user.empty() ? getpwuid(getuid()) : getpwnam(user.c_str());
+    if(!pw || !pw->pw_dir) return std::nullopt;
+    std::string h = pw->pw_dir;
+    while(!h.empty() && h.back() == '/') h.pop_back();
+    return h;
+}
 #endif
 
 int main(int argc, char** argv){
@@ -507,6 +540,85 @@ int main(int argc, char** argv){
               "timepoints.txt cannot be written: a warning (" + firstLines(r.err) + ")");
     }
 
+    std::printf("[paths the converter builds]\n");
+    {
+        // The input list, timepoints.txt and the output's name are the folder, '/' and the name; on
+        // Windows the folder's '\' are written as '/' (Linux and macOS: the folder as given).
+        // timepoints.txt's "Folder Names:" line repeats -F as typed.
+        const fs::path in = work/"paths_in";
+        writeZarr(in/"CamA_t0000.zarr", d, 0);
+        writeZarr(in/"CamA_t0001.zarr", d, 1);
+        struct Case { std::string what, folder, out, want; };
+        std::vector<Case> cases = {
+            {"-F and -o as the system writes them", native(in), native(work/"out_paths1"), slashed(native(in))},
+            {"-F and -o with a trailing separator", native(in/""), native(work/"out_paths2"/""), slashed(native(in/""))},
+        };
+#ifdef _WIN32
+        cases.push_back({"-F and -o with '/' and a trailing '/'", in.generic_string() + "/", (work/"out_paths3").generic_string() + "/",
+                         in.generic_string() + "/"});
+        cases.push_back({"-F and -o with '/' and '\\' mixed", native(work) + "/paths_in", native(work) + "/out_paths4",
+                         in.generic_string()});
+#endif
+        for(const Case& k : cases){
+            const RunResult r = run({"-r", "zarr", "-F", k.folder, "-P", "CamA", "-o", k.out});
+            const std::string outFile = slashed(k.out) + "/output.ims";
+            const std::string want = "Folder Names: " + k.folder + "\nChannel Pattern: CamA\n" + k.want + "/CamA_t0000.zarr\n" +
+                                     k.want + "/CamA_t0001.zarr\n";
+            std::string got = readText(fs::path(k.out)/"timepoints.txt");
+#ifdef _WIN32
+            got.erase(std::remove(got.begin(), got.end(), '\r'), got.end());   // written in text mode
+#endif
+            check(r.exitCode == 0 && voxelsEqual(outFile, 0, d, {0, 1}) && got == want,
+                  k.what + ": exit " + std::to_string(r.exitCode) + ", timepoints.txt \"" + firstLines(got) + "\" (want \"" +
+                  firstLines(want) + "\")");
+            // (without the progress lines, which the writer's threads report while the file is finished)
+            std::string printed;
+            for(size_t b = 0; b < r.out.size();){
+                size_t e = r.out.find('\n', b);
+                e = e == std::string::npos ? r.out.size() : e + 1;
+                if(r.out.compare(b, 15, "Progress image ") != 0) printed.append(r.out, b, e - b);
+                b = e;
+            }
+#ifdef _WIN32
+            printed.erase(std::remove(printed.begin(), printed.end(), '\r'), printed.end());
+#endif
+            const std::string end = "Finishing the file\nChecking the written file\nRenaming to " + outFile + "\n";
+            check(printed.size() >= end.size() && printed.compare(printed.size() - end.size(), end.size(), end) == 0,
+                  k.what + ": the output ends with finishing, checking and renaming to " + outFile + " (\"" +
+                  firstLines(printed.size() > 200 ? printed.substr(printed.size() - 200) : printed) + "\")");
+            const RunResult v = run({"verify", outFile});
+            check(v.exitCode == 0 && v.out.rfind(outFile + ": complete: ", 0) == 0, k.what + ": verify " + outFile + " (\"" +
+                  firstLines(v.out + v.err) + "\")");
+            const RunResult skip = run({"-r", "zarr", "-F", k.folder, "-P", "CamA", "-o", k.out, "--no-overwrite"});
+            check(skip.exitCode == 0 && skip.out.rfind(outFile + " exists; not converting (--no-overwrite).", 0) == 0,
+                  k.what + ": the output named as " + outFile + " (\"" + firstLines(skip.out) + "\")");
+        }
+    }
+
+#ifdef _WIN32
+    std::printf("[Windows: arguments as typed]\n");
+    {
+        // The MinGW runtime no longer expands wildcards in the arguments (src/main.cpp): a \\?\ folder reaches
+        // the converter as typed (and is joined with '\'), and so does a pattern holding '*'. (TIFF input: cpp-zarr
+        // 1.8.1 cannot read a Zarr by a \\?\ path.)
+        const fs::path in = work/"paths_tif", qo = work/"out_q";
+        writeTiff(in/"CamA_t0000.tif", d, 0);
+        writeTiff(in/"CamA_t0001.tif", d, 1);
+        fs::create_directories(qo);
+        const std::string qin = "\\\\?\\" + native(in), qout = "\\\\?\\" + native(qo);
+        const RunResult r = run({"-r", "tiff", "-F", qin, "-P", "CamA", "-o", qout});
+        std::string got = readText(qo/"timepoints.txt");
+        got.erase(std::remove(got.begin(), got.end(), '\r'), got.end());
+        const std::string want = "Folder Names: " + qin + "\nChannel Pattern: CamA\n" + qin + "\\CamA_t0000.tif\n" + qin +
+                                 "\\CamA_t0001.tif\n";
+        check(r.exitCode == 0 && voxelsEqual(qo/"output.ims", 0, d, {0, 1}) && got == want,
+              "-F and -o as \\\\?\\ folders: exit " + std::to_string(r.exitCode) + ", timepoints.txt \"" + firstLines(got) +
+              "\", stderr \"" + firstLines(r.err) + "\"");
+        expectError("a pattern holding '*' is taken as typed", {"-r", "zarr", "-F", native(in), "-P", "Cam*", "-o", native(out)},
+                    "Given pattern \"Cam*\" was not found", outIms);
+    }
+
+#endif
     std::printf("[inputs that used to crash]\n");
     {
         const fs::path o = work/"out_bad";
@@ -584,7 +696,7 @@ int main(int argc, char** argv){
         writeZarr(bs/"CamA_t0000.zarr", d, 0);
         writeZarr(bs/"CamA_t0001.zarr", {40, 30, 10}, 1);
         expectError("-B inside the first time point only", {"-r", "zarr", "-F", native(bs), "-P", "CamA", "-o", native(out),
-                    "-B", "0,0,0,20,20,15"}, "does not fit in " + native(bs/"CamA_t0001.zarr") + " (40x30x10)", outIms);
+                    "-B", "0,0,0,20,20,15"}, "does not fit in " + slashed(native(bs/"CamA_t0001.zarr")) + " (40x30x10)", outIms);
     }
 
     std::printf("[fail-safe output]\n");
@@ -665,6 +777,38 @@ int main(int argc, char** argv){
         writeTiff(tilde/"CamA_t0000.tif", d, 6);
         expectOk("a ~ inside a folder name", {"-r", "tiff", "-F", native(tilde), "-P", "CamA", "-o", native(work/"out_tilde")},
                  work/"out_tilde"/"output.ims", d, {6});
+        // ~ as a shell and Python's os.path.expanduser take it: the ERROR line of a folder that does not
+        // exist shows the path it was expanded to (nothing is written into any home folder)
+        {
+            const std::string none = "piw_clitest_no_such_folder";
+            const fs::path h1 = work/"home1";
+            fs::create_directories(h1);
+            const struct passwd* me = getpwuid(getuid());
+            const std::string myName = me && me->pw_name ? me->pw_name : "";
+            const std::optional<std::string> myHome = homeOf(""), rootHome = homeOf("root");
+            struct TildeCase { std::string what, arg, home; HomeMode mode; std::optional<std::string> want; };
+            const std::vector<TildeCase> tildes = {
+                {"~/x with HOME set (and a trailing '/')", "~/" + none, native(h1) + "/", kHomeValue, native(h1) + "/" + none},
+                {"~/x with HOME unset: the user database's home", "~/" + none, "", kHomeUnset,
+                 myHome ? std::optional<std::string>(*myHome + "/" + none) : std::nullopt},
+                {"~<current user>/x: the user database's home, not HOME", "~" + myName + "/" + none, native(h1), kHomeValue,
+                 myHome ? std::optional<std::string>(*myHome + "/" + none) : std::nullopt},
+                {"~root/x", "~root/" + none, "", kHomeKeep,
+                 rootHome ? std::optional<std::string>(*rootHome + "/" + none) : std::optional<std::string>("~root/" + none)},
+                {"~nosuchuser_piw/x: unchanged", "~nosuchuser_piw/" + none, "", kHomeKeep, "~nosuchuser_piw/" + none},
+                {"~/x with HOME empty: /x", "~/" + none, "", kHomeValue, "/" + none},
+                {"a ~ in the middle: unchanged", native(work/"mid"/"~"/none), "", kHomeKeep, native(work/"mid"/"~"/none)},
+            };
+            for(const TildeCase& k : tildes){
+                if(!k.want || (k.what.find("current user") != std::string::npos && myName.empty())){
+                    std::printf("  skipped: %s (no user database entry)\n", k.what.c_str());
+                    continue;
+                }
+                const RunResult r = run({"-r", "zarr", "-F", k.arg, "-P", "CamA", "-o", native(out)}, k.home, k.mode);
+                check(r.exitCode == 1 && countErrorLines(r.err) == 1 && r.err.find("folder \"" + *k.want + "\"") != std::string::npos,
+                      k.what + ": " + firstLines(r.err) + " (want \"" + *k.want + "\")");
+            }
+        }
         if(isRoot()) std::printf("  skipped: the permission cases (running as root)\n");
         else{
             const fs::path closed = work/"closed";

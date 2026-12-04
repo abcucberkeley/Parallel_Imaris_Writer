@@ -78,8 +78,10 @@ jobs:
         with:
           python-version: '3.12'
 
-      # cibuildwheel's temporary folder outside the runner's profile, so that delvewheel's record
-      # in the wheels (DELVEWHEEL) names no user folder
+      # cibuildwheel's temporary folder outside the runner's profile, so that no file of the wheels
+      # can name a user folder (delvewheel's record of its repair, DELVEWHEEL, holds only its version
+      # line, since it runs with --no-diagnostic: see pyproject.toml; check_wheel.py's --forbid
+      # "$USERPROFILE" still looks for one in every file)
       - name: Temporary folder outside the user profile (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

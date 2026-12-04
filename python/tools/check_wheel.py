@@ -12,11 +12,13 @@ build_manylinux_wheels.sh as well. Checked for each wheel, by its platform tag:
       libwinpthread (and libgcc_s_seh where MinGW's libgomp needs it). No DLL may be named
       libcppTiff.dll, libcppZarr.dll, libgomp-1.dll or libwinpthread-1.dll: cpp-tiff's and
       cpp-zarr's wheels ship DLLs of those names, and Windows takes an already loaded DLL of the
-      same name for the one a library asks for;
+      same name for the one a library asks for; delvewheel's record of the repair (the .dist-info's
+      DELVEWHEEL file) holds its version line only, "Version: <x>": the repair runs with
+      --no-diagnostic, which leaves out its arguments and the folders it searched;
   * the license files: the wheel's .dist-info/licenses/ holds exactly the files setup.py lists
     (license_files: LICENSE, THIRD_PARTY_NOTICES.md and licenses/), each the same as this folder's
     (python/, whose copies the Tests workflow compares with the repository's);
-  * no file of the wheel, binary or text (such as delvewheel's DELVEWHEEL record), holds a --forbid
+  * no file of the wheel, binary or text, holds a --forbid
     text, such as the folder the wheel was built in or the home folder: searched as given, on
     Windows also with / and \\ swapped, and with every backslash doubled (as a Python repr writes it).
 Exits with status 1 when a check fails. Only the standard library is needed.
@@ -122,6 +124,13 @@ def check(path, forbid):
                 errors.append(f"{path}: DLLs named as cpp-tiff's or cpp-zarr's: {taken}")
             else:
                 print("ok    no DLL named as one of cpp-tiff's or cpp-zarr's (" + ', '.join(sorted(TAKEN_DLL_NAMES)) + ')')
+            for record in [n for n in names if re.match(r'^[^/]+\.dist-info/DELVEWHEEL$', n)]:
+                lines = z.read(record).decode(errors='replace').splitlines()
+                if len(lines) == 1 and re.fullmatch(r'Version: \S+', lines[0]):
+                    print(f"ok    {record}: delvewheel's version line only ({lines[0]})")
+                else:
+                    errors.append(f"{path}: {record} holds more than delvewheel's version line (repair with "
+                                  f"--no-diagnostic): {lines[:3]}")
             print('       other DLLs: ' + (', '.join(b for b in bundled if not any(re.match(p, b) for _, p in expected))
                                          or 'none'))
         texts = []

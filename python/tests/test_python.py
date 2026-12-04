@@ -11,13 +11,14 @@ Sections:
               order) and TIFF inputs written here: the file of write_ims of the same array, also with
               process_block_size, block_size, input_bbox (the array's crop), order='F', input_axes and
               x_on_imaris_x (read back with it too); two channels and three time points by patterns in
-              name order; the command line with the same options; compressed inputs from cpp-zarr and
+              name order, as the folder, '/' and the name (on Windows with '/' only; elsewhere a '\\'
+              in a folder's name kept); the command line with the same options; compressed inputs from cpp-zarr and
               cpp-tiff when installed, and cpp-zarr's Zarr v3 in F and C order, with and without shards
               (input_axes from the transpose codec, also inside sharding_indexed); errors (no match, no
               metadata, a truncated chunk, a box outside, inputs of different sizes, mixed orders, ...)
               leave nothing behind
   dataset     convert_dataset as PetaKit5D's MATLAB dataset wrapper: the file and path of its command
-              line, overwrite, result_dir_name, TIFF datasets, a missing match (None, a warning), a
+              line (on Windows written with '/'), overwrite, result_dir_name, TIFF datasets, a missing match (None, a warning), a
               list of datasets and one in two folders, inputs of different sizes refused before any
               output unless input_bbox lies inside all of them
   roundtrip   write_ims then read_ims and ims_info: uint8, uint16, uint32 and float32, order 'C' and
@@ -30,11 +31,14 @@ Sections:
   threads     num_threads changes no default thread count; other Python threads run during a write
               (the GIL is released); two threads writing at once
   progress    progress values never decrease and end at 1.0; a callback that raises stops the write
-              and leaves no file; Ctrl-C (simulated) likewise; verbose prints the messages
+              and leaves no file; Ctrl-C (simulated) likewise; verbose prints the messages, the steps
+              of the file's end (finishing, checking, renaming) last
   metadata    channel names and colors, wavelengths, start time and interval in ims_info
   errors      unsupported types, empty arrays, wrong arguments, unwritable folders: exceptions, the
               process alive, nothing left behind; a final rename that fails (os.replace mocked) keeps
-              the complete temporary file of write_ims and convert_to_ims and names it in the OSError
+              the complete temporary file of write_ims and convert_to_ims and names it in the OSError;
+              on Windows the rename waits for a target held 0.3 s, and fails after about 2 s (the
+              temporary file kept and named) for one held 3 s
   h5py        with h5py and hdf5plugin installed: every level read through h5py equals read_ims
   importorder with scipy, cpp-zarr and cpp-tiff installed: this package imported and used after
               numpy, scipy, cppzarr and cpptiff were used, and before (fresh processes)
@@ -55,6 +59,7 @@ line says when a part is skipped). Exits non-zero on any failure.
 import _thread
 import datetime
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -401,8 +406,9 @@ def interrupt(call, after):
 
 # ---- convert: convert_to_ims and find_input_files
 
-def normalized(files):
-    return [[os.path.normpath(f) for f in channel] for channel in files]
+def slashed(path):
+    # A path as the library builds it from a folder: on Windows with '/' in place of every '\\'
+    return path.replace('\\', '/') if os.name == 'nt' else path
 
 
 def mtime_ns(path):
@@ -511,8 +517,8 @@ def test_convert(tmp):
             write_zarr(os.path.join(multi, f'{name}_t{t:04d}.zarr'), np.transpose(vols[c, t], (1, 2, 0)),
                        chunks=(16, 16, 8))
     files = piw.find_input_files(multi, ['CamA', 'CamB'])
-    expect = [[os.path.join(multi, f'{n}_t{t:04d}.zarr') for t in range(3)] for n in ('CamA', 'CamB')]
-    check(normalized(files) == expect,
+    expect = [[slashed(os.path.join(multi, f'{n}_t{t:04d}.zarr')) for t in range(3)] for n in ('CamA', 'CamB')]
+    check(files == expect,
           'find_input_files: files[channel][timepoint] in name order')
     m = convert('multi', folders=multi, channel_patterns=['CamA', 'CamB'])
     info = piw.ims_info(m)
@@ -531,11 +537,26 @@ def test_convert(tmp):
     write_zarr(os.path.join(both, 'CamA_t0000.zarr'), img, chunks=(32, 32, 16))
     write_tiff(os.path.join(both, 'CamA_t0001.tif'), img)
     raises(ValueError, lambda: piw.find_input_files(both, 'CamA'), 'find_input_files of TIFF and Zarr inputs')
-    check(normalized(piw.find_input_files(both, 'CamA', reader='zarr')) == [[os.path.join(both, 'CamA_t0000.zarr')]] and
-          normalized(piw.find_input_files(both, 'CamA', reader='tiff')) == [[os.path.join(both, 'CamA_t0001.tif')]],
+    check(piw.find_input_files(both, 'CamA', reader='zarr') == [[slashed(os.path.join(both, 'CamA_t0000.zarr'))]] and
+          piw.find_input_files(both, 'CamA', reader='tiff') == [[slashed(os.path.join(both, 'CamA_t0001.tif'))]],
           'find_input_files with a reader takes its files only')
     check(same_file(ref, convert('r', folders=both, channel_patterns='CamA', reader='tiff', voxel_size=voxel)),
           "convert_to_ims(reader='tiff') of a folder with both")
+
+    # The paths: the folder, '/' and the name. On Windows the folder's '\\' are written as '/' (a folder
+    # given with '/', or with both, gives the same strings); on Linux and macOS a '\\' in a folder's name is kept.
+    if os.name == 'nt':
+        want = [[both.replace('\\', '/') + '/CamA_t0000.zarr']]
+        for given in (both, both.replace('\\', '/'), both.replace('\\', '/') + '\\', both + '/'):
+            got = piw.find_input_files(given, 'CamA', reader='zarr')
+            w = want if not given.endswith(('/', '\\')) else [[want[0][0].replace('/CamA', '//CamA')]]
+            check(got == w, f'find_input_files({given!r}) on Windows: {got} (want {w})')
+    else:
+        back = os.path.join(tmp, 'back\\slash')
+        os.makedirs(back)
+        write_zarr(os.path.join(back, 'CamA_t0000.zarr'), img, chunks=(32, 32, 16))
+        got = piw.find_input_files(back, 'CamA')
+        check(got == [[back + '/CamA_t0000.zarr']], f"find_input_files of a folder whose name holds a '\\\\': kept ({got})")
 
     # The command line (python -m parallel_imaris_writer; its X, Y, Z = y, x, z) gives the same file
     cli = os.path.join(tmp, 'cli')
@@ -580,6 +601,12 @@ def test_convert(tmp):
     # voxel size, so swapped axes cannot pass
     try:
         import cppzarr
+        try:
+            v3_writer = 'shards' in inspect.signature(cppzarr.write_zarr).parameters
+        except (ValueError, TypeError):   # no signature to read: an unknown cpp-zarr, taken as too old
+            v3_writer = False
+        if not v3_writer:
+            raise ImportError   # cpp-zarr older than 1.6.0 writes no Zarr v3
         v3 = os.path.join(tmp, 'v3')
         os.makedirs(v3)
         b = sample((7, 11, 13), np.uint16, seed=31)     # (z, y, x)
@@ -613,7 +640,7 @@ def test_convert(tmp):
         check(r.returncode == 0 and same_file(os.path.join(v3, 'cli.ims'), p),
               f'the command line on the sharded F-order Zarr v3: the file of convert_to_ims (exit code {r.returncode})')
     except ImportError:
-        skip('Zarr v3 input: cpp-zarr is not installed')
+        skip('Zarr v3 input: cpp-zarr 1.6.0 or newer is not installed')
     try:
         import cpptiff
         ct = os.path.join(tmp, 'lzw.tif')
@@ -705,7 +732,7 @@ def test_dataset(tmp):
     if rc == 0:
         os.replace(os.path.join(cli_dir, stem + '_abcd.ims'), cli)
     result = piw.convert_dataset(ds, channel_patterns=('CamA', 'CamB'), zarr_file=True, voxel_size=voxel)
-    expect = os.path.join(ds, 'imaris', stem + '.ims')
+    expect = slashed(os.path.join(ds, 'imaris', stem + '.ims'))
     check(rc == 0 and result == [expect] and os.path.isfile(expect),
           f'convert_dataset: <folder>/imaris/<first file>.ims ({result})')
     check(rc == 0 and same_file(cli, expect), "convert_dataset: the file of the MATLAB wrapper's command line")
@@ -718,6 +745,18 @@ def test_dataset(tmp):
           f'convert_dataset: channels, data, voxel size, time points from the names ({info["time_points"]})')
     check(leftovers(os.path.join(ds, 'imaris')) == [stem + '.ims'],
           'convert_dataset: only the .ims in the result folder')
+    # On Windows the path is written with '/' however the folder is given; on Linux and macOS a '\\' in a
+    # folder's name is kept
+    if os.name == 'nt':
+        for given in (ds.replace('\\', '/'), os.path.dirname(ds) + '/' + os.path.basename(ds)):
+            r = piw.convert_dataset(given, channel_patterns=('CamA', 'CamB'), zarr_file=True, voxel_size=voxel)
+            w = given.replace('\\', '/') + '/imaris/' + stem + '.ims'
+            check(r == [w] and os.path.isfile(r[0]), f'convert_dataset({given!r}) on Windows: {r} (want {w})')
+    else:
+        bds = dataset(os.path.join(tmp, 'b\\ds'))
+        r = piw.convert_dataset(bds, channel_patterns=('CamA', 'CamB'), zarr_file=True, voxel_size=voxel)
+        check(r == [bds + '/imaris/' + stem + '.ims'] and os.path.isfile(r[0]),
+              f"convert_dataset of a folder whose name holds a '\\\\': kept ({r})")
 
     # overwrite=False leaves an existing output alone; True writes it again
     os.utime(expect, ns=(10 ** 18, 10 ** 18))
@@ -728,11 +767,11 @@ def test_dataset(tmp):
 
     # result_dir_name; TIFF datasets (the default); defaults of the MATLAB wrapper (0.108, its patterns)
     r = piw.convert_dataset(ds, channel_patterns=['CamB'], zarr_file=True, result_dir_name='other')
-    check(r == [os.path.join(ds, 'other', 'Iter_0000_CamB_ch0_0000001000msecAbs.ims')] and
+    check(r == [slashed(os.path.join(ds, 'other', 'Iter_0000_CamB_ch0_0000001000msecAbs.ims'))] and
           np.allclose(piw.ims_info(r[0])['voxel_size'], 0.108), 'result_dir_name; voxel_size defaults to 0.108')
     tds = dataset(os.path.join(tmp, 'tds'), zarr=False)
     r = piw.convert_dataset(tds, channel_patterns=('CamA', 'CamB'), voxel_size=voxel)
-    check(r == [os.path.join(tds, 'imaris', stem + '.ims')] and crcs(cli) == crcs(r[0]),
+    check(r == [slashed(os.path.join(tds, 'imaris', stem + '.ims'))] and crcs(cli) == crcs(r[0]),
           'a TIFF dataset: the data of the Zarr one')
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter('always')
@@ -749,7 +788,8 @@ def test_dataset(tmp):
         warnings.simplefilter('always')
         r = piw.convert_dataset([ds2, parts, empty], channel_patterns=('CamA', 'CamB'), zarr_file=True,
                                 voxel_size=voxel)
-    check(r == [os.path.join(ds2, 'imaris', stem + '.ims'), os.path.join(parts[0], 'imaris', stem + '.ims'), None] and
+    check(r == [slashed(os.path.join(ds2, 'imaris', stem + '.ims')), slashed(os.path.join(parts[0], 'imaris', stem + '.ims')),
+                None] and
           len([x for x in w if 'does not contain' in str(x.message)]) == 1, f'a list of datasets: {r}')
     check(r[0] and crcs(cli) == crcs(r[0]) and r[1] and crcs(cli) == crcs(r[1]),
           'a dataset in two folders: the data of one folder holding them all')
@@ -1087,6 +1127,10 @@ def test_progress(tmp):
         sys.stdout = captured
     check('Block Sizes: 64,64,64' in text and 'Voxel Sizes: 2.000000,3.000000,1.000000' in text and
           'Current Volume: channel 1, time point 0' in text, f'verbose=True prints the messages ({text!r})')
+    # the end of the file, step by step: written under the temporary name, which Python then renames
+    tail = re.search(r'Finishing the file\nChecking the written file\nRenaming to (.*)\n$', text)
+    check(tail is not None and re.fullmatch(r'v_[0-9a-f]{8}\.ims', os.path.basename(tail.group(1))) is not None and
+          text.count('Finishing the file') == 1, f'verbose=True: finishing, checking and renaming the file, in order, at the end')
 
 
 # ---- metadata
@@ -1216,7 +1260,7 @@ def test_errors(tmp):
             except OSError as e:
                 error = e
         kept = leftovers(folder)
-        path = os.path.join(folder, kept[0]) if len(kept) == 1 else None
+        path = slashed(os.path.join(folder, kept[0])) if len(kept) == 1 else None
         whole = path is not None and complete_ims(path) and np.array_equal(piw.read_ims(path, order=order), data)
         check(isinstance(error, PermissionError) and path is not None and path in str(error) and
               target in str(error) and whole and not os.path.exists(target),
@@ -1224,6 +1268,41 @@ def test_errors(tmp):
         # and the same call without the mock writes the file
         call(target)
         check(leftovers(folder) == sorted(kept + ['r.ims']), f'{name} after it: {leftovers(folder)}')
+
+    # Windows: the final rename waits up to 2 s while another program holds the target (src/piwfile.h's rule);
+    # the time bounds are wide, as a CI runner's own scanner can hold files too
+    if os.name == 'nt':
+        from parallel_imaris_writer import parallel_imaris_writer_wrappers as wrappers
+        folder = os.path.join(tmp, 'rename_held')
+        os.makedirs(folder)
+        target = os.path.join(folder, 'held.ims')
+        for hold in (0.3, 3.0):
+            temporary = os.path.join(folder, f'held_{int(hold * 1000)}.ims')
+            with open(temporary, 'wb') as f:
+                f.write(b'new')
+            with open(target, 'wb') as f:
+                f.write(b'old')
+            handle = open(target, 'rb')   # shared for reading and writing, not for delete
+            timer = threading.Timer(hold, handle.close)
+            timer.start()
+            error = None
+            start = time.monotonic()
+            try:
+                wrappers._rename(temporary, target)
+            except OSError as e:
+                error = e
+            took = time.monotonic() - start
+            timer.join()
+            handle.close()
+            with open(target, 'rb') as f:
+                now = f.read()
+            if hold < 1:
+                check(error is None and 0.25 <= took <= 1.5 and now == b'new' and not os.path.exists(temporary),
+                      f'_rename onto a target held {hold} s: done after {took:.2f} s ({error})')
+            else:
+                check(isinstance(error, OSError) and temporary in str(error) and os.path.exists(temporary) and
+                      1.9 <= took <= 3.0 and now == b'old',
+                      f'_rename onto a target held {hold} s: OSError naming the kept file after {took:.2f} s ({error})')
 
 
 # ---- h5py

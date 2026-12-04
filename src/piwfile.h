@@ -1,0 +1,54 @@
+// The paths and file moves of PIW's own (not named pathutil.h or helperfunctions.h: cpp-tiff and cpp-zarr
+// ship headers of those names on the same include path).
+#ifndef PIW_PIWFILE_H
+#define PIW_PIWFILE_H
+
+#include <string>
+
+namespace piw {
+namespace detail {
+
+// A path in folder: folder + "/" + name. On Windows the folder's '\' are written as '/' first (src/piwfile.cpp), so
+// the paths PIW builds (the input list, the output file, timepoints.txt) read as on Linux for the same folder text;
+// nothing is collapsed ("C:\d\" and "C:/d/" both give "C:/d//name", as Linux gives "d//name"). A folder that
+// starts with \\?\ or \\.\ is left as it is and joined with '\': those forms do not take '/'. In a double-byte
+// code page (932, 936, 949, 950) the byte after a lead byte is part of its character, even when it is 0x5C, and
+// is kept.
+#ifdef _WIN32
+std::string joinPath(const std::string& aFolder, const std::string& aName);
+// aPath with every '\' that is a character of its own written as '/': the byte after a lead byte of aCodePage
+// (IsDBCSLeadByteEx) is skipped. joinPath and the input files' sort order use it with fileApiCodePage().
+std::string forwardSlashes(const std::string& aPath, unsigned aCodePage);
+// The code page the A file functions take char paths in (AreFileApisANSI: CP_ACP, else CP_OEMCP).
+unsigned fileApiCodePage();
+#else
+inline std::string joinPath(const std::string& aFolder, const std::string& aName){
+    return aFolder + "/" + aName;
+}
+#endif
+
+#ifdef _WIN32
+// Windows only (src/piwfile.cpp): moving and removing a file that another program's handle is in the way of. A
+// file cannot be moved or removed while a handle on it is open that does not share it for delete, and a file
+// cannot be replaced while it is open at all: a virus scanner, the indexer, a viewer, or a child process that
+// inherited a handle. Such handles are let go within milliseconds as a rule, so the call is made again (cpp-zarr
+// 1.8.2's rule): on ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION, and on ERROR_ACCESS_DENIED unless the path
+// in the way is a folder or read-only; after pauses of 1, 2, 4 ... 64 ms, then every 64 ms, until it succeeds or
+// 2 s have gone by (steady clock). Any other error fails at once. The paths are char strings in the code page
+// as fopen and stat take them; they are converted to UTF-16 from fileApiCodePage() and passed to the W functions,
+// which take paths longer than MAX_PATH in the \\?\ form (as the C runtime's rename and remove did).
+// Each returns 0, or the Windows error of the last attempt.
+// aFrom to aTo, replacing a file aTo in one step (MoveFileExW, MOVEFILE_REPLACE_EXISTING; both in one folder):
+// when it fails, a file aTo is still there as it was.
+unsigned long replaceFile(const std::string& aFrom, const std::string& aTo);
+unsigned long removeFile(const std::string& aPath);   // DeleteFileW
+// A Windows error as text: the system's message and "(Windows error <n>)".
+std::string windowsErrorText(unsigned long aError);
+// The errno closest to a Windows error (EACCES for a file in use, ENOENT, else EIO), for messages built with strerror.
+int errnoOf(unsigned long aError);
+#endif
+
+}  // namespace detail
+}  // namespace piw
+
+#endif

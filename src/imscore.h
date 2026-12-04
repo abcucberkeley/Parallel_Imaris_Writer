@@ -30,6 +30,7 @@
 #include <sys/stat.h>
 #ifdef _WIN32
 #include <direct.h>
+#include "piwfile.h"
 #endif
 
 namespace imscore {
@@ -205,12 +206,24 @@ inline int64_t ftell64(FILE* f){
 }
 inline bool isDir(const std::string& p){ struct stat s; return stat(p.c_str(),&s)==0&&(s.st_mode&S_IFMT)==S_IFDIR; }
 inline bool fileExists(const std::string& p){ struct stat s; return stat(p.c_str(),&s)==0; }
-// rename that replaces an existing target (POSIX rename does; on Windows the target is removed first)
+// rename that replaces an existing target in one step (POSIX rename does; on Windows one move that replaces it,
+// waited for while another program holds either file: piwfile.h); false with errno set when it fails
 inline bool renameReplace(const std::string& from,const std::string& to){
 #ifdef _WIN32
-    remove(to.c_str());
-#endif
+    const unsigned long e=piw::detail::replaceFile(from,to);
+    if(e) errno=piw::detail::errnoOf(e);
+    return e==0;
+#else
     return rename(from.c_str(),to.c_str())==0;
+#endif
+}
+// remove a file (on Windows waited for while another program holds it: piwfile.h)
+inline void removeFileQuiet(const std::string& p){
+#ifdef _WIN32
+    piw::detail::removeFile(p);
+#else
+    remove(p.c_str());
+#endif
 }
 // mkdir -p
 inline Status makeDirs(const std::string& path){
@@ -246,8 +259,8 @@ inline Status writeFileAtomic(const std::string& p,const void* d,size_t n){
     std::string t=p+".tmp"; FILE* f=fopen(t.c_str(),"wb");
     if(!f) return Status::fail("cannot create "+t+": "+strerror(errno));
     bool ok=(n==0||fwrite(d,1,n,f)==n); int e=errno; ok=(fclose(f)==0)&&ok;
-    if(!ok){ remove(t.c_str()); return Status::fail("cannot write "+t+": "+strerror(e?e:errno)); }
-    if(!renameReplace(t,p)){ e=errno; remove(t.c_str()); return Status::fail("cannot rename "+t+" to "+p+": "+strerror(e)); }
+    if(!ok){ removeFileQuiet(t); return Status::fail("cannot write "+t+": "+strerror(e?e:errno)); }
+    if(!renameReplace(t,p)){ e=errno; removeFileQuiet(t); return Status::fail("cannot rename "+t+" to "+p+": "+strerror(e)); }
     return Status();
 }
 inline bool readFileBytes(const std::string& p,std::vector<uint8_t>& b){

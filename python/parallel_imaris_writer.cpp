@@ -155,11 +155,18 @@ private:
     static void* run(void* aSelf){ static_cast<Worker*>(aSelf)->body(); return NULL; }
     #endif
     void body(){
+        // Declared first, so destroyed last: whatever way body() is left, the waiting thread is told that
+        // the work has ended (it would otherwise wait for ever).
+        struct Done {
+            Worker& mWorker;
+            ~Done(){
+                std::lock_guard<std::mutex> vLock(mWorker.mMutex);
+                mWorker.mDone = true;
+                mWorker.mCondition.notify_all();
+            }
+        } vDone{*this};
         try{ mResult = mWork(); }
         catch(...){ mError = std::current_exception(); }
-        std::lock_guard<std::mutex> vLock(mMutex);
-        mDone = true;
-        mCondition.notify_all();
     }
     std::function<Result()> mWork;
     Result mResult;

@@ -114,7 +114,7 @@ static int run(const std::string& cmd, std::string* out = nullptr, const fs::pat
 static uint64_t fileSize(const fs::path& p){ struct stat st; return stat(p.c_str(), &st) == 0 ? (uint64_t)st.st_size : 0; }
 
 // ---- native-order (storage order) listings: the links of every group and the attributes of every object ----
-// Compared per object path. Three exceptions, compared as sets: the links of the /DataSet/.../Channel c groups
+// Compared per object path. Four exceptions, compared as sets: the links of the /DataSet/.../Channel c groups
 // (Data, Histogram, Histogram1024), whose storage order depends on how ImarisWriter's writer thread interleaves
 // them with the growing chunk indexes (three identical single-node conversions already differ there), the
 // links of /DataSetInfo, whose order in a single-node file depends on the file's allocation history when its
@@ -125,20 +125,30 @@ static uint64_t fileSize(const fs::path& p){ struct stat st; return stat(p.c_str
 // ColorRange, in a header otherwise exactly full: 520 bytes, none free; never on Linux). HDF5 does not guarantee
 // attribute storage order once a header must grow (H5Oalloc.c: "ordering is *not* guaranteed"), and whether it
 // grows in place depends on the file's allocation history; no flipped file was kept, so the exact path is not
-// known. So the single-node file's list is compared as a set, and mono's must be in name order.
+// known. So the single-node file's list is compared as a set, and mono's must be in name order. The same holds for
+// the links of the single-node file's /DataSet/ResolutionLevel N groups (the TimePoint t groups): ImarisWriter
+// creates the TimePoint groups of a level above 0 from its resample threads, so their creation order, and with
+// compact link storage their storage order, depends on which time point's resampling finishes first (a Linux run
+// stored ResolutionLevel 1's as "TimePoint 1, TimePoint 0"); mono's must be in name order.
 struct Listing { std::map<std::string, std::string> attrs, links; std::vector<std::string> notHard; };
 static herr_t attrCb(hid_t, const char* name, const H5A_info_t*, void* ud){ ((std::vector<std::string>*)ud)->push_back(name); return 0; }
 struct LinkList { std::vector<std::string> names; std::vector<int> types; };
 static herr_t linkCb(hid_t, const char* name, const H5L_info2_t* info, void* ud){
     LinkList& l = *(LinkList*)ud; l.names.push_back(name); l.types.push_back((int)info->type); return 0; }
 static std::string joined(const std::vector<std::string>& v){ std::string s; for(auto& n : v) s += " " + n; return s; }
-// aChannelAttrsAsSet: the reference (single-node) file's /DataSetInfo/Channel c attributes sorted (see above)
-static void walkNative(hid_t f, const std::string& path, Listing& w, bool aChannelAttrsAsSet){
+// aReference: the reference (single-node) file, whose /DataSetInfo/Channel c attributes and /DataSet/ResolutionLevel N
+// links are sorted (see above)
+static bool isLevelGroup(const std::string& path){
+    const std::string p = "/DataSet/ResolutionLevel ";
+    return path.size() > p.size() && path.compare(0, p.size(), p) == 0 &&
+           path.find_first_not_of("0123456789", p.size()) == std::string::npos;
+}
+static void walkNative(hid_t f, const std::string& path, Listing& w, bool aReference){
     imsutil::Hid o(H5Oopen(f, path.c_str(), H5P_DEFAULT), H5Oclose);
     if(!o.valid()){ w.attrs[path] = "(cannot open)"; return; }
     std::vector<std::string> attrs; hsize_t idx = 0;
     H5Aiterate2(o, H5_INDEX_NAME, H5_ITER_NATIVE, &idx, attrCb, &attrs);
-    if(aChannelAttrsAsSet && path.rfind("/DataSetInfo/Channel ", 0) == 0) std::sort(attrs.begin(), attrs.end());
+    if(aReference && path.rfind("/DataSetInfo/Channel ", 0) == 0) std::sort(attrs.begin(), attrs.end());
     w.attrs[path] = joined(attrs);
     H5O_info2_t info; H5Oget_info3(o, &info, H5O_INFO_BASIC);
     if(info.type != H5O_TYPE_GROUP) return;
@@ -148,9 +158,10 @@ static void walkNative(hid_t f, const std::string& path, Listing& w, bool aChann
     for(size_t i = 0; i < l.names.size(); i++){
         names.push_back(l.names[i]);
         const std::string child = (path == "/" ? "/" : path + "/") + l.names[i];
-        if(l.types[i] != H5L_TYPE_HARD) w.notHard.push_back(child); else walkNative(f, child, w, aChannelAttrsAsSet);
+        if(l.types[i] != H5L_TYPE_HARD) w.notHard.push_back(child); else walkNative(f, child, w, aReference);
     }
-    if((path.rfind("/DataSet/", 0) == 0 && path.find("/Channel ") != std::string::npos) || path == "/DataSetInfo") std::sort(names.begin(), names.end());
+    if((path.rfind("/DataSet/", 0) == 0 && path.find("/Channel ") != std::string::npos) || path == "/DataSetInfo" ||
+       (aReference && isLevelGroup(path))) std::sort(names.begin(), names.end());
     w.links[path] = joined(names);
 }
 static bool nativeOrder(const fs::path& ref, const fs::path& mono){

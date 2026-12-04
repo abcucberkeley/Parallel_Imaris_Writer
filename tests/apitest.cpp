@@ -10,7 +10,10 @@
 //   - error returns: a .zarr folder without metadata, a truncated chunk, inputs of different
 //     sizes (refused before any output), channels with different numbers of files, a pattern
 //     without a match; the command line exits 1 (not a crash) for the cases that used to crash
-//   - cancel after a few polls; progress never decreasing and ending at 1
+//   - findInputFiles' paths: the folder, '/' and the name, for a folder as the system writes it and with a
+//     trailing separator, on Windows also with '/' and mixed (written with '/' only)
+//   - cancel after a few polls; progress never decreasing and ending at 1; the messages end with
+//     "Finishing the file", "Checking the written file" (only with verify) and "Renaming to <file>"
 //   - ImarisWriter's C interface destroyed without Finish (what the converter does when it stops early)
 //     before the first block, after a few, part-way, after the last one, after a failed write and with
 //     an output folder that does not exist, many times: Destroy returns, the file has no /DataSetInfo
@@ -23,6 +26,13 @@
 //     write replaces it, verify = false skips the check, a folder of that name is refused before any work;
 //     piw::verifyIms on a complete file (its size, counts and chunks), a missing file and a file that is
 //     not HDF5
+//   - Windows: the final rename and the removes wait for another program's handle (src/piwfile.h): a target
+//     or a source held 300 ms is moved after it is let go, a target held 3 s fails after about 2 s with both
+//     files as they were, a folder or a read-only file in the way fails at once, a file held 300 ms is
+//     removed; the old output held for a whole conversion: WriteFailed, the complete .partial kept, the old
+//     output unchanged; held until 300 ms after "Renaming to": written; a \\?\ output path longer than MAX_PATH
+//     converted, replaced, and a failed conversion's partial file removed there; forwardSlashes keeps the trail
+//     byte 0x5C of a double-byte character (code page 932) and turns it into '/' in code page 1252
 //   - two conversions one after the other, two at once from two threads, numThreads (and the
 //     caller's OpenMP setting restored), piw::runCli twice in one process
 //   - metadata (A-10): every /DataSetInfo attribute with the defaults (names "Channel c", R/G/B,
@@ -58,6 +68,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#ifdef _WIN32
+#include <direct.h>   // _wrmdir
+#endif
 #include <iterator>
 #include <mutex>
 #include <random>
@@ -76,6 +90,7 @@
 #include <omp.h>
 #include "parallelimariswriter.h"
 #include "imsmeta.h"             // src/: the metadata helpers both conversion paths use
+#include "piwfile.h"             // src/: the Windows moves and removes that wait for other programs' handles
 #include "imsutil.h"             // independent .ims decoder (imsReadVolume), imsCheckDataSetInfo, imsCompare
 #include "helperfunctions.h"     // cpp-tiff's (getImageSize, getDataType): its folder comes first
 #include "parallelreadtiff.h"    // cpp-tiff
@@ -96,6 +111,13 @@ static void check(bool ok, const std::string& what){
 }
 
 static std::string native(const fs::path& p){ return fs::path(p).make_preferred().string(); }
+// A path as PIW builds it from a folder: on Windows with '/' in place of every '\' (piwfile.h's joinPath).
+static std::string slashed(std::string p){
+#ifdef _WIN32
+    std::replace(p.begin(), p.end(), '\\', '/');
+#endif
+    return p;
+}
 
 // --- inputs ---
 
@@ -311,6 +333,14 @@ static bool progressOk(const Recorder& r){
     if(r.progress.empty()) return false;
     for(size_t i = 1; i < r.progress.size(); ++i) if(r.progress[i] < r.progress[i-1]) return false;
     return r.progress.back() == 1.0f;
+}
+
+// The end of a conversion's messages: "Finishing the file", "Checking the written file" (only with
+// verify) and "Renaming to <file>", each once, in that order, after every other line.
+static bool endsWithFinishLines(const std::string& text, const std::string& file, bool verify){
+    const std::string want = std::string("Finishing the file\n") + (verify ? "Checking the written file\n" : "") + "Renaming to " + file + "\n";
+    return text.size() >= want.size() && text.compare(text.size() - want.size(), want.size(), want) == 0 &&
+           text.find("Finishing the file") == text.size() - want.size();
 }
 
 static size_t countLines(const std::string& text, const std::string& prefix){
@@ -1523,10 +1553,15 @@ static void failSafeTests(const fs::path& work, const fs::path& zdir, const fs::
         const piw::Status s = piw::writeVolumes(o, {v8v}, callbacksFor(rec));
         check(s.ok() && piw::verifyIms(native(work/"fs_noverify.ims")).ok() && !fs::exists(work/"fs_noverify.ims.partial"),
               "verify = false: written and renamed (" + s.message + ")");
+        check(endsWithFinishLines(rec.text, native(work/"fs_noverify.ims"), false),
+              "verify = false: the messages end with finishing and renaming the file, no check");
         piw::ConvertOptions c = optionsFor("zarr", findFiles(zdir, {"CamA"}), work/"fs_noverify2.ims", "");
         c.verify = false;
-        const piw::Status cs = piw::convert(c, callbacksFor(rec));
+        Recorder crec;
+        const piw::Status cs = piw::convert(c, callbacksFor(crec));
         check(cs.ok() && piw::verifyIms(native(work/"fs_noverify2.ims")).ok(), "convert with verify = false (" + cs.message + ")");
+        check(endsWithFinishLines(crec.text, native(work/"fs_noverify2.ims"), false),
+              "convert with verify = false: the messages end with finishing and renaming the file, no check");
     }
     {
         const fs::path dir = work/"fs_dir.ims";
@@ -1546,6 +1581,173 @@ static void failSafeTests(const fs::path& work, const fs::path& zdir, const fs::
               "verifyIms: a missing file NotFound, a text file ReadFailed (" + missing.message + "; " + text.message + ")");
     }
 }
+
+#ifdef _WIN32
+// Holds a file open (fopen: shared for reading and writing, not for delete, so it can be neither moved,
+// replaced nor removed) from construction until release(), or for aMilliseconds after start() on a thread.
+class Holder {
+public:
+    explicit Holder(const fs::path& aFile) : mFile(std::fopen(aFile.string().c_str(), "rb")) {}
+    ~Holder(){ if(mThread.joinable()) mThread.join(); release(); }
+    bool held() const { return mFile != nullptr; }
+    void start(int aMilliseconds){
+        mThread = std::thread([this, aMilliseconds]{ std::this_thread::sleep_for(std::chrono::milliseconds(aMilliseconds)); release(); });
+    }
+    void release(){ std::lock_guard<std::mutex> lock(mMutex); if(mFile){ std::fclose(mFile); mFile = nullptr; } }
+private:
+    std::mutex mMutex;
+    FILE* mFile;
+    std::thread mThread;
+};
+
+static double secondsOf(const std::function<void()>& aCall){
+    const auto t0 = std::chrono::steady_clock::now();
+    aCall();
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+static void writeFile(const fs::path& p, const std::string& text){ std::ofstream(p, std::ios::binary) << text; }
+
+// The final rename and removes on Windows wait up to 2 s for another program's handle (src/piwfile.h). The
+// time bounds are wide: a CI runner's own scanner can hold files too.
+static void windowsMoveTests(const fs::path& work, const fs::path& zdir){
+    std::printf("[Windows: moves and removes that wait for a handle]\n");
+    const fs::path dir = work/"winmove";
+    fs::create_directories(dir);
+    const fs::path src = dir/"src.bin", dst = dir/"dst.bin";
+    {
+        writeFile(src, "new"); writeFile(dst, "old");
+        Holder h(dst); h.start(300);
+        unsigned long e = 1;
+        const double t = secondsOf([&]{ e = piw::detail::replaceFile(src.string(), dst.string()); });
+        check(e == 0 && t >= 0.25 && t <= 1.5 && readText(dst) == "new" && !fs::exists(src),
+              "replaceFile onto a target held 300 ms: done after " + std::to_string(t) + " s (" + std::to_string(e) + ")");
+    }
+    {
+        writeFile(src, "new"); writeFile(dst, "old");
+        Holder h(dst); h.start(3000);
+        unsigned long e = 0;
+        const double t = secondsOf([&]{ e = piw::detail::replaceFile(src.string(), dst.string()); });
+        check(e != 0 && t >= 1.9 && t <= 3.0 && fs::exists(src),
+              "replaceFile onto a target held 3 s: fails after " + std::to_string(t) + " s, the source still there (" +
+              piw::detail::windowsErrorText(e) + ")");
+        h.release();
+        check(readText(dst) == "old", "replaceFile onto a target held 3 s: the target unchanged");
+    }
+    {
+        writeFile(src, "new"); writeFile(dst, "old");
+        Holder h(src); h.start(300);
+        unsigned long e = 1;
+        const double t = secondsOf([&]{ e = piw::detail::replaceFile(src.string(), dst.string()); });
+        check(e == 0 && t >= 0.25 && t <= 1.5 && readText(dst) == "new", "replaceFile of a source held 300 ms: done after " +
+              std::to_string(t) + " s (" + std::to_string(e) + ")");
+    }
+    {
+        writeFile(src, "new");
+        const fs::path folder = dir/"folder";
+        fs::create_directories(folder);
+        unsigned long e = 0;
+        double t = secondsOf([&]{ e = piw::detail::replaceFile(src.string(), folder.string()); });
+        check(e != 0 && t < 0.5 && fs::exists(src) && fs::is_directory(folder),
+              "replaceFile onto a folder: fails at once (" + std::to_string(t) + " s, " + piw::detail::windowsErrorText(e) + ")");
+        const fs::path ro = dir/"readonly.bin";
+        writeFile(ro, "old");
+        fs::permissions(ro, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
+        t = secondsOf([&]{ e = piw::detail::replaceFile(src.string(), ro.string()); });
+        check(e != 0 && t < 0.5 && fs::exists(src) && readText(ro) == "old",
+              "replaceFile onto a read-only file: fails at once (" + std::to_string(t) + " s, " + piw::detail::windowsErrorText(e) + ")");
+        fs::permissions(ro, fs::perms::owner_write, fs::perm_options::add);
+    }
+    {
+        writeFile(dst, "old");
+        Holder h(dst); h.start(300);
+        unsigned long e = 1;
+        const double t = secondsOf([&]{ e = piw::detail::removeFile(dst.string()); });
+        check(e == 0 && t >= 0.25 && t <= 1.5 && !fs::exists(dst), "removeFile of a file held 300 ms: done after " +
+              std::to_string(t) + " s (" + std::to_string(e) + ")");
+    }
+    // End to end: the old output held for the whole conversion, and held until 300 ms after "Renaming to"
+    const fs::path out = dir/"held.ims", partial = dir/"held.ims.partial";
+    std::vector<std::vector<std::string>> files;
+    piw::findInputFiles({native(zdir)}, {"CamA"}, "zarr", files);
+    const piw::ConvertOptions o = optionsFor("zarr", files, out, "");
+    {
+        writeFile(out, "old");
+        Holder h(out);
+        Recorder rec;
+        const piw::Status s = piw::convert(o, callbacksFor(rec));
+        h.release();
+        check(s.code == piw::Code::WriteFailed && s.message.find(native(partial)) != std::string::npos &&
+              s.message.find("Windows error") != std::string::npos && piw::verifyIms(native(partial)).ok() && readText(out) == "old",
+              "the old output held for the whole conversion: WriteFailed, the complete file kept as .partial, the old output unchanged (" +
+              s.message + ")");
+        fs::remove(partial);
+    }
+    {
+        writeFile(out, "old");
+        struct Hook { Recorder rec; Holder* holder; };
+        Holder h(out);
+        Hook hook; hook.holder = &h;
+        piw::Callbacks cb = callbacksFor(hook.rec);
+        cb.user = &hook;
+        cb.message = [](const char* text, void* user){
+            Hook* k = (Hook*)user;
+            onMessage(text, &k->rec);
+            if(!std::strncmp(text, "Renaming to ", 12)) k->holder->start(300);
+        };
+        cb.progress = [](float f, unsigned long long b, void* user){ onProgress(f, b, &((Hook*)user)->rec); };
+        cb.cancel = [](void* user){ return onCancel(&((Hook*)user)->rec); };
+        const piw::Status s = piw::convert(o, cb);
+        check(s.ok() && !fs::exists(partial) && piw::verifyIms(native(out)).ok(),
+              "the old output held until 300 ms after \"Renaming to\": written (" + s.message + ")");
+    }
+    // Paths longer than MAX_PATH in the \\?\ form: the moves and removes go through the W functions
+    {
+        std::string longName = "long";
+        while((native(dir).size() + 2*longName.size() + 40) < 300) longName += "_0123456789";
+        const std::string q = "\\\\?\\" + native(dir) + "\\" + longName + "\\" + longName;
+        std::error_code ec;
+        fs::create_directories(fs::path(q), ec);
+        const std::string lout = q + "\\output.ims", lpartial = lout + ".partial";
+        check(!ec && lpartial.size() >= 260, "a \\\\?\\ folder whose .partial path has " + std::to_string(lpartial.size()) +
+              " characters (" + ec.message() + ")");
+        Recorder rec;
+        piw::ConvertOptions lo = optionsFor("zarr", files, out, "");
+        lo.outputFile = lout;
+        piw::Status s = piw::convert(lo, callbacksFor(rec));
+        check(s.ok() && fs::exists(fs::path(lout)) && !fs::exists(fs::path(lpartial)) && piw::verifyIms(lout).ok(),
+              "convert to a \\\\?\\ path of " + std::to_string(lout.size()) + " characters: renamed, verified (" + s.message + ")");
+        s = piw::convert(lo, callbacksFor(rec));
+        check(s.ok() && !fs::exists(fs::path(lpartial)), "the same again: the old output replaced (" + s.message + ")");
+        const std::string a = q + "\\a.bin", b = q + "\\b.bin";
+        writeFile(fs::path(a), "a");
+        check(piw::detail::replaceFile(a, b) == 0 && !fs::exists(fs::path(a)) && fs::exists(fs::path(b)),
+              "replaceFile of a long \\\\?\\ path");
+        check(piw::detail::removeFile(b) == 0 && !fs::exists(fs::path(b)), "removeFile of a long \\\\?\\ path");
+        // a failed conversion there removes its partial file
+        lo.files = findFiles(work/"trunc", {"CamA"});
+        lo.outputFile = q + "\\failed.ims";
+        s = piw::convert(lo, callbacksFor(rec));
+        check(s.code == piw::Code::ReadFailed && !fs::exists(fs::path(lo.outputFile + ".partial")),
+              "a failed conversion to a long \\\\?\\ path: its partial file removed (" + s.message + ")");
+        // (removed one by one: std::filesystem::remove_all of a \\?\ folder never returns with MinGW's libstdc++)
+        piw::detail::removeFile(lout);
+        const std::wstring top = L"\\\\?\\" + fs::path(dir/longName).make_preferred().wstring();
+        _wrmdir((top + L"\\" + fs::path(longName).wstring()).c_str());
+        _wrmdir(top.c_str());
+    }
+    // Double-byte code pages: the trail byte 0x5C of a character (Shift-JIS 0x95 0x5C) is not a '\'
+    {
+        const std::string sjis = std::string("C:\\d\x95\x5C\\x\\");
+        check(piw::detail::forwardSlashes(sjis, 932) == std::string("C:/d\x95\x5C/x/"),
+              "forwardSlashes in code page 932 keeps the trail byte 0x5C");
+        check(piw::detail::forwardSlashes(sjis, 1252) == std::string("C:/d\x95//x/"),
+              "forwardSlashes in code page 1252 writes every 0x5C as '/'");
+        check(piw::detail::forwardSlashes(std::string("\x81\\\x81"), 932) == std::string("\x81\\\x81"),
+              "forwardSlashes in code page 932: a lead byte at the end is kept");
+    }
+}
+#endif
 
 int main(int argc, char** argv){
     if(argc >= 4 && std::string(argv[1]) == "--tiff") return tiffTiming(argv[2], argv[3], argc > 4 ? argv[4] : nullptr);
@@ -1594,6 +1796,7 @@ int main(int argc, char** argv){
         size_t nfiles = 0; for(const auto& ch : files) nfiles += ch.size();
         check(countLines(rec.text, "Current File: ") == nfiles && countLines(rec.text, "Voxel Sizes: 1.000000,1.000000,1.000000") == 1,
               "messages: one Current File line per input, the voxel sizes");
+        check(endsWithFinishLines(rec.text, native(out), true), "messages: finishing, checking and renaming the file, in order, at the end");
     }
     const Case& zarrWhole = cases[2];
     const Case& tiffWhole = cases[0];
@@ -1670,23 +1873,48 @@ int main(int argc, char** argv){
             std::ofstream(o1/n) << "x";
         std::ofstream(o2/"CamA_t0000.tif") << "x";
         s = piw::findInputFiles({native(o2), native(o1)}, {"CamA"}, files);
-        const std::vector<std::string> want = {native(o1/"CamA_t0001.tif"), native(o1/"CamA_t0002.tif"), native(o1/"CamA_t0003.tif"),
-                                               native(o1/"CamA_t0010.tif"), native(o2/"CamA_t0000.tif")};
+        const std::vector<std::string> want = {slashed(native(o1/"CamA_t0001.tif")), slashed(native(o1/"CamA_t0002.tif")),
+                                               slashed(native(o1/"CamA_t0003.tif")), slashed(native(o1/"CamA_t0010.tif")),
+                                               slashed(native(o2/"CamA_t0000.tif"))};
         check(s.ok() && files.size() == 1 && files[0] == want, "two folders: .tif/.zarr files containing the pattern, sorted by path");
         // with a reader: only its files; without one, a pattern may not match TIFF and Zarr inputs both
         const fs::path o3 = work/"order3";
         fs::create_directories(o3);
         for(const char* n : {"CamA_t0000.tif", "CamA_t0001.zarr", "CamA_t0002.TIFF"}) std::ofstream(o3/n) << "x";
         s = piw::findInputFiles({native(o3)}, {"CamA"}, "tiff", files);
-        check(s.ok() && files.size() == 1 && files[0] == std::vector<std::string>{native(o3/"CamA_t0000.tif"), native(o3/"CamA_t0002.TIFF")},
+        check(s.ok() && files.size() == 1 && files[0] == std::vector<std::string>{slashed(native(o3/"CamA_t0000.tif")),
+                                                                                slashed(native(o3/"CamA_t0002.TIFF"))},
               "reader tiff: .tif and .TIFF only (" + s.message + ")");
         s = piw::findInputFiles({native(o3)}, {"CamA"}, "zarr", files);
-        check(s.ok() && files.size() == 1 && files[0] == std::vector<std::string>{native(o3/"CamA_t0001.zarr")},
+        check(s.ok() && files.size() == 1 && files[0] == std::vector<std::string>{slashed(native(o3/"CamA_t0001.zarr"))},
               "reader zarr: .zarr only (" + s.message + ")");
         s = piw::findInputFiles({native(o3)}, {"CamA"}, files);
         check(s.code == piw::Code::InvalidArgument, "no reader, TIFF and Zarr inputs for one pattern: InvalidArgument (" + s.message + ")");
         s = piw::findInputFiles({native(o3)}, {"CamA"}, "png", files);
         check(s.code == piw::Code::InvalidArgument, "reader png: InvalidArgument (" + s.message + ")");
+        // the paths: the folder as given, '/' and the name; on Windows the folder's '\' written as '/', nothing
+        // collapsed (a trailing separator gives "//", as on Linux)
+        const std::string o3n = native(o3);
+        struct FolderCase { std::string what, folder, want; };
+        std::vector<FolderCase> folderCases = {
+            {"the folder as the system writes it", o3n, slashed(o3n) + "/CamA_t0001.zarr"},
+            {"the folder with a trailing separator", native(o3/""), slashed(native(o3/"")) + "/CamA_t0001.zarr"},
+        };
+#ifdef _WIN32
+        const std::string o3g = o3.generic_string();
+        folderCases.push_back({"the folder with '/' and a trailing '/'", o3g + "/", o3g + "//CamA_t0001.zarr"});
+        folderCases.push_back({"the folder with '/' and '\\' mixed", native(work) + "/order3", o3g + "/CamA_t0001.zarr"});
+#endif
+#ifdef _WIN32
+        // a \\?\ folder is kept as it is and joined with '\' (those paths take no '/')
+        folderCases.push_back({"a \\\\?\\ folder", "\\\\?\\" + o3n, "\\\\?\\" + o3n + "\\CamA_t0001.zarr"});
+#endif
+        for(const FolderCase& k : folderCases){
+            s = piw::findInputFiles({k.folder}, {"CamA"}, "zarr", files);
+            check(s.ok() && files.size() == 1 && files[0] == std::vector<std::string>{k.want},
+                  "findInputFiles of " + k.what + ": \"" + (files.empty() || files[0].empty() ? s.message : files[0][0]) +
+                  "\" (want \"" + k.want + "\")");
+        }
     }
 
     // --- 3. cancel ---
@@ -1701,6 +1929,9 @@ int main(int argc, char** argv){
     destroyTests(work, 5);
     writebackTests(exe, work, zdir, trunc);
     failSafeTests(work, zdir, trunc);
+#ifdef _WIN32
+    windowsMoveTests(work, zdir);
+#endif
 
     // --- 4. calls in sequence, at once, with numThreads; runCli twice ---
     std::printf("[calls]\n");

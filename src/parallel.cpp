@@ -277,10 +277,10 @@ static Status storePack(const std::string& cd,int r,int c,int t,long ti,const bp
     if(wok&&N) wok=fwrite(pidx.data(),8,pidx.size(),pf)==pidx.size();
     if(wok) wok=fwrite(&N,8,1,pf)==1;
     int e=errno; wok=(fclose(pf)==0)&&wok;
-    if(!wok){ remove(ptmp.c_str()); return Status::fail("cannot write "+ptmp+": "+strerror(e?e:errno)); }
+    if(!wok){ removeFileQuiet(ptmp); return Status::fail("cannot write "+ptmp+": "+strerror(e?e:errno)); }
     Status s=writeFileAtomic(histName(cd,r,c,t,ti),o.hist.data(),o.hist.size()*sizeof(uint64_t));
-    if(!s.ok()){ remove(ptmp.c_str()); return s; }
-    if(!renameReplace(ptmp,pp)){ e=errno; remove(ptmp.c_str()); return Status::fail("cannot rename "+ptmp+" to "+pp+": "+strerror(e)); }
+    if(!s.ok()){ removeFileQuiet(ptmp); return s; }
+    if(!renameReplace(ptmp,pp)){ e=errno; removeFileQuiet(ptmp); return Status::fail("cannot rename "+ptmp+" to "+pp+": "+strerror(e)); }
     return Status();
 }
 #ifndef _WIN32

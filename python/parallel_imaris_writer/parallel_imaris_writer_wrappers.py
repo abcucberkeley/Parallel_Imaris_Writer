@@ -5,6 +5,7 @@ import operator
 import os
 import secrets
 import sys
+import time
 import warnings
 from collections.abc import Mapping
 import numpy as np
@@ -297,7 +298,7 @@ def _temporary(file_name):
     # that no other writer takes the name.
     folder, base = os.path.split(file_name)
     for _ in range(100):
-        name = os.path.join(folder, f'{base[:-4]}_{secrets.token_hex(4)}{base[-4:]}')
+        name = _slashes(os.path.join(folder, f'{base[:-4]}_{secrets.token_hex(4)}{base[-4:]}'))   # '/' on Windows
         try:
             fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0), 0o666)
         except FileExistsError:
@@ -308,19 +309,59 @@ def _temporary(file_name):
 
 
 def _remove(path):
+    # Removes a temporary file, quietly; on Windows made again while another program's handle is in the way
+    # (as _replace, for up to 2 s)
+    start = time.monotonic()
+    pause = 0.001
+    while True:
+        try:
+            os.remove(path)
+            return
+        except OSError as e:
+            if os.name != 'nt' or not _held(e, path) or time.monotonic() - start >= 2.0:
+                return
+        time.sleep(pause)
+        pause = min(2 * pause, 0.064)
+
+
+def _held(error, path):
+    # Windows: whether a move that failed with error may succeed once another program lets go of a file
+    # (the library's rule, src/piwfile.h): a sharing or lock violation (winerror 32, 33), or access denied
+    # (5) unless the path in the way is a folder or read-only
+    winerror = getattr(error, 'winerror', None)
+    if winerror in (32, 33):
+        return True
+    if winerror != 5:
+        return False
     try:
-        os.remove(path)
+        return not os.path.isdir(path) and os.access(path, os.W_OK) if os.path.exists(path) else True
     except OSError:
-        pass
+        return True
+
+
+def _replace(temporary, file_name):
+    # os.replace; on Windows made again while another program's handle is in the way (a virus scanner, the
+    # indexer, a viewer): after pauses of 1, 2, 4 ... 64 ms, then every 64 ms, for up to 2 s
+    start = time.monotonic()
+    pause = 0.001
+    while True:
+        try:
+            os.replace(temporary, file_name)
+            return
+        except OSError as e:
+            if os.name != 'nt' or not _held(e, file_name) or time.monotonic() - start >= 2.0:
+                raise
+        time.sleep(pause)
+        pause = min(2 * pause, 0.064)
 
 
 def _rename(temporary, file_name):
     # The complete temporary file under its final name. If only this rename fails (on Windows, for
-    # example, while the old file_name is open in another program), the complete file is kept under
-    # its temporary name and the error names it, as the library keeps its <name>.ims.partial (the
-    # caller removes the temporary file on any other exception)
+    # example, while the old file_name is open in another program for longer than 2 s), the complete
+    # file is kept under its temporary name and the error names it, as the library keeps its
+    # <name>.ims.partial (the caller removes the temporary file on any other exception)
     try:
-        os.replace(temporary, file_name)
+        _replace(temporary, file_name)
     except OSError as e:
         message = (f'the complete file was kept as {temporary}: it could not be renamed to {file_name} '
                    f'({e.strerror or e})')
@@ -589,7 +630,9 @@ def find_input_files(folders, channel_patterns, reader=None):
     folders: a folder or a list of folders (a leading ~ is the home folder). channel_patterns: a
     str or a list of str, one per channel. In every folder, the entries the reader takes (reader
     'tiff': .tif and .tiff in any case; 'zarr': .zarr; None: both, but not both for one pattern)
-    whose name contains the pattern are that channel's time points, sorted by full path.
+    whose name contains the pattern are that channel's time points, sorted by full path. Each is
+    the folder, '/' and the name; on Windows the folder's '\\' are written as '/' (except in a
+    folder that starts with \\\\?\\ or \\\\.\\).
     FileNotFoundError for a folder that does not exist or a pattern without a match; ValueError
     for an entry that matches two patterns or channels with different numbers of files.
     """
@@ -691,6 +734,14 @@ def convert_to_ims(file_name, folders=None, channel_patterns=None, files=None, r
         raise
 
 
+def _slashes(path):
+    # On Windows a path PIW builds is written with '/' (as the library's find_input_files gives the input
+    # files), unless it starts with \\?\ or \\.\, which do not take '/'; elsewhere it is left as it is
+    if os.name != 'nt' or path.startswith(('\\\\?\\', '\\\\.\\')):
+        return path
+    return path.replace('\\', '/')
+
+
 def _first_input(folder, patterns, reader):
     # The first entry, by name, of folder that the reader takes and whose name contains a pattern
     # (None if there is none)
@@ -725,7 +776,8 @@ def convert_dataset(data_paths, channel_patterns=('CamA_ch0', 'CamA_ch1', 'CamB_
     Inputs of different sizes are refused (ValueError naming two of them) before anything is
     written, unless input_bbox lies inside all of them.
 
-    Returns the .ims paths, one per dataset: None for a dataset without matching files (with a
+    Returns the .ims paths, one per dataset (on Windows written with '/', as find_input_files
+    gives the inputs): None for a dataset without matching files (with a
     warning, and the next dataset is converted). The other arguments are convert_to_ims's, with the
     MATLAB wrapper's defaults (its pixelSizes are voxel_size here, in the order's axis order:
     (dz, dy, dx) by default); progress is called for each dataset's conversion in turn.
@@ -761,8 +813,8 @@ def convert_dataset(data_paths, channel_patterns=('CamA_ch0', 'CamA_ch1', 'CamB_
                           f'channel patterns {patterns}', stacklevel=2)
             results.append(None)
             continue
-        result_dir = os.path.join(folders[0], result_dir_name)
-        output = os.path.join(result_dir, os.path.splitext(first)[0] + '.ims')
+        result_dir = _slashes(os.path.join(folders[0], result_dir_name))
+        output = _slashes(os.path.join(result_dir, os.path.splitext(first)[0] + '.ims'))
         if os.path.exists(output) and not overwrite:
             results.append(output)
             continue

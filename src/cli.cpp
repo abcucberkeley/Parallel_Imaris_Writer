@@ -21,6 +21,7 @@
 #include "imsmeta.h"
 #include "parallel.h"
 #include "mono.h"
+#include "piwfile.h"
 #include <getopt.h>
 #include <stdio.h>
 #include <string.h>
@@ -32,7 +33,10 @@
 #include <sys/stat.h>
 #ifdef _WIN32
 #include <direct.h>
+#else
+#include <pwd.h>
 #endif
+#include <algorithm>
 #include <cmath>
 #include <exception>
 #include <string>
@@ -65,10 +69,13 @@ void ProgressCallback(float aProgress, unsigned long long aTotalBytesWritten, vo
     vCallbackData->mProgress = vProgress;
 }
 
+// Flushed after the lines that start a step that can take long (each input file, and each step of the
+// end: finishing, checking and renaming the file), so that a redirected log shows the step while it runs.
 void MessageCallback(const char* aText, void*)
 {
     fputs(aText, stdout);
-    if(!strncmp(aText, "Current File: ", 14)) fflush(stdout);
+    if(!strncmp(aText, "Current File: ", 14) || !strncmp(aText, "Finishing the file", 18) ||
+       !strncmp(aText, "Checking the written file", 25) || !strncmp(aText, "Renaming to ", 12)) fflush(stdout);
 }
 
 // PIW_TIMING=1: one line on stderr when the file is written.
@@ -197,17 +204,41 @@ std::vector<std::string> listItems(const std::string& aText)
     return vItems;
 }
 
-// A leading "~" or "~/" is the home folder ($HOME) on Mac and Linux; nothing else in the path
-// changes. Not on Windows.
+// A leading ~ is a home folder on Mac and Linux, as a shell and Python's os.path.expanduser (and
+// cpp-zarr's expandTilde) take it: ~ and ~/... are $HOME (when HOME is not set, the user's home
+// folder from the user database), ~name and ~name/... that user's home folder. The home folder's
+// trailing '/' are dropped (an empty result is "/"); the rest of the path is kept as it is, and a
+// path that does not start with ~, or names a user who does not exist, is returned unchanged. Not
+// on Windows.
 std::string expandHome(const std::string& aPath)
 {
     #ifndef _WIN32
-    if(!aPath.empty() && aPath[0] == '~' && (aPath.size() == 1 || aPath[1] == '/')){
-        const char* vHome = getenv("HOME");
-        if(vHome && *vHome) return std::string(vHome) + aPath.substr(1);
+    if(aPath.empty() || aPath[0] != '~') return aPath;
+    const size_t vEnd = std::min(aPath.find('/'), aPath.size());
+    std::string vHome;
+    const char* vEnv = vEnd == 1 ? getenv("HOME") : NULL;
+    if(vEnv) vHome = vEnv;
+    else{
+        const long vHint = sysconf(_SC_GETPW_R_SIZE_MAX);
+        std::vector<char> vBuffer(vHint > 0 ? (size_t)vHint : 16384);
+        struct passwd vEntry;
+        struct passwd* vFound = NULL;
+        int vError;
+        while(true){
+            vError = vEnd == 1 ? getpwuid_r(getuid(), &vEntry, vBuffer.data(), vBuffer.size(), &vFound)
+                               : getpwnam_r(aPath.substr(1, vEnd - 1).c_str(), &vEntry, vBuffer.data(), vBuffer.size(), &vFound);
+            if(vError != ERANGE || vBuffer.size() >= ((size_t)1 << 20)) break;
+            vBuffer.resize(vBuffer.size() * 2);
+        }
+        if(vError || !vFound || !vFound->pw_dir) return aPath;
+        vHome = vFound->pw_dir;
     }
-    #endif
+    while(!vHome.empty() && vHome[vHome.size() - 1] == '/') vHome.erase(vHome.size() - 1);
+    const std::string vPath = vHome + aPath.substr(vEnd);
+    return vPath.empty() ? std::string("/") : vPath;
+    #else
     return aPath;
+    #endif
 }
 
 bool isSeparator(char aChar)
@@ -472,13 +503,8 @@ int convertToImaris(int argc, char **argv)
     const int vFolder = prepareOutputFolder(outputDirString);
     if(vFolder) return vFolder;
     if (!outName) outName = "output";
-    #ifdef _WIN32
-    const std::string outputFile = outputDirString + "\\" + outName + ".ims";
-    const std::string timepointsFile = outputDirString + "\\timepoints.txt";
-    #else
-    const std::string outputFile = outputDirString + "/" + outName + ".ims";
-    const std::string timepointsFile = outputDirString + "/timepoints.txt";
-    #endif
+    const std::string outputFile = piw::detail::joinPath(outputDirString, std::string(outName) + ".ims");
+    const std::string timepointsFile = piw::detail::joinPath(outputDirString, "timepoints.txt");
     // A file of that name is complete (it gets the name only then): nothing to do.
     struct stat vExisting;
     if(!vOverwrite && stat(outputFile.c_str(), &vExisting) == 0 && (vExisting.st_mode & S_IFMT) == S_IFREG){
@@ -573,11 +599,7 @@ int planCommand(int argc, char** argv)
     if(vArgs.outputDir || vArgs.outName){
         const std::string vDir = vArgs.outputDir ? expandHome(vArgs.outputDir) : vWorkdir;
         if(vArgs.outputDir){ const int vFolder = prepareOutputFolder(vDir); if(vFolder) return vFolder; }
-        #ifdef _WIN32
-        vPlan.convert.outputFile = vDir + "\\" + (vArgs.outName ? vArgs.outName : "output") + ".ims";
-        #else
-        vPlan.convert.outputFile = vDir + "/" + (vArgs.outName ? vArgs.outName : "output") + ".ims";
-        #endif
+        vPlan.convert.outputFile = piw::detail::joinPath(vDir, std::string(vArgs.outName ? vArgs.outName : "output") + ".ims");
     }
     piw::ClusterPlan vResult;
     const piw::Status vStatus = piw::clusterPlan(vPlan, &vResult);
