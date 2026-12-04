@@ -15,6 +15,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <condition_variable>
+#include <deque>
 #include <exception>
 #include <map>
 #include <mutex>
@@ -23,6 +25,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
+#ifdef __linux__
+#include <sys/mman.h>   // the --verify probe (mmap, mincore)
 #endif
 
 namespace piw { namespace detail { std::mutex& libraryMutex(); } }   // src/converter.cpp
@@ -883,26 +888,235 @@ Status checkFile(const FileSpec& s,const MonoVfd& vfd,MonoFinishResult& res){
     return Status();
 }
 // Step 5 (--verify): decode every chunk the file's index holds; each level's histogram must equal the writer's
-// (float32: decoded only).
+// (float32: decoded only). Each level's chunk list is cut into segments of 16,384 chunks (about 6 GB of a 153.7 GB
+// file's stored bytes), and each segment takes one of two paths, chosen by what the page cache holds of it:
+// - today's loop (direct): T threads each pread a chunk and decode it. When the chunks are in memory this is the
+//   fastest way (no handoff between threads).
+// - the reader stage, for a segment whose chunks have to come from storage: on network storage most of a decoding
+//   thread's time was the wait for its read (14 of 24 threads in uninterruptible sleep), so R reader threads pread
+//   the chunks (indices from an atomic counter) into buffers they take from a free list and queue them; T decoding
+//   threads (--threads, one per core) take them from the queue, count them into their own histograms and put the
+//   buffers back. A reader waits for a free buffer, so at most R + Q chunks are read and not yet decoded: readers
+//   sleep when decoding is the slower side, decoders when reading is.
+// The switch (Linux): before each segment, 64 of its chunks, evenly spaced with the first and the last (all of them
+// if it has fewer), are mapped one at a time (mmap of the chunk's pages, which reads nothing), asked about with
+// mincore and unmapped. When at most one sampled chunk has a page that is not in memory, or the probe cannot tell
+// (mmap or mincore failed), the segment takes today's loop; otherwise the reader stage. Measured on a 153.7 GB file
+// on network storage, 24 cores: evicted, today's loop 68.1 s against the reader stage 48.5 s; in the page cache,
+// 13.6 s against 15.2 s (the handoff's cost). A cold chunk costs a thread about 3 ms of waiting against 0.76 ms of
+// work, so the paths break even near 3 % cold chunks, and the kernel's read-ahead past the previous segment can make
+// one sample of a cold segment look resident (the samples are 256 chunks apart). mincore reports the page cache of
+// any file system that uses it; for a file the caller may not write, newer kernels report every page as resident,
+// so such a segment counts as in memory and takes today's loop (1.2.0's behaviour; the finisher has just written this file, so it may). Levels under
+// 16 chunks take today's loop without a probe. On macOS the probe is not built: every segment takes today's loop.
+// The per-thread histograms are kept across the segments of a level and summed at its end, so the order in which
+// chunks are decoded does not matter; the first error ends the segment (which failing chunk is named first is as
+// arbitrary as among T threads that read and decode).
+// Defaults: R = min(2 T, 48) readers and Q = 2 T queued chunks, each of R and Q no more than 256 MiB of the level's
+// raw chunk size (so with tile mode's large --chunk-bytes fewer); each buffer is sized once per level, to the raw chunk size
+// plus LZ4's worst-case growth (the buffers are kept from level to level, at the largest size so far), and grows only
+// for a larger stored chunk. R from
+// one-stage runs on network storage, a 153.7 GB file evicted from the page cache, 24 cores: 24 reads in flight 70 to
+// 76 s, 48 52 s, 72 51 to 52 s, 96 52 to 54 s (more reads in flight stopped paying at 48).
+// For tests only: PIW_VERIFY_READERS and PIW_VERIFY_QUEUE replace R and Q and send every segment to the reader
+// stage; PIW_VERIFY_STAGE=direct|readers sends every segment to that path, =probefail makes every probe fail (cannot
+// tell); PIW_VERIFY_SEGMENT replaces the 16,384 chunks of a segment; PIW_VERIFY_READFAIL=i makes the reader stage's
+// read of chunk i of every level fail with EIO. PIW_TIMING=1: monofinish and finish print how
+// many segments took each path (MonoFinishResult's verifySegments*).
+enum class VerifyStage { Auto, Direct, Readers, ProbeFail };
+struct VerifyStages { int readers=0; size_t queue=0; bool sized=false; VerifyStage stage=VerifyStage::Auto; size_t segment=16384; long failRead=-1; };
+VerifyStages verifyStages(int T){
+    VerifyStages v; v.readers=std::min(2*T,48); v.queue=(size_t)(2*T);
+    const char* r=getenv("PIW_VERIFY_READERS"); const char* q=getenv("PIW_VERIFY_QUEUE");
+    const char* st=getenv("PIW_VERIFY_STAGE"); const char* sg=getenv("PIW_VERIFY_SEGMENT");
+    if(r&&atoi(r)>0){ v.readers=atoi(r); v.sized=true; }
+    if(q&&atoi(q)>0){ v.queue=(size_t)atoi(q); v.sized=true; }
+    if(v.sized) v.stage=VerifyStage::Readers;
+    if(st&&!strcmp(st,"direct")) v.stage=VerifyStage::Direct;
+    else if(st&&!strcmp(st,"readers")) v.stage=VerifyStage::Readers;
+    else if(st&&!strcmp(st,"probefail")) v.stage=VerifyStage::ProbeFail;
+    if(sg&&atol(sg)>0) v.segment=(size_t)atol(sg);
+    const char* fr=getenv("PIW_VERIFY_READFAIL");
+    if(fr&&*fr>='0'&&*fr<='9'){ char* e=NULL; errno=0; const long n=strtol(fr,&e,10); if(errno==0&&e&&*e==0) v.failRead=n; }   // a non-negative integer, else ignored
+    return v;
+}
+const size_t VERIFY_COLD_MAX=1;      // the most sampled chunks not in memory with which a segment takes today's loop
+const size_t VERIFY_SMALL_LEVEL=16;  // levels with fewer chunks take today's loop without a probe
+#ifdef __linux__
+const bool VERIFY_PROBE=true;
+#else
+const bool VERIFY_PROBE=false;       // macOS: every segment takes today's loop
+#endif
+#ifdef __linux__
+const size_t VERIFY_SAMPLES=64;      // chunks probed per segment
+// Whether the pages of [off, off + size) of fd are all in the page cache: 1 yes, 0 no, -1 cannot tell.
+int chunkResident(int fd,uint64_t off,uint64_t size,std::vector<unsigned char>& vec){
+    static const long page=sysconf(_SC_PAGESIZE);
+    if(size==0) return 1;
+    if(page<=0) return -1;
+    const uint64_t a=off-off%(uint64_t)page, len=off+size-a;
+    void* p=mmap(NULL,(size_t)len,PROT_READ,MAP_SHARED,fd,(off_t)a);
+    if(p==MAP_FAILED) return -1;
+    const size_t np=(size_t)((len+(uint64_t)page-1)/(uint64_t)page); vec.resize(np);
+    const int rc=mincore(p,(size_t)len,vec.data());
+    munmap(p,(size_t)len);
+    if(rc!=0) return -1;
+    for(size_t i=0;i<np;i++) if(!(vec[i]&1)) return 0;
+    return 1;
+}
+#endif
+// The probe of chunks [b, b + m): the number of sampled chunks not in memory, or -1 (cannot tell).
+long probeSegment(int fd,size_t b,size_t m,const MonoChunkAt& at,bool fail){
+#ifdef __linux__
+    if(fail) return -1;
+    std::vector<unsigned char> vec; long cold=0;
+    const size_t ns=std::min(m,VERIFY_SAMPLES);
+    for(size_t j=0;j<ns;j++){
+        const size_t i=b+(ns<m?(size_t)((double)j*(double)(m-1)/(double)(ns-1)+0.5):j);   // ns < m: ns = 64
+        MonoChunk ch; at(i,ch);
+        const int res=chunkResident(fd,ch.offset,ch.size,vec);
+        if(res<0) return -1;
+        if(res==0) cold++;
+    }
+    return cold;
+#else
+    (void)fd; (void)b; (void)m; (void)at; (void)fail; return -1;
+#endif
+}
 Status verifyFile(const FileSpec& s,MonoFinishResult& res){
-    const double tv=seconds(); const int T=s.threads;
+    const double tv=seconds(); const int T=s.threads; const VerifyStages vs=verifyStages(T);
     FdGuard fd(open(s.partial.c_str(),O_RDONLY));
     if(fd.fd<0) return Status(Code::ReadFailed,"cannot open "+s.partial+": "+strerror(errno));
     std::vector<std::vector<uint64_t> > hist((size_t)T); std::vector<std::vector<uint8_t> > cbuf((size_t)T), sh((size_t)T);
+    std::vector<std::vector<uint8_t> > slots;   // the reader stage's buffers, kept from segment to segment
+    res.verifySegmentChunks=vs.segment;
     for(int k=0;k<s.nT*s.nC;k++) for(size_t r=0;r<s.geo.size();r++){
         const int t=k/s.nC, c=k%s.nC; const LevelInfo li=levelInfo(s.geo[r]);
         size_t n=0; MonoChunkAt at; s.chunks(k,r,n,at);
         for(int w=0;w<T;w++) hist[(size_t)w].assign(65536,0);
-        std::atomic<size_t> next(0); FirstError fe;
-        std::string x=runThreads(T,[&](int w){
+        FirstError fe;
+        auto where=[&](const MonoChunk& ch){ return "t="+std::to_string(t)+" c="+std::to_string(c)+" level "+u64s(r)+" chunk ("+u64s(ch.cx)+","+u64s(ch.cy)+","+u64s(ch.cz)+") at "+u64s(ch.offset)+": "; };
+        auto decode=[&](int w,const MonoChunk& ch,const uint8_t* cb){
             if(sh[(size_t)w].size()<li.raw) sh[(size_t)w].resize(li.raw);
-            for(;;){ size_t i=next.fetch_add(1); if(i>=n||fe.set) break; MonoChunk ch; at(i,ch);
-                std::vector<uint8_t>& cb=cbuf[(size_t)w]; cb.resize(ch.size); std::string why;
-                int re=preadAll(fd.fd,cb.data(),ch.size,ch.offset);
-                if(re) why=strerror(re);
-                else { imscore::Status ds=countChunk(cb.data(),ch.size,ch.cx,ch.cy,ch.cz,li,sh[(size_t)w].data(),hist[(size_t)w].data()); if(!ds.ok()) why=ds.message; }
-                if(!why.empty()){ fe.put("t="+std::to_string(t)+" c="+std::to_string(c)+" level "+u64s(r)+" chunk ("+u64s(ch.cx)+","+u64s(ch.cy)+","+u64s(ch.cz)+") at "+u64s(ch.offset)+": "+why); break; } } });
-        if(!fe.msg.empty()||!x.empty()) return Status(Code::ReadFailed,"--verify: "+(!fe.msg.empty()?fe.msg:x));
+            imscore::Status ds=countChunk(cb,ch.size,ch.cx,ch.cy,ch.cz,li,sh[(size_t)w].data(),hist[(size_t)w].data());
+            if(!ds.ok()){ fe.put(where(ch)+ds.message); return false; }
+            return true; };
+        for(size_t b=0;b<n;b+=vs.segment){
+            const size_t m=std::min(vs.segment,n-b);
+            bool readers=false;
+            if(vs.stage==VerifyStage::Readers) readers=true;
+            else if(vs.stage==VerifyStage::Direct) res.verifySegmentsUnprobed++;
+            else if(n<VERIFY_SMALL_LEVEL||!VERIFY_PROBE) res.verifySegmentsUnprobed++;
+            else {
+                const long cold=probeSegment(fd.fd,b,m,at,vs.stage==VerifyStage::ProbeFail);
+                if(cold<0) res.verifySegmentsUnknown++;
+                else if((size_t)cold<=VERIFY_COLD_MAX) res.verifySegmentsResident++;
+                else readers=true;
+            }
+            if(readers) res.verifySegmentsReaders++;
+            std::string x;
+            const int nDec=(int)std::max<size_t>(1,std::min<size_t>((size_t)T,m));
+            if(!readers){
+                std::atomic<size_t> next(0);
+                x=runThreads(nDec,[&](int w){
+                    for(;;){ size_t i=next.fetch_add(1); if(i>=m||fe.set) break; MonoChunk ch; at(b+i,ch);
+                        std::vector<uint8_t>& cb=cbuf[(size_t)w]; cb.resize(ch.size);
+                        int re=preadAll(fd.fd,cb.data(),ch.size,ch.offset);
+                        if(re){ fe.put(where(ch)+strerror(re)); break; }
+                        if(!decode(w,ch,cb.data())) break; } });
+            } else {
+                const size_t budget=(size_t)(256u<<20), perBudget=std::max<size_t>(1,budget/std::max<size_t>(1,li.raw));
+                int nRead=(int)std::min<size_t>(std::min<size_t>((size_t)vs.readers,m),perBudget);
+                size_t nQueue=std::max<size_t>(1,std::min(vs.queue,perBudget));
+                if(vs.sized){ nRead=(int)std::min<size_t>((size_t)vs.readers,m); nQueue=vs.queue; }
+                const size_t nSlots=(size_t)nRead+nQueue, slotBytes=li.raw+li.raw/255+64;   // LZ4's bound and the chunk's header
+                if(slots.size()<nSlots) slots.resize(nSlots);
+                for(size_t i=0;i<nSlots;i++) if(slots[i].size()<slotBytes) slots[i].resize(slotBytes);
+                std::mutex mu; std::condition_variable freed, queued;
+                std::vector<size_t> freeList; std::deque<std::pair<size_t,MonoChunk> > ready;
+                for(size_t i=0;i<nSlots;i++) freeList.push_back(i);
+                // readersLeft counts the readers that run, plus one held while the threads are started: decoders stop
+                // once it is 0 and the queue is empty. stop is set only on a failure (or a thread's unexpected exit).
+                int readersLeft=1; bool stop=false;
+                std::atomic<size_t> next(0);
+                // halt sets stop before it keeps the message, so a message that cannot be kept (bad_alloc) still stops
+                // the stage; a stop without a message fails the segment with a fallback text.
+                auto halt=[&](const std::string& msg){
+                    { std::lock_guard<std::mutex> g(mu); stop=true; freed.notify_all(); queued.notify_all(); }
+                    fe.put(msg); };
+                // On every way out of a reader or a decoder (even when halt() itself throws, which each thread's entry
+                // catches so that it never reaches std::terminate): a thread that did not finish its work sets stop, and
+                // a reader gives up its count.
+                struct Exit {
+                    std::mutex& mu; std::condition_variable& freed; std::condition_variable& queued; bool& stop; int* left; bool clean;
+                    Exit(std::mutex& m_,std::condition_variable& f_,std::condition_variable& q_,bool& s_,int* l_):mu(m_),freed(f_),queued(q_),stop(s_),left(l_),clean(false){}
+                    ~Exit(){ std::lock_guard<std::mutex> g(mu);
+                        if(!clean){ stop=true; freed.notify_all(); queued.notify_all(); }
+                        if(left&&--*left==0) queued.notify_all(); }
+                };
+                auto reader=[&](){
+                    Exit ex(mu,freed,queued,stop,&readersLeft);
+                    try{
+                        for(;;){
+                            size_t slot;
+                            {
+                                std::unique_lock<std::mutex> g(mu); freed.wait(g,[&]{ return stop||!freeList.empty(); });
+                                if(stop) break;
+                                slot=freeList.back(); freeList.pop_back();
+                            }
+                            const size_t i=next.fetch_add(1);
+                            if(i>=m){ std::lock_guard<std::mutex> g(mu); freeList.push_back(slot); freed.notify_one(); ex.clean=true; break; }
+                            MonoChunk ch; at(b+i,ch); std::vector<uint8_t>& cb=slots[slot];
+                            if(cb.size()<ch.size) cb.resize(ch.size);
+                            int re=preadAll(fd.fd,cb.data(),ch.size,ch.offset);
+                            if(!re&&vs.failRead>=0&&b+i==(size_t)vs.failRead) re=EIO;
+                            if(re){ halt(where(ch)+strerror(re)); break; }
+                            std::lock_guard<std::mutex> g(mu); ready.push_back(std::make_pair(slot,ch)); queued.notify_one();
+                        }
+                    }
+                    catch(const std::exception& e){ halt(e.what()); }
+                };
+                auto decoder=[&](int w){
+                    Exit ex(mu,freed,queued,stop,NULL);
+                    try{
+                        for(;;){
+                            std::pair<size_t,MonoChunk> it;
+                            {
+                                std::unique_lock<std::mutex> g(mu); queued.wait(g,[&]{ return stop||!ready.empty()||readersLeft==0; });
+                                if(stop) break;
+                                if(ready.empty()){ ex.clean=true; break; }   // every reader is done and every chunk decoded
+                                it=ready.front(); ready.pop_front();
+                            }
+                            const bool ok=decode(w,it.second,slots[it.first].data());
+                            std::lock_guard<std::mutex> g(mu); freeList.push_back(it.first); freed.notify_one();
+                            if(!ok){ stop=true; freed.notify_all(); queued.notify_all(); break; }
+                        }
+                    }
+                    catch(const std::exception& e){ halt(e.what()); }
+                };
+                // Readers are counted as they are started; one that cannot be started is not waited for. Decoder 0
+                // runs on this thread, so at least one decoder always runs.
+                // Nothing below throws while a thread is joinable: th has room for every thread before the first starts,
+                // each thread's entry catches everything, and so do the calls on this thread.
+                std::vector<std::thread> th; th.reserve((size_t)nRead+(size_t)nDec); int started=0;
+                auto readerEntry=[&](){ try{ reader(); } catch(...){} };
+                auto decoderEntry=[&](int w){ try{ decoder(w); } catch(...){} };
+                for(int i=0;i<nRead;i++){
+                    { std::lock_guard<std::mutex> g(mu); readersLeft++; }
+                    try{ th.push_back(std::thread(readerEntry)); started++; }
+                    catch(...){ std::lock_guard<std::mutex> g(mu); readersLeft--; break; }
+                }
+                for(int w=1;w<nDec;w++){ try{ th.push_back(std::thread(decoderEntry,w)); } catch(...){ break; } }
+                if(started==0){ try{ halt("cannot start a reader thread"); } catch(...){} }
+                { std::lock_guard<std::mutex> g(mu); if(--readersLeft==0) queued.notify_all(); }
+                try{ decoder(0); }
+                catch(const std::exception& e){ try{ x=e.what(); } catch(...){} }
+                catch(...){}
+                for(size_t i=0;i<th.size();i++) th[i].join();
+                if(stop&&fe.msg.empty()&&x.empty()) x="a reader or decoding thread stopped without a message";
+            }
+            if(!fe.msg.empty()||!x.empty()) return Status(Code::ReadFailed,"--verify: "+(!fe.msg.empty()?fe.msg:x));
+        }
         if(!exactHist(li.dtype)) continue;
         std::vector<uint64_t> want; Status hs=s.hist((int)r,t,c,want); if(!hs.ok()) return Status(hs.code,"--verify: "+hs.message);
         for(size_t i=0;i<65536;i++){ uint64_t m=0; for(int w=0;w<T;w++) m+=hist[(size_t)w][i];
@@ -1247,6 +1461,12 @@ void monoPrintFinish(const piw::MonoFinishResult& r,bool verify){
     if(!r.rechunkedLevels.empty()){ std::string l; for(size_t i=0;i<r.rechunkedLevels.size();i++) l+=(i?", ":"")+std::to_string(r.rechunkedLevels[i]);
         printf("  levels %s re-chunked to the %d-timepoint layout (%llu chunks)\n",l.c_str(),r.timepoints,(unsigned long long)r.rechunkedChunks); }
     if(!r.note.empty()) printf("  note: %s\n",r.note.c_str());
+    const char* tm=getenv("PIW_TIMING");
+    if(verify&&tm&&!strcmp(tm,"1")){ fflush(stdout);
+        fprintf(stderr,"Timing: --verify %.2f s; segments of %llu chunks: %llu reader stage, %llu direct (%llu in memory, %llu probe could not tell, %llu not probed)\n",
+                r.verifySeconds,(unsigned long long)r.verifySegmentChunks,(unsigned long long)r.verifySegmentsReaders,
+                (unsigned long long)(r.verifySegmentsResident+r.verifySegmentsUnknown+r.verifySegmentsUnprobed),(unsigned long long)r.verifySegmentsResident,
+                (unsigned long long)r.verifySegmentsUnknown,(unsigned long long)r.verifySegmentsUnprobed); }
 }
 
 bool isMonoCommand(const char* c){ return c&&(!strcmp(c,"monoinit")||!strcmp(c,"monoplace")||!strcmp(c,"monofinish")||!strcmp(c,"monostatus")); }

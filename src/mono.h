@@ -138,6 +138,11 @@ struct MonoFinishResult {
     double checkSeconds = 0;            // stock-driver check of every chunk index
     double verifySeconds = 0;
     double totalSeconds = 0;
+    // --verify: the segments of the levels' chunk lists (verifySegmentChunks chunks each) by the path they took:
+    // the reader stage (the probe found them not in memory), today's loop because the probe found them in memory,
+    // because it could not tell, or without a probe (levels under 16 chunks; macOS)
+    uint64_t verifySegmentChunks = 0;
+    uint64_t verifySegmentsReaders = 0, verifySegmentsResident = 0, verifySegmentsUnknown = 0, verifySegmentsUnprobed = 0;
 };
 // Builds the file and renames it (parts or tiles, whichever the workdir holds). ImarisWriter's block layout
 // depends on the timepoint count: a single-node conversion of nT timepoints gives some small levels smaller

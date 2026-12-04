@@ -13,6 +13,16 @@
 //              every object are stored in the reference's order (native-order listings match; see nativeOrder
 //              for the exceptions), a placement after the finish fails, and finishing again reports
 //              "already finished".
+//              --verify on copies of the placed workdir: with one reader and a queue of one, and with 64 readers
+//              and 2 decoders (PIW_VERIFY_READERS, PIW_VERIFY_QUEUE), the file equals the reference; a chunk with one
+//              byte changed, a zeroed chunk, a writer's histogram with one voxel moved and a failed read in the
+//              reader stage (PIW_VERIFY_READFAIL) fail --verify (exit 1, the chunk's or the level's place named, no
+//              output). With segments of 8 chunks (PIW_VERIFY_SEGMENT)
+//              and PIW_TIMING=1: PIW_VERIFY_STAGE=direct and =readers send every segment to their path, =probefail
+//              sends every probed segment to today's loop, the probe's own choice uses no segment it could not
+//              tell (macOS: none probed), and with the second half of the file dropped from the page cache
+//              (Linux, where the file system drops it) some segments take each path; the file equals the
+//              reference every time.
 //   crop run : monoinit + 2 timepoints x 1 channel converted with -B, an image small enough that a single-node
 //              conversion of 2 timepoints chunks level 0 differently from the 1-timepoint parts: monofinish
 //              re-chunks it, and the file equals the cropped single-node conversion (monoinit and the reference
@@ -29,6 +39,7 @@
 #include <cstdio>
 int main(){ std::printf("monoTest: skipped (the single-file cluster output is not supported on Windows)\n"); return 77; }
 #else
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +54,10 @@ int main(){ std::printf("monoTest: skipped (the single-file cluster output is no
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/mman.h>
+#endif
 
 #include "zarr.h"                // cpp-zarr (also pulls in nlohmann::json)
 #include "parallelwritezarr.h"
@@ -112,6 +127,33 @@ static int run(const std::string& cmd, std::string* out = nullptr, const fs::pat
     return WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
 }
 static uint64_t fileSize(const fs::path& p){ struct stat st; return stat(p.c_str(), &st) == 0 ? (uint64_t)st.st_size : 0; }
+
+// --verify's PIW_TIMING=1 line: the segments by path (false: no such line in out)
+struct Segments { unsigned long long chunks = 0, readers = 0, direct = 0, resident = 0, unknown = 0, unprobed = 0; };
+static bool verifySegments(const std::string& out, Segments& g){
+    const size_t p = out.find("Timing: --verify "); if(p == std::string::npos) return false;
+    double sec = 0;
+    return std::sscanf(out.c_str() + p, "Timing: --verify %lf s; segments of %llu chunks: %llu reader stage, %llu direct (%llu in memory, %llu probe could not tell, %llu not probed)",
+                       &sec, &g.chunks, &g.readers, &g.direct, &g.resident, &g.unknown, &g.unprobed) == 7 &&
+           g.direct == g.resident + g.unknown + g.unprobed;
+}
+#ifdef __linux__
+// The share of f's pages in [from, to) that are in the page cache (-1: cannot tell)
+static double residentShare(const fs::path& f, uint64_t from, uint64_t to){
+    const int fd = ::open(f.c_str(), O_RDONLY); if(fd < 0) return -1;
+    const uint64_t pg = (uint64_t)sysconf(_SC_PAGESIZE); from -= from % pg;
+    double share = -1;
+    if(to > from){
+        void* m = mmap(nullptr, (size_t)(to - from), PROT_READ, MAP_SHARED, fd, (off_t)from);
+        if(m != MAP_FAILED){
+            std::vector<unsigned char> v((size_t)((to - from + pg - 1) / pg));
+            if(mincore(m, (size_t)(to - from), v.data()) == 0){ size_t in = 0; for(unsigned char b : v) in += b & 1; share = (double)in / (double)v.size(); }
+            munmap(m, (size_t)(to - from));
+        }
+    }
+    ::close(fd); return share;
+}
+#endif
 
 // ---- native-order (storage order) listings: the links of every group and the attributes of every object ----
 // Compared per object path. Five exceptions, compared as sets: the links of the /DataSet/.../Channel c groups
@@ -290,6 +332,12 @@ int main(int argc, char** argv){
 
     std::printf("[finish] parts deleted first\n");
     fs::remove_all(parts);
+    // copies of the placed workdir for the --verify cases below (finished one after the other)
+    const char* const verifyCases[] = {"q1r1", "r64t2", "flip", "zero", "hist", "readfail", "direct", "readers", "probefail", "auto", "half"};
+    for(const char* vc : verifyCases){
+        std::error_code ec; fs::copy(wd, work / (std::string("wd_v_") + vc), fs::copy_options::recursive, ec);
+        CHECK(!ec, "cannot copy the workdir for the --verify case %s: %s", vc, ec.message().c_str());
+    }
     CHECK(run(E + " monofinish " + q(wd) + " " + q(out) + " --verify --threads 3") == 0, "monofinish --verify");
     CHECK(fs::exists(out) && !fs::exists(partial), "the file was not renamed to the output");
     if(fs::exists(out)){
@@ -303,6 +351,157 @@ int main(int argc, char** argv){
     CHECK(run(place(0, 0, keep / "part_t0_c0.ims"), &o, log) == 1 && o.find("finished") != std::string::npos, "a placement after the finish was accepted");
     CHECK(run(E + " monofinish " + q(wd), &o, log) == 0 && o.find("already finished") != std::string::npos, "finishing again");
     CHECK(run(E + " monostatus " + q(wd), &o, log) == 0 && o.find("finished: ") != std::string::npos, "monostatus after the finish");
+
+    // ---------------- --verify: its two stages (readers, decoders), a damaged chunk, a wrong histogram ----------------
+    // PIW_VERIFY_READERS and PIW_VERIFY_QUEUE (tests only) set the readers and the queue and make every level two-stage.
+    std::printf("[verify] one reader and a queue of one; 64 readers and 2 decoders; damaged chunks; a wrong histogram\n");
+    {
+        const fs::path wq = work / "wd_v_q1r1", wr = work / "wd_v_r64t2";
+        CHECK(run("PIW_VERIFY_READERS=1 PIW_VERIFY_QUEUE=1 " + E + " monofinish " + q(wq) + " " + q(wq / "out.ims") + " --verify --threads 3") == 0,
+              "monofinish --verify with one reader and a queue of one");
+        if(fs::exists(wq / "out.ims")) compareFiles(refDir / "output.ims", wq / "out.ims", "verify with one reader, a queue of one");
+        CHECK(run("PIW_VERIFY_READERS=64 " + E + " monofinish " + q(wr) + " " + q(wr / "out.ims") + " --verify --threads 2") == 0,
+              "monofinish --verify with 64 readers and 2 decoders");
+        if(fs::exists(wr / "out.ims")) compareFiles(refDir / "output.ims", wr / "out.ims", "verify with 64 readers, 2 decoders");
+        fs::remove_all(wq); fs::remove_all(wr);
+    }
+    {
+        // the placed chunks are at the same file offsets in the workdir's file as in the finished one: level 0 of
+        // t=1 c=1 (not read for the thumbnail, which is level >= 1 of timepoint 0), the middle one of its chunks
+        // inside the image (every voxel of it counted; not the first or last chunk of the part's blob, which
+        // monofinish checks before --verify)
+        std::vector<imsutil::Chunk> chunks; size_t pick = 0; bool found = false;
+        {
+            imsutil::Hid f = imsutil::openFile(out);
+            imsutil::Hid d(f.valid() ? H5Dopen2(f, (imsutil::datasetGroup(0, 1, 1) + "/Data").c_str(), H5P_DEFAULT) : -1, H5Dclose);
+            CHECK(d.valid() && imsutil::listChunks(d, chunks) && chunks.size() >= 16, "cannot list level 0's chunks of t=1 c=1 (%zu)", chunks.size());
+            hsize_t cd[3] = {0, 0, 0};
+            if(d.valid()){ imsutil::Hid pl(H5Dget_create_plist(d), H5Pclose); if(pl.valid()) H5Pget_chunk(pl, 3, cd); }
+            const hsize_t sz[3] = {Z, Y, X};   // (z, y, x): the image itself, not the padded dataset
+            std::vector<size_t> inside;
+            for(size_t i = 0; i < chunks.size() && cd[0]; i++){
+                bool in = true; for(int a = 0; a < 3; a++) in = in && chunks[i].off[a] + cd[a] <= sz[a];
+                if(in) inside.push_back(i);
+            }
+            found = inside.size() >= 3;
+            if(found) pick = inside[inside.size() / 2];
+            CHECK(found, "fewer than 3 chunks of level 0 lie inside the image (%zu)", inside.size());
+        }
+        if(found){
+            const imsutil::Chunk& ch = chunks[pick];
+            auto damage = [&](const fs::path& w, bool zero){
+                std::string b; const fs::path f = w / "output.ims.partial";
+                if(!readBytes(f, b) || ch.addr + ch.size > b.size()) return false;
+                if(zero) std::memset(&b[(size_t)ch.addr], 0, (size_t)ch.size); else b[(size_t)(ch.addr + ch.size / 2)] ^= 0x5a;
+                FILE* o = std::fopen(f.c_str(), "r+b"); if(!o) return false;
+                const bool ok = std::fwrite(b.data(), 1, b.size(), o) == b.size(); return std::fclose(o) == 0 && ok;
+            };
+            const struct { const char* name; bool zero; const char* env; } cases[] = {
+                {"flip", false, ""}, {"zero", true, "PIW_VERIFY_READERS=1 PIW_VERIFY_QUEUE=1 "}};
+            for(const auto& dc : cases){
+                const fs::path w = work / (std::string("wd_v_") + dc.name);
+                CHECK(damage(w, dc.zero), "cannot damage a chunk of %s", w.c_str());
+                CHECK(run(std::string(dc.env) + E + " monofinish " + q(w) + " " + q(w / "out.ims") + " --verify --threads 3", &o, log) == 1 &&
+                      o.find("--verify: t=1 c=1 level 0") != std::string::npos && !fs::exists(w / "out.ims"),
+                      "a damaged chunk (%s%s) passed --verify or was not named", dc.zero ? "zeroed" : "one byte changed", dc.env);
+                fs::remove_all(w);
+            }
+        }
+    }
+    {
+        // a wrong histogram: one voxel of level 0 of t=0 c=1 moved to the next value in the writer's histogram
+        const fs::path w = work / "wd_v_hist", h = w / "mono" / "h_L0_C1_T0.hist";
+        std::string b; bool moved = false;
+        if(readBytes(h, b) && b.size() == 65536 * 8){
+            uint64_t* bins = (uint64_t*)&b[0];
+            for(size_t i = 0; i + 1 < 65536 && !moved; i++) if(bins[i]){ bins[i]--; bins[i + 1]++; moved = true; }
+            FILE* f = std::fopen(h.c_str(), "wb");
+            moved = moved && f && std::fwrite(b.data(), 1, b.size(), f) == b.size();
+            if(f) moved = std::fclose(f) == 0 && moved;
+        }
+        CHECK(moved, "cannot change the histogram %s", h.c_str());
+        CHECK(run(E + " monofinish " + q(w) + " " + q(w / "out.ims") + " --verify --threads 3", &o, log) == 1 &&
+              o.find("t=0 c=1 level 0: the voxels in the file differ from the writer's histogram") != std::string::npos && !fs::exists(w / "out.ims"),
+              "a wrong histogram passed --verify");
+        fs::remove_all(w);
+    }
+
+    {
+        // a failed read in the reader stage (PIW_VERIFY_READFAIL, tests only: the read of chunk 0 of every level fails
+        // with EIO): the check stops with the chunk's name and the error, and the file is not renamed
+        const fs::path w = work / "wd_v_readfail";
+        CHECK(run("PIW_VERIFY_STAGE=readers PIW_VERIFY_READFAIL=0 " + E + " monofinish " + q(w) + " " + q(w / "out.ims") + " --verify --threads 3", &o, log) == 1 &&
+              o.find("--verify: t=0 c=0 level 0 chunk (") != std::string::npos && o.find(std::strerror(EIO)) != std::string::npos &&
+              !fs::exists(w / "out.ims") && fs::exists(w / "output.ims.partial"),
+              "a failed read in the reader stage passed --verify or was not named");
+        fs::remove_all(w);
+    }
+
+    // ---------------- --verify: the switch between today's loop and the reader stage ----------------
+    // PIW_VERIFY_STAGE (tests only) sends every segment to one path, or makes every probe fail; PIW_VERIFY_SEGMENT
+    // cuts a level's chunk list into segments of that many chunks; PIW_TIMING=1 prints the segments by path.
+    std::printf("[verify switch] forced paths, a failing probe, the probe's own choice, half of the file evicted\n");
+    {
+        Segments g;
+        auto finish = [&](const char* name, const std::string& env, Segments& seg){
+            const fs::path w = work / (std::string("wd_v_") + name);
+            const int rc = run("PIW_TIMING=1 PIW_VERIFY_SEGMENT=8 " + env + E + " monofinish " + q(w) + " " + q(w / "out.ims") + " --verify --threads 3", &o, log);
+            CHECK(rc == 0, "monofinish --verify (%s) exit %d", name, rc);
+            CHECK(verifySegments(o, seg), "monofinish --verify (%s): no PIW_TIMING segment line", name);
+            if(fs::exists(w / "out.ims")) compareFiles(refDir / "output.ims", w / "out.ims", (std::string("verify, ") + name).c_str());
+            return w;
+        };
+        fs::path w = finish("direct", "PIW_VERIFY_STAGE=direct ", g);
+        CHECK(g.chunks == 8 && g.readers == 0 && g.direct > 0 && g.unprobed == g.direct, "PIW_VERIFY_STAGE=direct: %llu reader, %llu direct, %llu not probed", g.readers, g.direct, g.unprobed);
+        const unsigned long long all = g.direct;
+        fs::remove_all(w);
+        w = finish("readers", "PIW_VERIFY_STAGE=readers ", g);
+        CHECK(g.readers == all && g.direct == 0, "PIW_VERIFY_STAGE=readers: %llu reader, %llu direct, of %llu", g.readers, g.direct, all);
+        fs::remove_all(w);
+        w = finish("probefail", "PIW_VERIFY_STAGE=probefail ", g);
+#ifdef __linux__
+        CHECK(g.readers == 0 && g.direct == all && g.unknown > 0 && g.resident == 0, "a failing probe: %llu reader, %llu in memory, %llu could not tell, %llu not probed",
+              g.readers, g.resident, g.unknown, g.unprobed);
+#else
+        CHECK(g.readers == 0 && g.unprobed == all, "no probe on this platform: %llu reader, %llu not probed of %llu", g.readers, g.unprobed, all);
+#endif
+        fs::remove_all(w);
+        w = finish("auto", "", g);   // the file was just written: in memory where the file system caches it
+#ifdef __linux__
+        CHECK(g.readers + g.direct == all && g.resident + g.readers > 0 && g.unknown == 0, "the probe's choice: %llu reader, %llu in memory, %llu could not tell, %llu not probed",
+              g.readers, g.resident, g.unknown, g.unprobed);
+#else
+        CHECK(g.readers == 0 && g.unprobed == all, "macOS: every segment takes today's loop without a probe (%llu reader, %llu not probed of %llu)", g.readers, g.unprobed, all);
+#endif
+        fs::remove_all(w);
+        // half of the file evicted: the first half read into memory, the second half dropped (Linux; where the file
+        // system does not drop it, tmpfs for one, only the result is checked)
+        w = work / "wd_v_half";
+        bool evicted = false;
+#ifdef __linux__
+        {
+            const fs::path f = w / "output.ims.partial"; const uint64_t size = fileSize(f), half = size / 2;
+            std::string b; readBytes(f, b); readBytes(f, b); b.clear();
+            const int fd = ::open(f.c_str(), O_RDONLY);
+            CHECK(fd >= 0, "cannot open %s", f.c_str());
+            if(fd >= 0){
+                ::fsync(fd);
+                const uint64_t pg = (uint64_t)sysconf(_SC_PAGESIZE), from = (half + pg - 1) / pg * pg;
+                CHECK(posix_fadvise(fd, (off_t)from, 0, POSIX_FADV_DONTNEED) == 0, "posix_fadvise");
+                ::close(fd);
+                const double first = residentShare(f, 0, half), second = residentShare(f, from, size);
+                std::printf("  resident: first half %.3f, second half %.3f\n", first, second);
+                evicted = first > 0.9 && second >= 0 && second < 0.1;
+                if(!evicted) std::printf("  this file system did not drop the second half: only the result is checked\n");
+            }
+        }
+#endif
+        run("PIW_TIMING=1 PIW_VERIFY_SEGMENT=8 " + E + " monofinish " + q(w) + " " + q(w / "out.ims") + " --verify --threads 3", &o, log);
+        CHECK(fs::exists(w / "out.ims") && verifySegments(o, g), "monofinish --verify with half of the file evicted");
+        if(fs::exists(w / "out.ims")) compareFiles(refDir / "output.ims", w / "out.ims", "verify, half of the file evicted");
+        if(evicted) CHECK(g.readers > 0 && g.resident > 0 && g.unknown == 0, "half evicted: %llu reader stage, %llu in memory (both expected)", g.readers, g.resident);
+        fs::remove_all(w);
+    }
 
     // ---------------- crop run: monoinit, -B parts ----------------
     std::printf("[crop] 2 timepoints x 1 channel, -B\n");
