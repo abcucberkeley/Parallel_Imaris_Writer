@@ -114,7 +114,7 @@ static int run(const std::string& cmd, std::string* out = nullptr, const fs::pat
 static uint64_t fileSize(const fs::path& p){ struct stat st; return stat(p.c_str(), &st) == 0 ? (uint64_t)st.st_size : 0; }
 
 // ---- native-order (storage order) listings: the links of every group and the attributes of every object ----
-// Compared per object path. Four exceptions, compared as sets: the links of the /DataSet/.../Channel c groups
+// Compared per object path. Five exceptions, compared as sets: the links of the /DataSet/.../Channel c groups
 // (Data, Histogram, Histogram1024), whose storage order depends on how ImarisWriter's writer thread interleaves
 // them with the growing chunk indexes (three identical single-node conversions already differ there), the
 // links of /DataSetInfo, whose order in a single-node file depends on the file's allocation history when its
@@ -129,7 +129,13 @@ static uint64_t fileSize(const fs::path& p){ struct stat st; return stat(p.c_str
 // the links of the single-node file's /DataSet/ResolutionLevel N groups (the TimePoint t groups): ImarisWriter
 // creates the TimePoint groups of a level above 0 from its resample threads, so their creation order, and with
 // compact link storage their storage order, depends on which time point's resampling finishes first (a Linux run
-// stored ResolutionLevel 1's as "TimePoint 1, TimePoint 0"); mono's must be in name order.
+// stored ResolutionLevel 1's as "TimePoint 1, TimePoint 0"); mono's must be in name order. Last, the attributes of
+// the single-node file's /DataSet/ResolutionLevel N/TimePoint t/Channel c groups: ImarisWriter sets ImageSizeX, Y, Z
+// when it writes the level's data and HistogramMin, HistogramMax (then the 1024 pair) when it writes its histogram,
+// on threads whose order varies, so the single-node file sometimes stores the histogram's first (a crop run,
+// about 1 run in 20: HistogramMin before ImageSizeX in ResolutionLevel 1/TimePoint 1/Channel 0). The single-node
+// file's list is put in the order both writers normally create them (dataChannelAttrOrder) and so compared as a set;
+// mono's, written in that order by one thread, must be stored in it.
 struct Listing { std::map<std::string, std::string> attrs, links; std::vector<std::string> notHard; };
 static herr_t attrCb(hid_t, const char* name, const H5A_info_t*, void* ud){ ((std::vector<std::string>*)ud)->push_back(name); return 0; }
 struct LinkList { std::vector<std::string> names; std::vector<int> types; };
@@ -137,11 +143,33 @@ static herr_t linkCb(hid_t, const char* name, const H5L_info2_t* info, void* ud)
     LinkList& l = *(LinkList*)ud; l.names.push_back(name); l.types.push_back((int)info->type); return 0; }
 static std::string joined(const std::vector<std::string>& v){ std::string s; for(auto& n : v) s += " " + n; return s; }
 // aReference: the reference (single-node) file, whose /DataSetInfo/Channel c attributes and /DataSet/ResolutionLevel N
-// links are sorted (see above)
+// links are sorted and whose /DataSet/ResolutionLevel N/TimePoint t/Channel c attributes are put in creation order (see above)
 static bool isLevelGroup(const std::string& path){
     const std::string p = "/DataSet/ResolutionLevel ";
     return path.size() > p.size() && path.compare(0, p.size(), p) == 0 &&
            path.find_first_not_of("0123456789", p.size()) == std::string::npos;
+}
+// "/DataSet/ResolutionLevel N/TimePoint t/Channel c", each of N, t and c one or more digits
+static bool isDataChannelGroup(const std::string& path){
+    size_t at = 0;
+    for(const char* part : {"/DataSet/ResolutionLevel ", "/TimePoint ", "/Channel "}){
+        const std::string p = part;
+        if(path.compare(at, p.size(), p) != 0) return false;
+        at += p.size();
+        const size_t end = path.find_first_not_of("0123456789", at);
+        if(end == at) return false;
+        at = end == std::string::npos ? path.size() : end;
+    }
+    return at == path.size();
+}
+// The order in which ImarisWriter (bpWriterHDF5: ImageSizeX/Y/Z, then WriteHistogram's HistogramMin, HistogramMax) and
+// mono (buildFile, writeHistogramFromBins or writeCopiedHist) create a data channel group's attributes; other names last
+static void dataChannelAttrOrder(std::vector<std::string>& attrs){
+    static const char* const order[] = {"ImageSizeX", "ImageSizeY", "ImageSizeZ", "HistogramMin", "HistogramMax",
+                                        "HistogramMin1024", "HistogramMax1024"};
+    auto rank = [](const std::string& n){ size_t i = 0; for(const char* o : order){ if(n == o) return i; i++; } return i; };
+    std::stable_sort(attrs.begin(), attrs.end(), [&](const std::string& a, const std::string& b){
+        const size_t ra = rank(a), rb = rank(b); return ra != rb ? ra < rb : a < b; });
 }
 static void walkNative(hid_t f, const std::string& path, Listing& w, bool aReference){
     imsutil::Hid o(H5Oopen(f, path.c_str(), H5P_DEFAULT), H5Oclose);
@@ -149,6 +177,7 @@ static void walkNative(hid_t f, const std::string& path, Listing& w, bool aRefer
     std::vector<std::string> attrs; hsize_t idx = 0;
     H5Aiterate2(o, H5_INDEX_NAME, H5_ITER_NATIVE, &idx, attrCb, &attrs);
     if(aReference && path.rfind("/DataSetInfo/Channel ", 0) == 0) std::sort(attrs.begin(), attrs.end());
+    if(aReference && isDataChannelGroup(path)) dataChannelAttrOrder(attrs);
     w.attrs[path] = joined(attrs);
     H5O_info2_t info; H5Oget_info3(o, &info, H5O_INFO_BASIC);
     if(info.type != H5O_TYPE_GROUP) return;
