@@ -21,6 +21,12 @@
 //   - the early writeback (Linux): its helper thread runs while a file is written and is gone, with its
 //     descriptor of the output, when the call returns -- after the file is written, a cancel, a failed
 //     read and a failed write; the timing callback (once, only for a written file) and PIW_TIMING=1
+//   - small blocks (under 8 MiB) filled several at a time by up to 16 threads: uint8, uint16 and float32 images
+//     of no block multiple, with fewer blocks than a batch and than the threads, batches and a rest, a strided
+//     source, 2 threads, 8 MiB blocks (one at a time) and a single block give the file of numThreads = 1, with
+//     the same cancel polls; a cancel in the middle of a batch stops at that poll, a failed write gives
+//     WriteFailed, and either way the output is removed and no fill thread is left (Linux: the "piw-fill"
+//     threads are counted)
 //   - fail-safe output (A-9): the file is written as <name>.partial and gets its name only when complete and
 //     checked; after a cancel or a failed read an existing file of that name is left as it was, a complete
 //     write replaces it, verify = false skips the check, a folder of that name is refused before any work;
@@ -1514,6 +1520,158 @@ static void writebackTests(const std::string& exe, const fs::path& work, const f
     }
 }
 
+// --- Small blocks filled several at a time (src/converter.cpp's FillPool) ---
+// Blocks under 8 MiB are filled in batches by up to 16 threads ("piw-fill" on Linux) and handed to the Imaris
+// writer one by one in the order of one-at-a-time filling: every case must give the file of numThreads = 1
+// (the serial fill), with the same number of cancel polls (one per block, and one per volume); a cancel in the
+// middle of a batch stops the call at that poll, and a failed write (whose error surfaces at a later CopyBlock
+// or at the finish) gives WriteFailed; either way the output is removed and no fill thread is left.
+#if defined(__linux__)
+static int fillThreads(){
+    int n = 0;
+    std::error_code ec;
+    for(const auto& e : fs::directory_iterator("/proc/self/task", ec)){
+        std::string comm = readText(e.path()/"comm");
+        while(!comm.empty() && (comm.back() == '\n' || comm.back() == '\r')) comm.pop_back();
+        if(comm == "piw-fill") ++n;
+    }
+    return n;
+}
+#else
+static int fillThreads(){ return 0; }
+#endif
+
+struct FillWatch {
+    int polls = 0;
+    int cancelAt = 0;          // 0: never
+    int maxFill = 0;           // the most fill threads seen at a poll
+};
+static int onFillPoll(void* user){
+    FillWatch* w = (FillWatch*)user;
+    const int n = ++w->polls;
+    w->maxFill = std::max(w->maxFill, fillThreads());
+    return w->cancelAt > 0 && n >= w->cancelAt;
+}
+
+// No fill thread left once the call has returned (join() returns a moment before the thread leaves
+// /proc/self/task, as for the writeback helper above).
+static int fillThreadsLeft(){
+    int n = fillThreads();
+    for(int i = 0; i < 100 && n; ++i){
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        n = fillThreads();
+    }
+    return n;
+}
+
+template<typename T> static piw::Status fillWrite(const fs::path& out, const Dims& d, const T* data, const int64_t st[3],
+                                                  const uint64_t* block, int threads, FillWatch& w){
+    piw::WriteOptions o = writeOptions(out, typeOf<T>(), d);
+    if(block){ o.hasBlockSize = true; for(int i = 0; i < 3; ++i) o.blockSize[i] = block[i]; }
+    o.numThreads = threads;
+    piw::Volume v; v.data = data; v.stride[0] = st[0]; v.stride[1] = st[1]; v.stride[2] = st[2];
+    piw::Callbacks cb; cb.cancel = onFillPoll; cb.user = &w;
+    return piw::writeVolumes(o, {v}, cb);
+}
+
+template<typename T> static void fillBatchCases(const fs::path& work, bool onLinux){
+    // no multiple of any block size used here along any axis
+    const Dims d = {301, 157, 83};
+    const std::vector<T> v = makeTyped<T>(d, 9);
+    const int64_t xFast[3] = {1, (int64_t)d.x, (int64_t)(d.x*d.y)};
+    const int64_t yFast[3] = {(int64_t)d.y, 1, (int64_t)(d.x*d.y)};
+    const std::vector<T> vy = relayout(v, d, yFast);
+    const std::string tag = typeName<T>();
+    struct Case { const char* what; uint64_t block[3]; int threads; bool strided; };
+    const Case cases[] = {
+        {"64^3 blocks (30, under one batch), 8 threads", {64, 64, 64}, 8, false},
+        {"32x32x16 blocks (300: batches of 256 and a rest), 24 threads", {32, 32, 16}, 24, false},
+        {"32x32x16 blocks from a (z, y, x) C-contiguous source, 4 threads", {32, 32, 16}, 4, true},
+        {"256x157x64 blocks (4, fewer than the threads), 16 threads", {256, 157, 64}, 16, false},
+        {"64^3 blocks, 8 threads", {64, 64, 64}, 8, false},
+        {"64^3 blocks, 2 threads (one fill thread)", {64, 64, 64}, 2, false},
+        {"256x256x128 blocks (8 MiB or more from 16-bit samples: one at a time, threaded rows)", {256, 256, 128}, 8, false},
+        {"a block as large as the image (1 block)", {301, 157, 83}, 8, false},
+    };
+    for(int k = 0; k < (int)(sizeof(cases)/sizeof(cases[0])); ++k){
+        const Case& c = cases[k];
+        const bool big = c.block[0]*c.block[1]*c.block[2]*sizeof(T) >= (8u << 20);
+        uint64_t nBlocks = 1;
+        for(int a = 0; a < 3; ++a) nBlocks *= ((a == 0 ? d.x : a == 1 ? d.y : d.z) + c.block[a] - 1)/c.block[a];
+        const fs::path ref = work/("fill_" + tag + "_ref" + std::to_string(k) + ".ims"), out = work/("fill_" + tag + "_" + std::to_string(k) + ".ims");
+        FillWatch wr, wb;
+        piw::Status s = fillWrite<T>(ref, d, v.data(), xFast, c.block, 1, wr);
+        check(s.ok() && wr.maxFill == 0, tag + " " + c.what + ": numThreads = 1, no fill thread (" + s.message + ")");
+        std::vector<T> back;
+        if(k == 0) check(readWhole(ref, 0, d, back) && back == v, tag + ": the serial fill's level 0 equals the source");
+        s = c.strided ? fillWrite<T>(out, d, vy.data(), yFast, c.block, c.threads, wb) : fillWrite<T>(out, d, v.data(), xFast, c.block, c.threads, wb);
+        check(s.ok(), tag + " " + c.what + " (" + s.message + ")");
+        if(!s.ok()) continue;
+        checkSameInfo(ref, out, tag + " " + c.what + ": the file of numThreads = 1");
+        check(wb.polls == wr.polls, tag + " " + c.what + ": the same cancel polls (" + std::to_string(wb.polls) + " and " +
+              std::to_string(wr.polls) + ")");
+        const bool expectFill = !big && nBlocks > 1 && onLinux;
+        const int wantFill = std::min(c.threads, 16) - 1;
+        check(!onLinux || (expectFill ? wb.maxFill == wantFill : wb.maxFill == 0),
+              tag + " " + c.what + ": " + std::to_string(wb.maxFill) + " fill thread(s) seen, " +
+              std::to_string(expectFill ? wantFill : 0) + " expected");
+        check(fillThreadsLeft() == 0, tag + " " + c.what + ": no fill thread left");
+        fs::remove(ref); fs::remove(out);
+    }
+}
+
+static void fillBatchTests(const fs::path& work){
+    std::printf("[small blocks filled several at a time]\n");
+#if defined(__linux__)
+    const bool onLinux = true;
+#else
+    const bool onLinux = false;
+#endif
+    fillBatchCases<uint16_t>(work, onLinux);
+    fillBatchCases<uint8_t>(work, onLinux);
+    fillBatchCases<float>(work, onLinux);
+    const Dims d = {301, 157, 83};
+    const int64_t xFast[3] = {1, (int64_t)d.x, (int64_t)(d.x*d.y)};
+    const uint64_t small[3] = {32, 32, 16};   // 300 blocks: the first batch holds 256
+    {
+        const std::vector<uint16_t> v = makeTyped<uint16_t>(d, 9);
+        for(int rep = 0; rep < 3; ++rep){
+            const fs::path out = work/"fill_cancel.ims";
+            FillWatch w; w.cancelAt = 100 + 40*rep;   // in the middle of the first batch
+            const piw::Status s = fillWrite<uint16_t>(out, d, v.data(), xFast, small, 8, w);
+            check(s.code == piw::Code::Cancelled && w.polls == w.cancelAt && !fs::exists(out) &&
+                  !fs::exists(out.string() + ".partial") && fillThreadsLeft() == 0 && (!onLinux || w.maxFill == 7),
+                  "cancel at poll " + std::to_string(w.cancelAt) + " (in a batch): Cancelled there, output removed, no fill thread left (" +
+                  s.message + ")");
+        }
+    }
+#ifndef _WIN32
+    {
+        // a failed write: a file-size limit (SIGXFSZ ignored, so the write fails with EFBIG) below the size of the
+        // file, whose random data does not compress. The writer thread's error surfaces at a later CopyBlock or at
+        // the finish, so only the outcome is checked: WriteFailed, the output removed, no fill thread left.
+        std::vector<uint16_t> noise(d.n());
+        std::mt19937 rng(11);
+        for(auto& x : noise) x = (uint16_t)(rng() & 0xffff);
+        const fs::path out = work/"fill_limit.ims";
+        FillWatch w;
+        struct rlimit before;
+        getrlimit(RLIMIT_FSIZE, &before);
+        void (*handler)(int) = signal(SIGXFSZ, SIG_IGN);
+        std::fflush(stdout);
+        struct rlimit limit = before;
+        limit.rlim_cur = 1 << 20;
+        setrlimit(RLIMIT_FSIZE, &limit);
+        const piw::Status s = fillWrite<uint16_t>(out, d, noise.data(), xFast, small, 8, w);
+        setrlimit(RLIMIT_FSIZE, &before);
+        signal(SIGXFSZ, handler);
+        check(s.code == piw::Code::WriteFailed && !fs::exists(out) && !fs::exists(out.string() + ".partial") && fillThreadsLeft() == 0,
+              "failed write (file-size limit; " + std::to_string(w.polls) + " of 301 polls made): WriteFailed, "
+              "output removed, no fill thread left (" + s.message + ")");
+    }
+#endif
+}
+
 // --- Fail-safe output (A-9): <name>.partial until the file is complete and checked ---
 static void failSafeTests(const fs::path& work, const fs::path& zdir, const fs::path& trunc){
     std::printf("[fail-safe output]\n");
@@ -1928,6 +2086,7 @@ int main(int argc, char** argv){
     }
     destroyTests(work, 5);
     writebackTests(exe, work, zdir, trunc);
+    fillBatchTests(work);
     failSafeTests(work, zdir, trunc);
 #ifdef _WIN32
     windowsMoveTests(work, zdir);

@@ -50,6 +50,7 @@
 #include <climits>
 #include <condition_variable>
 #include <exception>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -74,6 +75,10 @@ using detail::libraryMutex;
 
 namespace {
 
+// Blocks of kFillSmall bytes or more are filled one at a time, their rows by up to 16 threads
+// (forBlockRows); smaller ones several at a time (FillPool, ImsWriter::writeRegion).
+const uint64_t kFillSmall = 8ull << 20;
+
 // Runs fn(r0, r1) over the rows [0, nRows) of one block. No OpenMP here: an OpenMP region per
 // block (thousands per volume) kept the idle workers spinning between regions for the whole
 // conversion, on the cores that ImarisWriter's compression threads need. Blocks of 8 MiB or more
@@ -81,7 +86,7 @@ namespace {
 template<typename F>
 static void forBlockRows(uint64_t nRows, uint64_t blockBytes, const F& fn){
     const int nThreads = std::min(omp_get_max_threads(), 16);
-    if(blockBytes < (8ull << 20) || nThreads <= 1){
+    if(blockBytes < kFillSmall || nThreads <= 1){
         fn(0, nRows);
         return;
     }
@@ -99,6 +104,129 @@ static void forBlockRows(uint64_t nRows, uint64_t blockBytes, const F& fn){
     for(int i = 0; i < nThreads - 1; ++i) threads.emplace_back(worker);
     worker();
     for(auto& t : threads) t.join();
+}
+
+// Blocks under kFillSmall bytes are filled kFillBatchBytes at a time (at most 256 blocks) by up to
+// kFillThreads threads, each block by one thread (ImsWriter::writeRegion); larger blocks one at a time,
+// their rows by up to 16 threads (forBlockRows). 16 threads and 64 MiB from 16 TIFF time points of
+// 1024x2304x321 uint16 in 64x64x78 blocks, 24 cores (33 s with one thread): 2, 4, 8, 16 threads took 29 to 30,
+// 24 to 25, 22.5 to 23 and 20.5 to 21 s with batches of 16 or 64 MiB; with -C ..,64 29 to 32, 25 to 26,
+// 23 to 24.5 and 22.5 s.
+const uint64_t kFillBatchBytes = 64ull << 20;
+const int kFillThreads = 16;
+
+// The threads that fill blocks under 8 MiB several at a time (ImsWriter::writeRegion): workers that
+// sleep on a condition variable between batches, started once per output file, since a thread per
+// batch would be thousands of thread starts (46,080 blocks of 64x64x78 in 16 TIFF time points) and
+// OpenMP's idle workers would spin (see forBlockRows). run() hands the indices of one batch out from
+// an atomic counter to the workers and the calling thread, and returns when every index is done.
+// A worker that cannot be started is left out: with none, run() is a plain loop on the caller.
+// The pool is one-shot: once stop() has run (at the start of ImsWriter::finish and in its destructor)
+// start() starts no threads again, and run() is a plain loop on the caller. A restart would need each
+// new worker to begin from the current batch number, and nothing writes after finish anyway.
+// The job must not throw (the fills do not); if it did on the calling thread, run() still waits for
+// the workers to leave the batch before the exception leaves run(), since they use the job.
+class FillPool {
+public:
+    FillPool() : mStop(false), mStarted(false), mGeneration(0), mCount(0), mNext(0), mBusy(0), mJob(NULL) {}
+    ~FillPool(){ stop(); }
+    void start(int aWorkers);
+    void run(uint64_t aCount, const std::function<void(uint64_t)>& aJob);
+    void stop();
+private:
+    FillPool(const FillPool&);
+    FillPool& operator=(const FillPool&);
+    void work();
+
+    std::mutex mMutex;
+    std::condition_variable mWake, mDone;
+    bool mStop;
+    bool mStarted;
+    uint64_t mGeneration;                       // one per batch: every worker takes part in each once
+    uint64_t mCount;
+    std::atomic<uint64_t> mNext;
+    int mBusy;                                  // workers not done with the current batch
+    const std::function<void(uint64_t)>* mJob;
+    std::vector<std::thread> mThreads;
+};
+
+void FillPool::start(int aWorkers){
+    if(mStarted) return;
+    mStarted = true;
+    for(int i = 0; i < aWorkers; ++i){
+        try{
+            mThreads.emplace_back(&FillPool::work, this);
+        }
+        catch(...){
+            break;   // fewer workers, down to the caller's thread alone
+        }
+#if defined(__linux__)
+        pthread_setname_np(mThreads.back().native_handle(), "piw-fill");
+#endif
+    }
+}
+
+void FillPool::work(){
+    uint64_t vSeen = 0;
+    std::unique_lock<std::mutex> vLock(mMutex);
+    for(;;){
+        mWake.wait(vLock, [&]{ return mStop || mGeneration != vSeen; });
+        if(mStop) return;
+        vSeen = mGeneration;
+        const std::function<void(uint64_t)>& vJob = *mJob;
+        const uint64_t vCount = mCount;
+        vLock.unlock();
+        for(;;){
+            const uint64_t i = mNext.fetch_add(1);
+            if(i >= vCount) break;
+            vJob(i);
+        }
+        vLock.lock();
+        if(--mBusy == 0) mDone.notify_one();
+    }
+}
+
+void FillPool::run(uint64_t aCount, const std::function<void(uint64_t)>& aJob){
+    if(mThreads.empty() || aCount <= 1){
+        for(uint64_t i = 0; i < aCount; ++i) aJob(i);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> vLock(mMutex);
+        mJob = &aJob;
+        mCount = aCount;
+        mNext.store(0);
+        mBusy = (int)mThreads.size();
+        ++mGeneration;
+    }
+    mWake.notify_all();
+    struct WaitForWorkers {   // also when aJob throws on this thread: the workers use aJob until they leave
+        FillPool& pool;
+        uint64_t count;
+        ~WaitForWorkers(){
+            pool.mNext.store(count);   // no index is handed out any more
+            std::unique_lock<std::mutex> vLock(pool.mMutex);
+            pool.mDone.wait(vLock, [this]{ return pool.mBusy == 0; });
+        }
+    } vWait = {*this, aCount};
+    for(;;){
+        const uint64_t i = mNext.fetch_add(1);
+        if(i >= aCount) break;
+        aJob(i);
+    }
+}
+
+void FillPool::stop(){
+    if(!mThreads.empty()){
+        {
+            std::lock_guard<std::mutex> vLock(mMutex);
+            mStop = true;
+        }
+        mWake.notify_all();
+        for(auto& t : mThreads) t.join();
+        mThreads.clear();
+    }
+    mStarted = true;   // one-shot: no restart after a stop (see the class comment)
 }
 
 // Copies one K x K tile, transposed: d[i + j*ds] = s[i*ss + j] for i, j < K. Scalar here; SSE2
@@ -608,7 +736,7 @@ class ImsWriter {
 public:
     ImsWriter(const Callbacks& aCallbacks, bool aVerify)
         : mCallbacks(aCallbacks), mVerify(aVerify), mConverter(NULL), mDataType(DataType::UInt16), mBuffer(NULL),
-          mFinished(false), mKeepPartial(false), mFeedSeconds(0), mFinishSeconds(0), mVerifySeconds(0) {}
+          mBlockBytes(0), mBatch(1), mFinished(false), mKeepPartial(false), mFeedSeconds(0), mFinishSeconds(0), mVerifySeconds(0) {}
     ~ImsWriter();
 
     Status open(DataType aDataType, const bpConverterTypesC_Size5D& aImageSize, const bpConverterTypesC_Size5D& aBlockSize,
@@ -630,6 +758,9 @@ private:
     ImsWriter& operator=(const ImsWriter&);
 
     Status checkErrors();
+    void fillOne(void* aBuffer, const void* aSrc, uint64_t aX, uint64_t aY, uint64_t aZ, uint64_t aX0, uint64_t aY0, uint64_t aZ0,
+                 const int64_t aStride[3]);
+    void copyOne(void* aBuffer, bpConverterTypesC_Index5D& aIndex);
     void writeMetadata();
     Status verifyWritten();
     static void onProgress(bpConverterTypesC_Float aProgress, bpConverterTypesC_UInt64 aTotalBytesWritten, void* aUserData);
@@ -643,7 +774,10 @@ private:
     float mVoxelSize[3];
     imsmeta::Metadata mMetadata;
     std::string mOutputFile, mPartialFile;
-    void* mBuffer;
+    void* mBuffer;          // mBatch blocks of mBlockBytes
+    uint64_t mBlockBytes;
+    uint64_t mBatch;        // blocks filled at a time: 1 for blocks of 8 MiB or more
+    FillPool mFill;         // started at the first batch, stopped by finish and the destructor
     bool mFinished;
     bool mKeepPartial;   // complete but not renamed (the output's name is taken, e.g. open elsewhere): kept
     double mFeedSeconds, mFinishSeconds, mVerifySeconds;
@@ -651,6 +785,7 @@ private:
 };
 
 ImsWriter::~ImsWriter(){
+    mFill.stop();
     mWriteback.stop();   // joined (and its descriptor closed) before the file is closed or removed
     // Without a successful finish, destroying the writer stops it (third_party/imariswriter/README.md):
     // no histograms, metadata or thumbnail are written, and the incomplete file is removed below
@@ -725,11 +860,55 @@ Status ImsWriter::open(DataType aDataType, const bpConverterTypesC_Size5D& aImag
             (unsigned long long)mBlockSize.mValueX *
             mBlockSize.mValueY * mBlockSize.mValueZ *
             mBlockSize.mValueC * mBlockSize.mValueT;
-    mBuffer = malloc(vBlockSize*dataTypeBytes(mDataType));
+    mBlockBytes = vBlockSize*dataTypeBytes(mDataType);
+    // Blocks under 8 MiB are filled several at a time (writeRegion): as many as fit in 64 MiB, at most
+    // 256; blocks of 8 MiB or more one at a time, each by up to 16 threads (forBlockRows).
+    mBatch = 1;
+    if(mBlockBytes && mBlockBytes < kFillSmall) mBatch = std::max<uint64_t>(1, std::min<uint64_t>(kFillBatchBytes / mBlockBytes, 256));
+    if(mBatch > 1){
+        mBuffer = malloc(mBatch*mBlockBytes);
+        if(!mBuffer) mBatch = 1;
+    }
+    if(!mBuffer) mBuffer = malloc(mBlockBytes);
     if(!mBuffer) return Status(Code::Internal, "Out of memory for one block of " + std::to_string(vBlockSize) + " voxels.");
     return Status();
 }
 
+void ImsWriter::fillOne(void* aBuffer, const void* aSrc, uint64_t aX, uint64_t aY, uint64_t aZ, uint64_t aX0, uint64_t aY0, uint64_t aZ0,
+                        const int64_t aStride[3]){
+    const int64_t sx = aStride[0], sy = aStride[1], sz = aStride[2];
+    const uint64_t bx = mBlockSize.mValueX, by = mBlockSize.mValueY, bz = mBlockSize.mValueZ;
+    const uint64_t shapeX = mImageSize.mValueX, shapeY = mImageSize.mValueY, shapeZ = mImageSize.mValueZ;
+    switch(mDataType){
+        case DataType::UInt8:
+            fillBlock<uint8_t> ((uint8_t*)aBuffer, (const uint8_t*)aSrc, aX,aY,aZ, bx,by,bz, shapeX,shapeY,shapeZ, aX0,aY0,aZ0, sx,sy,sz);
+            break;
+        case DataType::UInt16:
+            fillBlock<uint16_t>((uint16_t*)aBuffer, (const uint16_t*)aSrc, aX,aY,aZ, bx,by,bz, shapeX,shapeY,shapeZ, aX0,aY0,aZ0, sx,sy,sz);
+            break;
+        case DataType::UInt32:
+            fillBlock<uint32_t>((uint32_t*)aBuffer, (const uint32_t*)aSrc, aX,aY,aZ, bx,by,bz, shapeX,shapeY,shapeZ, aX0,aY0,aZ0, sx,sy,sz);
+            break;
+        case DataType::Float32:
+            fillBlock<float>   ((float*)aBuffer, (const float*)aSrc, aX,aY,aZ, bx,by,bz, shapeX,shapeY,shapeZ, aX0,aY0,aZ0, sx,sy,sz);
+            break;
+    }
+}
+
+void ImsWriter::copyOne(void* aBuffer, bpConverterTypesC_Index5D& aIndex){
+    switch(mDataType){
+        case DataType::UInt8:   bpImageConverterC_CopyBlockUInt8(mConverter, (uint8_t*)aBuffer, &aIndex); break;
+        case DataType::UInt16:  bpImageConverterC_CopyBlockUInt16(mConverter, (uint16_t*)aBuffer, &aIndex); break;
+        case DataType::UInt32:  bpImageConverterC_CopyBlockUInt32(mConverter, (uint32_t*)aBuffer, &aIndex); break;
+        case DataType::Float32: bpImageConverterC_CopyBlockFloat(mConverter, (float*)aBuffer, &aIndex); break;
+    }
+}
+
+// The blocks go to the Imaris writer in the same order (Z outside, then Y, then X), with the same bytes
+// and the same checks after each, whether they are filled one at a time or in batches: up to mBatch
+// blocks are filled at once by the fill threads, each block by one thread, then handed to CopyBlock one
+// by one on this thread (the Imaris writer's C interface is fed from one thread). A failed write or a
+// cancel therefore stops at the same block as with one-at-a-time filling.
 Status ImsWriter::writeRegion(uint64_t aC, uint64_t aT, const uint64_t aBlockBase[3], const uint64_t aBlockLimit[3],
                               const void* aSrc, uint64_t aX0, uint64_t aY0, uint64_t aZ0, const int64_t aStride[3]){
     struct AddTime {
@@ -737,42 +916,40 @@ Status ImsWriter::writeRegion(uint64_t aC, uint64_t aT, const uint64_t aBlockBas
         Clock::time_point start;
         ~AddTime(){ total += secondsSince(start); }
     } vAddTime = {mFeedSeconds, Clock::now()};
-    const int64_t sx = aStride[0], sy = aStride[1], sz = aStride[2];
-    const uint64_t bx = mBlockSize.mValueX, by = mBlockSize.mValueY, bz = mBlockSize.mValueZ;
-    const uint64_t shapeX = mImageSize.mValueX, shapeY = mImageSize.mValueY, shapeZ = mImageSize.mValueZ;
     bpConverterTypesC_Index5D aBlockIndex = { 0, 0, 0, (unsigned int)aC, (unsigned int)aT };
-    for (uint64_t vZ = aBlockBase[2]; vZ < aBlockLimit[2]; ++vZ) {
-        aBlockIndex.mValueZ = (unsigned int)vZ;
-        for (uint64_t vY = aBlockBase[1]; vY < aBlockLimit[1]; ++vY) {
-            aBlockIndex.mValueY = (unsigned int)vY;
-            for (uint64_t vX = aBlockBase[0]; vX < aBlockLimit[0]; ++vX) {
-                aBlockIndex.mValueX = (unsigned int)vX;
-                switch(mDataType){
-                    case DataType::UInt8:
-                        fillBlock<uint8_t> ((uint8_t*)mBuffer, (const uint8_t*)aSrc, vX,vY,vZ, bx,by,bz,
-                                            shapeX,shapeY,shapeZ, aX0,aY0,aZ0, sx,sy,sz);
-                        bpImageConverterC_CopyBlockUInt8(mConverter, (uint8_t*)mBuffer, &aBlockIndex);
-                        break;
-                    case DataType::UInt16:
-                        fillBlock<uint16_t>((uint16_t*)mBuffer, (const uint16_t*)aSrc, vX,vY,vZ, bx,by,bz,
-                                            shapeX,shapeY,shapeZ, aX0,aY0,aZ0, sx,sy,sz);
-                        bpImageConverterC_CopyBlockUInt16(mConverter, (uint16_t*)mBuffer, &aBlockIndex);
-                        break;
-                    case DataType::UInt32:
-                        fillBlock<uint32_t>((uint32_t*)mBuffer, (const uint32_t*)aSrc, vX,vY,vZ, bx,by,bz,
-                                            shapeX,shapeY,shapeZ, aX0,aY0,aZ0, sx,sy,sz);
-                        bpImageConverterC_CopyBlockUInt32(mConverter, (uint32_t*)mBuffer, &aBlockIndex);
-                        break;
-                    case DataType::Float32:
-                        fillBlock<float>   ((float*)mBuffer,    (const float*)aSrc,    vX,vY,vZ, bx,by,bz,
-                                            shapeX,shapeY,shapeZ, aX0,aY0,aZ0, sx,sy,sz);
-                        bpImageConverterC_CopyBlockFloat(mConverter, (float*)mBuffer, &aBlockIndex);
-                        break;
-                }
-                Status vStatus = checkErrors();
-                if(!vStatus.ok()) return vStatus;
-                if(cancelled(mCallbacks)) return cancelledStatus();
-            }
+    const uint64_t nX = aBlockLimit[0] - aBlockBase[0], nY = aBlockLimit[1] - aBlockBase[1], nZ = aBlockLimit[2] - aBlockBase[2];
+    const uint64_t vTotal = nX*nY*nZ;
+    const int vThreads = std::min(omp_get_max_threads(), kFillThreads);
+    const uint64_t vBatch = vThreads > 1 ? mBatch : 1;
+    if(vBatch > 1 && vTotal > 1) mFill.start(vThreads - 1);
+    for(uint64_t vFirst = 0; vFirst < vTotal; vFirst += vBatch){
+        const uint64_t vCount = std::min(vBatch, vTotal - vFirst);
+        auto blockOf = [&](uint64_t aK, uint64_t vXyz[3]){   // k-th block of the region, X fastest
+            vXyz[0] = aBlockBase[0] + aK % nX;
+            vXyz[1] = aBlockBase[1] + (aK / nX) % nY;
+            vXyz[2] = aBlockBase[2] + aK / (nX*nY);
+        };
+        if(vCount == 1){
+            uint64_t v[3];
+            blockOf(vFirst, v);
+            fillOne(mBuffer, aSrc, v[0], v[1], v[2], aX0, aY0, aZ0, aStride);
+        } else {
+            mFill.run(vCount, [&](uint64_t i){
+                uint64_t v[3];
+                blockOf(vFirst + i, v);
+                fillOne((char*)mBuffer + i*mBlockBytes, aSrc, v[0], v[1], v[2], aX0, aY0, aZ0, aStride);
+            });
+        }
+        for(uint64_t i = 0; i < vCount; ++i){
+            uint64_t v[3];
+            blockOf(vFirst + i, v);
+            aBlockIndex.mValueX = (unsigned int)v[0];
+            aBlockIndex.mValueY = (unsigned int)v[1];
+            aBlockIndex.mValueZ = (unsigned int)v[2];
+            copyOne((char*)mBuffer + i*mBlockBytes, aBlockIndex);
+            Status vStatus = checkErrors();
+            if(!vStatus.ok()) return vStatus;
+            if(cancelled(mCallbacks)) return cancelledStatus();
         }
     }
     return Status();
@@ -864,6 +1041,7 @@ void ImsWriter::writeMetadata(){
 
 Status ImsWriter::finish(){
     const Clock::time_point vStart = Clock::now();
+    mFill.stop();
     // One line at the start of each step, so that a slow or stuck end shows where it is.
     say(mCallbacks, "Finishing the file\n");
     writeMetadata();   // bpImageConverterC_Finish closes the file
