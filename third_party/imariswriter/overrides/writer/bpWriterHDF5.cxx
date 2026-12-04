@@ -14,8 +14,8 @@
  *   limitations under the License.                                        *
  ***************************************************************************/
 // Modified for Parallel_Imaris_Writer (see third_party/imariswriter/README.md): adds Close(), which closes
-// the file and reports an error instead of losing it in the destructor, and the system's reason in the
-// messages of failed writes.
+// the file and reports an error instead of losing it in the destructor, the system's reason in the
+// messages of failed writes, and the file format's library-version bounds on the reopen.
 #include "bpWriterHDF5.h"
 #include "bpH5LZ4.h"
 #include "bpCompressionAlgorithmFactory.h"
@@ -950,10 +950,17 @@ hid_t bpWriterHDF5::H5FileIdImpl::Open(const bpString& aFileName)
   // Need to close and reopen the file (with H5Fopen) to allow creating other files while aFileName is open
   // (On MAC OS X, currently not possible to use H5Fcreate if another file has been created by H5Fcreate and is not closed)
   H5Fclose(vFileId);
-  vFileId = H5Fopen(aFileName.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+  // Every object is created after this reopen, so its bounds decide their format: (V18, V18) as on the
+  // create, not the library's defaults. HDF5 1.14 raised the default low bound to V18 for this file's
+  // version-2 superblock; 2.x no longer does, and (EARLIEST, LATEST) would write version-1 object
+  // headers and symbol-table groups.
+  vPropertyId = H5Pcreate(H5P_FILE_ACCESS);
+  H5Pset_libver_bounds(vPropertyId, H5F_LIBVER_V18, H5F_LIBVER_V18);
+  vFileId = H5Fopen(aFileName.c_str(), H5F_ACC_RDWR, vPropertyId);
   if (vFileId < 0) {
     mOpenError = GetHDF5ErrorReason();
   }
+  H5Pclose(vPropertyId);
   return vFileId;
 }
 

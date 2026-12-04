@@ -886,6 +886,13 @@ if(PIW_BUILD_TESTS)
     target_include_directories(monoScaleTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
     set_tests_properties(monoScale PROPERTIES SKIP_RETURN_CODE 77)
 
+    # The file format of every kind of output (converter, series and tile plans' single files, packs, a link
+    # file and its parts), through HDF5's API: superblock 2, version-2 object headers, no symbol-table group,
+    # compact and dense link and attribute storage by HDF5's defaults, v1 B-tree chunk indexes. Fails if a
+    # later HDF5 writes another format (third_party/imariswriter/README.md). Windows: no single-file outputs.
+    piw_add_test(fileFormat tests/formattest.cpp LIBS cppZarr_shared)
+    set_tests_properties(fileFormat PROPERTIES TIMEOUT 900)
+
     # Every program and library above brings its own C++ runtime, LZ4 and zlib, none of them bound
     # to libcppTiff's or libcppZarr's, and the two export none of theirs (nm -D on Linux, nm -m on
     # macOS, objdump -p's import and export tables on Windows; tests/runtime_isolation.cmake). The

@@ -131,3 +131,14 @@ heap-use-after-free in `bpMemoryManager::ReturnMemory`, from `bpThreadPool::Trea
     wait for the budget dropped from 19 s to 0.2 s. The budget bounds the memory: it is taken only
     while blocks wait for the writer (and kept for reuse until the converter is destroyed). The
     data written is unchanged.
+
+### The file format does not depend on the HDF5 library's defaults
+
+- `writer/bpWriterHDF5.cxx`
+  - The file is created with the library-version bounds (V18, V18), closed and opened again, and
+    every group, dataset and attribute is created after that reopen, which upstream does with the
+    default file-access list. Its bounds decide the format of those objects, so the reopen now sets
+    (V18, V18) too. With HDF5 1.14 this changes nothing: the library raised the default low bound to
+    V18 on opening a file with a version-2 superblock, which every output has. HDF5 2.x no longer
+    does, and its defaults allow newer formats than 1.14 wrote. The `fileFormat` test checks the
+    structures that follow from the pin (`tests/formattest.cpp`).
