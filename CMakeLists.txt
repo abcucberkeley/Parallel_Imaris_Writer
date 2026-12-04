@@ -83,20 +83,17 @@ find_package(OpenMP REQUIRED COMPONENTS CXX)
 find_package(Threads REQUIRED)
 
 # ---------------------------------------------------------------------------
-# zlib -- one in-tree build shared by libtiff (inside cpp-tiff) and ImarisWriter.
-# Declaring it here first means cpp-tiff's own FetchContent(zlib) (and cpp-zarr's, which
-# compiles zlib's sources into its own zlibstaticCPPZARR) deduplicates to this one instead of
-# creating a second, conflicting zlibstatic target; both pin 1.3.1 themselves and get 1.4 here.
+# zlib -- one in-tree build shared by this project's own code, ImarisWriter and libtiff (inside cpp-tiff).
+# Declaring it here first means cpp-tiff's own FetchContent(zlib) deduplicates to this one instead of
+# creating a second, conflicting zlibstatic target; cpp-tiff pins 1.3.1 itself and gets 1.4 here.
+# cpp-zarr (1.8.3) does not use it: it compiles zlib-ng 2.0.7 from c-blosc2's sources into a static library
+# of its own (zlibngstaticCPPZARR) for c-blosc, c-blosc2 and itself, makes no target under a name of zlib's,
+# and reads and sets no zlib cache entry, so nothing here is set for it.
 # zlib 1.4's CMake (rewritten in 1.3.1.2, continued in 1.3.2) builds a shared "zlib" target and its
 # tests unless told not to. The shared target would also make the global alias ZLIB::ZLIB, which FindZLIB then
 # leaves in place, and libtiff would link the shared zlib: only the static one may exist.
 # (SKIP_INSTALL_ALL and ZLIB_BUILD_EXAMPLES, which 1.3.1 read, are gone; cpp-tiff sets them itself.)
 # ---------------------------------------------------------------------------
-if(UNIX)
-  set(ZLIB_STATIC_NAME "libz.a")
-else()
-  set(ZLIB_STATIC_NAME "libzlibstatic.a")
-endif()
 set(ZLIB_BUILD_SHARED  OFF CACHE BOOL "" FORCE)
 set(ZLIB_BUILD_STATIC  ON  CACHE BOOL "" FORCE)
 set(ZLIB_BUILD_TESTING OFF CACHE BOOL "" FORCE)
@@ -117,17 +114,16 @@ endif()
 set_property(TARGET zlibstatic PROPERTY POSITION_INDEPENDENT_CODE ON)
 if(WIN32)
   # zlib 1.4 names its MinGW archive libzs.a (1.3.1: libzlibstatic.a), and libzsd.a in a Debug
-  # build. cpp-tiff 1.8.1 links ${zlib_BINARY_DIR}/libzlibstatic.a by path (ZLIB_STATIC_NAME), so
+  # build. cpp-tiff 1.8.1 links ${zlib_BINARY_DIR}/libzlibstatic.a by path (its ZLIB_STATIC_NAME), so
   # keep that name; this goes once cpp-tiff links the zlibstatic target instead of the file.
   set_target_properties(zlibstatic PROPERTIES ARCHIVE_OUTPUT_NAME zlibstatic DEBUG_POSTFIX "")
 endif()
-# zconf.h is generated into the binary dir, so expose both dirs to libtiff's FindZLIB. (1.4 no longer
+# cpp-tiff points libtiff's FindZLIB at this zlib itself (ZLIB_INCLUDE_DIR, both dirs, since zconf.h is
+# generated into the binary dir, and ZLIB_LIBRARY, forced just before libtiff). (1.4 no longer
 # renames the source dir's zconf.h, and zlib.h includes it as "zconf.h", so code outside zlib's own
 # build reads that one; with the _LARGEFILE64_SOURCE=1 zlibstatic passes on (Linux), MinGW's 32-bit off_t,
 # or on macOS, where HAVE_OFF64_T is false so no such define is passed but long and off_t are both 64-bit,
 # it gives the same types as the generated one, z_off_t of crc32_combine included.)
-set(ZLIB_INCLUDE_DIR "${zlib_SOURCE_DIR};${zlib_BINARY_DIR}" CACHE STRING "" FORCE)
-set(ZLIB_LIBRARY     "${zlib_BINARY_DIR}/${ZLIB_STATIC_NAME}" CACHE STRING "" FORCE)
 
 # ---------------------------------------------------------------------------
 # lz4 -- ImarisWriter registers an HDF5 LZ4 filter (bpH5LZ4) and links liblz4.
@@ -198,10 +194,6 @@ endif()
 # versions. cpp-tiff v1.5.1+ carries the Z-range readTiffParallelWrapper overload
 # the -C block feature needs.
 # ---------------------------------------------------------------------------
-# cpp-zarr's bundled c-blosc2 otherwise builds its own zlib-ng, whose "zlib"/
-# "zlibstatic" targets collide with the zlib we (and cpp-tiff) fetched above.
-# Point blosc2 at the shared zlib via find_package(ZLIB) instead.
-set(PREFER_EXTERNAL_ZLIB ON CACHE BOOL "" FORCE)
 # The two libraries link their C++ runtime (libstdc++), LZ4, zlib, blosc, zstd and libtiff
 # statically, and up to 1.7.3 exported all of it (1.8.0 keeps the C++ runtime private by default, and
 # on Linux cpp-tiff 1.8.1 its zstd, libdeflate and zlib too; cpp-tiff still exports the libtiff API,
@@ -231,8 +223,9 @@ set(PREFER_EXTERNAL_ZLIB ON CACHE BOOL "" FORCE)
 # CMake project, its libzstd.a would not exist, and configure would stop at cpp-tiff's
 # set_property(TARGET libzstd_static ...). Both force ZSTD_INCLUDE_DIR and ZSTD_LIBRARY, each just
 # before its own dependencies read them (libtiff, then c-blosc and c-blosc2), so each gets its library's
-# zstd; this file sets none of the blosc or zstd options, only PREFER_EXTERNAL_ZLIB above, which the
-# zstd wiring does not touch.
+# zstd; this file sets none of the blosc, zstd or zlib options. (zlib: cpp-tiff forces ZLIB_INCLUDE_DIR and
+# ZLIB_LIBRARY to the zlib above; cpp-zarr 1.8.3 reads no zlib cache entry and searches for no zlib, and its
+# configure stops if c-blosc or c-blosc2 would compile, link or include a zlib or LZ4 other than its own.)
 set(CPPTIFF_PRIVATE_RUNTIME OFF CACHE BOOL "" FORCE)
 set(CPPZARR_PRIVATE_RUNTIME OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(cpptiff
@@ -241,7 +234,7 @@ FetchContent_Declare(cpptiff
 )
 FetchContent_Declare(cppzarr
     GIT_REPOSITORY https://github.com/abcucberkeley/cpp-zarr.git
-    GIT_TAG        v1.8.1
+    GIT_TAG        v1.8.3
 )
 FetchContent_MakeAvailable(cpptiff cppzarr)
 
@@ -505,8 +498,15 @@ set(PIW_INCLUDE_DIRS
     ${zlib_SOURCE_DIR}          # zlib.h (imsread.cpp: crc32 checksums)
     ${zlib_BINARY_DIR}          # zconf.h (generated)
 )
+# hdf5-static, zlibstatic and lz4_static (ImarisWriter_static's own, which CMake would put after the
+# readers) are named before the two readers, so that on the link line this project's static HDF5, zlib and
+# LZ4 come before the readers' import libraries (Windows): PIW's own zlib and LZ4 calls bind to them even
+# if a reader DLL exported such a name (neither does; runtimeIsolation checks it).
 set(PIW_LINK_LIBRARIES
     ImarisWriter_static
+    hdf5-static
+    zlibstatic
+    lz4_static
     cppTiff_shared
     cppZarr_shared
     nlohmann_json::nlohmann_json   # zarr.h includes <nlohmann/json.hpp>
