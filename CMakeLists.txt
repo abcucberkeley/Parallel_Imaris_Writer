@@ -84,25 +84,48 @@ find_package(Threads REQUIRED)
 
 # ---------------------------------------------------------------------------
 # zlib -- one in-tree build shared by libtiff (inside cpp-tiff) and ImarisWriter.
-# Declaring it here first means cpp-tiff's own FetchContent(zlib) deduplicates to
-# this one instead of creating a second, conflicting zlibstatic target.
+# Declaring it here first means cpp-tiff's own FetchContent(zlib) (and cpp-zarr's, which
+# compiles zlib's sources into its own zlibstaticCPPZARR) deduplicates to this one instead of
+# creating a second, conflicting zlibstatic target; both pin 1.3.1 themselves and get 1.4 here.
+# zlib 1.4's CMake (rewritten in 1.3.1.2, continued in 1.3.2) builds a shared "zlib" target and its
+# tests unless told not to. The shared target would also make the global alias ZLIB::ZLIB, which FindZLIB then
+# leaves in place, and libtiff would link the shared zlib: only the static one may exist.
+# (SKIP_INSTALL_ALL and ZLIB_BUILD_EXAMPLES, which 1.3.1 read, are gone; cpp-tiff sets them itself.)
 # ---------------------------------------------------------------------------
 if(UNIX)
   set(ZLIB_STATIC_NAME "libz.a")
 else()
   set(ZLIB_STATIC_NAME "libzlibstatic.a")
 endif()
-set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
-set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(ZLIB_BUILD_SHARED  OFF CACHE BOOL "" FORCE)
+set(ZLIB_BUILD_STATIC  ON  CACHE BOOL "" FORCE)
+set(ZLIB_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(ZLIB_INSTALL       OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(zlib
-    URL      https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz
-             https://zlib.net/fossils/zlib-1.3.1.tar.gz
-             https://distfiles.gentoo.org/distfiles/c7/zlib-1.3.1.tar.gz
-    URL_HASH SHA256=9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
+    URL      https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz
+             https://zlib.net/fossils/zlib-1.4.tar.gz
+             https://sources.voidlinux.org/zlib-1.4/zlib-1.4.tar.gz
+    URL_HASH SHA256=02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
 )
+# zlib's CMake writes zconf.h.cmakein (and from it zconf.h) only while the cached ZLIB_CONF_WRITTEN is unset, so a
+# build folder reused across a zlib version change would keep the old version's header: unset it every configure.
+unset(ZLIB_CONF_WRITTEN CACHE)
 FetchContent_MakeAvailable(zlib)
+if(TARGET zlib)
+  message(FATAL_ERROR "zlib's shared library target exists (ZLIB_BUILD_SHARED): libtiff would link it")
+endif()
 set_property(TARGET zlibstatic PROPERTY POSITION_INDEPENDENT_CODE ON)
-# zconf.h is generated into the binary dir, so expose both dirs to libtiff's FindZLIB.
+if(WIN32)
+  # zlib 1.4 names its MinGW archive libzs.a (1.3.1: libzlibstatic.a), and libzsd.a in a Debug
+  # build. cpp-tiff 1.8.1 links ${zlib_BINARY_DIR}/libzlibstatic.a by path (ZLIB_STATIC_NAME), so
+  # keep that name; this goes once cpp-tiff links the zlibstatic target instead of the file.
+  set_target_properties(zlibstatic PROPERTIES ARCHIVE_OUTPUT_NAME zlibstatic DEBUG_POSTFIX "")
+endif()
+# zconf.h is generated into the binary dir, so expose both dirs to libtiff's FindZLIB. (1.4 no longer
+# renames the source dir's zconf.h, and zlib.h includes it as "zconf.h", so code outside zlib's own
+# build reads that one; with the _LARGEFILE64_SOURCE=1 zlibstatic passes on (Linux), MinGW's 32-bit off_t,
+# or on macOS, where HAVE_OFF64_T is false so no such define is passed but long and off_t are both 64-bit,
+# it gives the same types as the generated one, z_off_t of crc32_combine included.)
 set(ZLIB_INCLUDE_DIR "${zlib_SOURCE_DIR};${zlib_BINARY_DIR}" CACHE STRING "" FORCE)
 set(ZLIB_LIBRARY     "${zlib_BINARY_DIR}/${ZLIB_STATIC_NAME}" CACHE STRING "" FORCE)
 

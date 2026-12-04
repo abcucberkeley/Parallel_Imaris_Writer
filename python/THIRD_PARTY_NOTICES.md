@@ -24,7 +24,7 @@ In the wheels the libraries are in `parallel_imaris_writer.libs/` (Linux and Win
 | ImarisWriter | commit `b128e6e` (with Parallel_Imaris_Writer's modified files) | Apache-2.0 | the program, the library | `licenses/ImarisWriter-b128e6e/LICENSE.txt`, `licenses/ImarisWriter-b128e6e/NOTICE` |
 | HDF5 | 1.14.6 | BSD-3-Clause-style (HDF5's own terms, with LBNL's for parts) | the program, the library | `licenses/hdf5-1.14.6/COPYING`, `licenses/hdf5-1.14.6/COPYING_LBNL_HDF5` |
 | LZ4 | 1.10.0 | BSD-2-Clause (its `lib/`) | the program, the library, libcppZarr (in c-blosc2) | `licenses/lz4-1.10.0/LICENSE`, `licenses/lz4-1.10.0/lib/LICENSE` |
-| zlib | 1.3.1 | Zlib | the program, the library, libcppTiff, libcppZarr | `licenses/zlib-1.3.1/LICENSE` |
+| zlib | 1.4 | Zlib | the program, the library, libcppTiff, libcppZarr | `licenses/zlib-1.4/LICENSE` |
 | cpp-tiff | 1.8.1 | BSD-3-Clause | libcppTiff | `licenses/cpp-tiff-1.8.1/LICENSE` |
 | libtiff | 4.7.1 | libtiff | libcppTiff | `licenses/libtiff-4.7.1/LICENSE.md` |
 | libdeflate | 1.25 | MIT | libcppTiff | `licenses/libdeflate-1.25/COPYING` |
@@ -67,13 +67,14 @@ under which license) is compiled statically into the program and the library, wh
 `.ims` chunk with it. c-blosc2 carries its own copy of LZ4 1.10.0 (`internal-complibs/`), compiled into libcppZarr,
 under the same terms (c-blosc2's `LICENSES/LZ4.txt`).
 
-## zlib 1.3.1
+## zlib 1.4
 
-Source: https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz (or the same tarball from its
-mirrors, https://zlib.net/fossils/zlib-1.3.1.tar.gz and https://distfiles.gentoo.org/distfiles/c7/zlib-1.3.1.tar.gz)
+Source: https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz (or the same tarball from its
+mirrors, https://zlib.net/fossils/zlib-1.4.tar.gz and https://sources.voidlinux.org/zlib-1.4/zlib-1.4.tar.gz)
 
 Compiled statically into the program, the library, libcppTiff (for libtiff) and libcppZarr (for c-blosc, c-blosc2
-and cpp-zarr itself) on all platforms.
+and cpp-zarr itself) on all platforms. cpp-tiff and cpp-zarr 1.8.1 name zlib 1.3.1 themselves; this build gives
+both zlib 1.4 instead.
 
 ## cpp-tiff 1.8.1, libtiff 4.7.1, libdeflate 1.25 and Zstandard 1.6.0
 
@@ -88,10 +89,11 @@ from its mirrors, https://distfiles.gentoo.org/distfiles/45/zstd-1.6.0.tar.gz an
 https://sources.buildroot.net/zstd/zstd-1.6.0.tar.gz)
 
 libcppTiff is cpp-tiff's library, built here with libtiff (with its zlib, libdeflate and Zstandard codecs; no JPEG,
-JBIG, LERC, LZMA or WebP), libdeflate, Zstandard and zlib compiled statically into it (all platforms). libtiff's
-`tif_lzw.c` also carries the University of California's notice, in the same file. Zstandard is offered under either
-BSD-3-Clause or GPL-2.0-only; it is used here under BSD-3-Clause, whose text is its `LICENSE` (the file in zstd
-1.6.0's release tarball, the same text as the copies cpp-tiff and cpp-zarr carry).
+JBIG, LERC, LZMA or WebP), libdeflate, Zstandard and zlib (1.4, above; cpp-tiff 1.8.1 names 1.3.1) compiled
+statically into it (all platforms). libtiff's `tif_lzw.c` also carries the University of California's notice, in
+the same file. Zstandard is offered under either BSD-3-Clause or GPL-2.0-only; it is used here under BSD-3-Clause,
+whose text is its `LICENSE` (the file in zstd 1.6.0's release tarball, the same text as the copies cpp-tiff and
+cpp-zarr carry).
 
 ## cpp-zarr 1.8.1 and what it bundles
 
@@ -140,7 +142,7 @@ only):
 - **libuuid 1.0.3** (the standalone libuuid of util-linux): "Modified BSD", Copyright (C) 1996-1999, 2007 Theodore
   Ts'o. `COPYING` names a license file the tarball does not include, and its sources carry the terms in their
   headers: `gen_uuid.c-header.txt` is the first 33 lines of its `gen_uuid.c`, unchanged.
-- **zlib 1.3.1**, above.
+- **zlib 1.4**, above (cpp-zarr 1.8.1 names 1.3.1; this build compiles 1.4 into it).
 
 ## The Zstandard copies in the readers
 
