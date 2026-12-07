@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.26)   # HDF5 2.x needs 3.26
 
 project(
   parallel-imaris-writer
-  VERSION 1.3.0
+  VERSION 1.3.1
   LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 11)
@@ -86,7 +86,7 @@ find_package(Threads REQUIRED)
 # zlib -- one in-tree build shared by this project's own code, ImarisWriter and libtiff (inside cpp-tiff).
 # Declaring it here first means cpp-tiff's own FetchContent(zlib) deduplicates to this one instead of
 # creating a second, conflicting zlibstatic target; cpp-tiff pins 1.3.1 itself and gets 1.4 here.
-# cpp-zarr (1.8.3) does not use it: it compiles zlib-ng 2.0.7 from c-blosc2's sources into a static library
+# cpp-zarr (1.8.4) does not use it: it compiles zlib-ng 2.0.7 from c-blosc2's sources into a static library
 # of its own (zlibngstaticCPPZARR) for c-blosc, c-blosc2 and itself, makes no target under a name of zlib's,
 # and reads and sets no zlib cache entry, so nothing here is set for it.
 # zlib 1.4's CMake (rewritten in 1.3.1.2, continued in 1.3.2) builds a shared "zlib" target and its
@@ -211,21 +211,16 @@ endif()
 # unexported-symbols list together). Windows ignores both. What cpp-tiff 1.8.1 adds on Linux
 # whatever its switch says, --exclude-libs for its zstd, libdeflate and zlib archives, is no version
 # script and goes with ours (whose --exclude-libs,ALL covers those archives already).
-# zstd (1.8.1): each library links one zstd 1.6.0, from zstd's release tarball, which both declare as
-# the FetchContent dependency "zstd". cpp-tiff is configured first (first in FetchContent_MakeAvailable
-# below; the Declare order does not matter), so its declaration is the one used: it fetches the tarball
-# and builds libzstd.a for libtiff with zstd's own CMake (SOURCE_SUBDIR); cpp-zarr then finds "zstd"
-# populated, compiles its own static library (zstdstaticCPPZARR) from the same sources (its configure
-# stops if they are not zstd 1.6.0), and gives it to c-blosc and c-blosc2 as their external zstd
-# (PREFER_EXTERNAL_ZSTD, ZSTD_INCLUDE_DIR, ZSTD_LIBRARY and ZSTD_DIR, forced; its configure stops too if
-# either compiles its bundled 1.5.6 or 1.5.7). So cpp-tiff stays first in FetchContent_MakeAvailable:
-# had cpp-zarr populated "zstd" first, cpp-tiff's FetchContent_MakeAvailable(zstd) would not add zstd's
-# CMake project, its libzstd.a would not exist, and configure would stop at cpp-tiff's
-# set_property(TARGET libzstd_static ...). Both force ZSTD_INCLUDE_DIR and ZSTD_LIBRARY, each just
-# before its own dependencies read them (libtiff, then c-blosc and c-blosc2), so each gets its library's
-# zstd; this file sets none of the blosc, zstd or zlib options. (zlib: cpp-tiff forces ZLIB_INCLUDE_DIR and
-# ZLIB_LIBRARY to the zlib above; cpp-zarr 1.8.3 reads no zlib cache entry and searches for no zlib, and its
-# configure stops if c-blosc or c-blosc2 would compile, link or include a zlib or LZ4 other than its own.)
+# zstd: each library links one zstd 1.6.0 of its own, built from zstd's release tarball, which each fetches under a
+# FetchContent name of its own: cpp-tiff 1.8.1 as "zstd" (libzstd.a for libtiff, with zstd's own CMake), cpp-zarr
+# 1.8.4 as "cppzarr_zstd" (zstdstaticCPPZARR for c-blosc, c-blosc2 and itself; its configure stops if they are not
+# zstd 1.6.0, or if either blosc library would compile its bundled zstd or take another). cpp-zarr 1.8.4 also
+# sets no BUILD_*, ZSTD_* or PREFER_EXTERNAL_ZSTD cache entry, so the order of the two below no longer
+# matters for zstd (built in either order, this file passed its tests, with readers of the same imports and
+# exports); cpp-tiff stays first, as before. This file sets
+# none of the blosc, zstd or zlib options. (zlib: cpp-tiff forces ZLIB_INCLUDE_DIR and ZLIB_LIBRARY to the zlib
+# above; cpp-zarr 1.8.4 reads no zlib cache entry and searches for no zlib, and its configure stops if c-blosc or
+# c-blosc2 would compile, link or include a zlib or LZ4 other than its own.)
 set(CPPTIFF_PRIVATE_RUNTIME OFF CACHE BOOL "" FORCE)
 set(CPPZARR_PRIVATE_RUNTIME OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(cpptiff
@@ -234,7 +229,7 @@ FetchContent_Declare(cpptiff
 )
 FetchContent_Declare(cppzarr
     GIT_REPOSITORY https://github.com/abcucberkeley/cpp-zarr.git
-    GIT_TAG        v1.8.3
+    GIT_TAG        v1.8.4
 )
 FetchContent_MakeAvailable(cpptiff cppzarr)
 

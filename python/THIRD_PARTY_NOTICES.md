@@ -29,7 +29,7 @@ In the wheels the libraries are in `parallel_imaris_writer.libs/` (Linux and Win
 | libtiff | 4.7.1 | libtiff | libcppTiff | `licenses/libtiff-4.7.1/LICENSE.md` |
 | libdeflate | 1.25 | MIT | libcppTiff | `licenses/libdeflate-1.25/COPYING` |
 | Zstandard (zstd) | 1.6.0 | BSD-3-Clause (of BSD-3-Clause OR GPL-2.0-only); its dictionary builder's divsufsort (in libcppZarr): MIT | libcppTiff, libcppZarr (one copy in each; see the Zstandard copies below) | `licenses/zstd-1.6.0/LICENSE`, `licenses/zstd-1.6.0/divsufsort.c-header.txt` |
-| cpp-zarr | 1.8.3 | BSD-3-Clause | libcppZarr | `licenses/cpp-zarr-1.8.3/LICENSE` |
+| cpp-zarr | 1.8.4 | BSD-3-Clause | libcppZarr | `licenses/cpp-zarr-1.8.4/LICENSE` |
 | c-blosc | 1.21.6 | BSD-3-Clause, with parts under MIT (bitshuffle and, on Windows, its threads emulation); its LZ4 and FastLZ-derived BloscLZ are built but not linked | libcppZarr | `licenses/c-blosc-1.21.6/LICENSE.txt`, `licenses/c-blosc-1.21.6/LICENSES/`, `licenses/c-blosc-1.21.6/win32-pthread.c-header.txt` |
 | c-blosc2 | 2.23.1 | BSD-3-Clause, with parts under BSD-2-Clause (LZ4) and MIT (FastLZ, bitshuffle and, on Windows, its threads emulation) | libcppZarr | `licenses/c-blosc2-2.23.1/LICENSE.txt`, `licenses/c-blosc2-2.23.1/LICENSES/`, `licenses/c-blosc2-2.23.1/win32-threading.c-header.txt` |
 | zlib-ng, from c-blosc2's sources | 2.0.7 | Zlib | libcppZarr | `licenses/zlib-ng-2.0.7/LICENSE.md` |
@@ -73,7 +73,7 @@ Source: https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz (o
 mirrors, https://zlib.net/fossils/zlib-1.4.tar.gz and https://sources.voidlinux.org/zlib-1.4/zlib-1.4.tar.gz)
 
 Compiled statically into the program, the library and libcppTiff (for libtiff) on all platforms. cpp-tiff 1.8.1
-names zlib 1.3.1 itself; this build gives it zlib 1.4 instead. libcppZarr does not contain it: cpp-zarr 1.8.3 links
+names zlib 1.3.1 itself; this build gives it zlib 1.4 instead. libcppZarr does not contain it: cpp-zarr 1.8.4 links
 its own zlib-ng 2.0.7 (below), and neither reader exports a zlib name, so the program's and the library's own zlib
 calls (and libtiff's) go to zlib 1.4.
 
@@ -96,9 +96,9 @@ the same file. Zstandard is offered under either BSD-3-Clause or GPL-2.0-only; i
 whose text is its `LICENSE` (the file in zstd 1.6.0's release tarball, the same text as the copies cpp-tiff and
 cpp-zarr carry).
 
-## cpp-zarr 1.8.3 and what it bundles
+## cpp-zarr 1.8.4 and what it bundles
 
-Source: https://github.com/abcucberkeley/cpp-zarr (tag `v1.8.3`), which fetches
+Source: https://github.com/abcucberkeley/cpp-zarr (tag `v1.8.4`), which fetches
 https://github.com/Blosc/c-blosc/archive/refs/tags/v1.21.6.tar.gz (or the same tarball from its mirrors,
 https://distfiles.gentoo.org/distfiles/5f/c-blosc-1.21.6.gh.tar.gz and
 https://distfiles.macports.org/blosc/c-blosc-1.21.6.tar.gz),
@@ -108,7 +108,7 @@ https://src.fedoraproject.org/repo/pkgs/blosc2/c-blosc2-2.23.1.tar.gz/sha512/c6d
 https://github.com/nlohmann/json/archive/refs/tags/v3.12.0.tar.gz (or the same tarball from its mirrors,
 https://distfiles.gentoo.org/distfiles/14/nlohmann_json-3.12.0.tar.gz and
 https://distfiles.macports.org/nlohmann-json/json-3.12.0.tar.gz) and zstd 1.6.0's release tarball (above; in this
-build it is fetched once, for both readers), and carries libuuid in its `dependencies/libuuid-1.0.3.tar.gz`.
+build it is fetched twice, once for each reader), and carries libuuid in its `dependencies/libuuid-1.0.3.tar.gz`.
 
 libcppZarr is cpp-zarr's library, with these compiled statically into it (all platforms, libuuid on Linux and macOS
 only):

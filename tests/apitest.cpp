@@ -7,9 +7,10 @@
 //   - piw::convert against the executable: TIFF and Zarr, whole and with a processing block
 //     (-C), and 2 channels x 2 time points: the raw compressed chunks of every Data dataset
 //     (all levels, time points, channels) and the per-channel DataSetInfo must be equal
-//   - error returns: a .zarr folder without metadata, a truncated chunk, inputs of different
-//     sizes (refused before any output), channels with different numbers of files, a pattern
-//     without a match; the command line exits 1 (not a crash) for the cases that used to crash
+//   - error returns: a .zarr folder without metadata, a truncated chunk, a folder in a chunk file's place
+//     (with 4 threads and 1: no output, no thread left, and the next conversion in the process right),
+//     inputs of different sizes (refused before any output), channels with different numbers of files, a
+//     pattern without a match; the command line exits 1 (not a crash) for the cases that used to crash
 //   - findInputFiles' paths: the folder, '/' and the name, for a folder as the system writes it and with a
 //     trailing separator, on Windows also with '/' and mixed (written with '/' only)
 //   - cancel after a few polls; progress never decreasing and ending at 1; the messages end with
@@ -1565,6 +1566,47 @@ static int fillThreadsLeft(){
     return n;
 }
 
+// The process's threads (Linux: /proc/self/task; elsewhere 0, so that the checks with it hold by themselves), and
+// their names with how many have each (for a failure's message).
+#if defined(__linux__)
+static int processThreads(){
+    int n = 0;
+    std::error_code ec;
+    for(fs::directory_iterator e("/proc/self/task", ec), end; !ec && e != end; e.increment(ec)) ++n;
+    return n;
+}
+static std::string threadNames(){
+    std::vector<std::string> names;
+    std::error_code ec;
+    for(fs::directory_iterator e("/proc/self/task", ec), end; !ec && e != end; e.increment(ec)){
+        std::string comm = readText(e->path()/"comm");
+        while(!comm.empty() && (comm.back() == '\n' || comm.back() == '\r')) comm.pop_back();
+        names.push_back(comm);
+    }
+    std::sort(names.begin(), names.end());
+    std::string text;
+    for(size_t i = 0; i < names.size();){
+        size_t k = i;
+        while(k < names.size() && names[k] == names[i]) ++k;
+        text += (text.empty() ? "" : ", ") + names[i] + " x" + std::to_string(k - i);
+        i = k;
+    }
+    return "[" + text + "]";
+}
+#else
+static int processThreads(){ return 0; }
+static std::string threadNames(){ return ""; }
+#endif
+// The process's threads after a call, once those leaving have left (up to 1 s, as for fillThreadsLeft).
+static int processThreadsAfter(int before){
+    int n = processThreads();
+    for(int i = 0; i < 100 && n > before; ++i){
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        n = processThreads();
+    }
+    return n;
+}
+
 template<typename T> static piw::Status fillWrite(const fs::path& out, const Dims& d, const T* data, const int64_t st[3],
                                                   const uint64_t* block, int threads, FillWatch& w){
     piw::WriteOptions o = writeOptions(out, typeOf<T>(), d);
@@ -1987,6 +2029,59 @@ int main(int argc, char** argv){
         check(s.code == piw::Code::ReadFailed && s.message.rfind("could not read ", 0) == 0 && !fs::exists(out),
               "truncated chunk: ReadFailed, output removed (" + s.message + ")");
     }
+    // a folder in a chunk file's place. cpp-zarr 1.8.4 fails such a read with an error; through 1.8.3 the read took the
+    // file's size from the folder and never looked at the read: where the folder has no size or a huge one (tmpfs,
+    // ext4, NFS) it failed with std::bad_alloc and left the thread's buffer with room and no memory, so that the next
+    // read on that thread, here the next conversion in the process, wrote through a null pointer; where storage gives
+    // a folder a small size it read as the chunk the thread had read before. The input is in the temporary folder, as
+    // on Linux network storage, calls of up to 8 threads with at least 8 chunk files a thread are read by cpp-zarr's
+    // read pool, which always checked its reads; on Windows, which does not open a folder as a file, the read fails at
+    // the open with either version. With 4 threads and with 1, twice: ReadFailed
+    // naming the Zarr, no output and no partial file, no thread left by the second call (Linux: the process's
+    // threads; the first call and the conversion after it start the libraries' pools), and the next conversion in
+    // this process, of an intact Zarr with the same threads, gives the executable's file.
+    const fs::path dirChunk = fs::temp_directory_path()/("piw_apitest_dirchunk_" + std::to_string(std::random_device{}()));
+    {
+        fs::remove_all(dirChunk);
+        fs::create_directories(dirChunk);
+        fs::copy(zdir/"CamA_t0000.zarr", dirChunk/"CamA_t0000.zarr", fs::copy_options::recursive);
+        std::vector<fs::path> chunks;
+        for(const auto& e : fs::directory_iterator(dirChunk/"CamA_t0000.zarr"))
+            if(e.is_regular_file() && e.path().filename().string()[0] != '.') chunks.push_back(e.path());
+        std::sort(chunks.begin(), chunks.end());
+        const fs::path folder = chunks[chunks.size()/2];   // a chunk in the middle, read after others
+        fs::remove(folder);
+        fs::create_directory(folder);
+        for(int threads : {4, 1}){
+            for(int round = 1; round <= 2; ++round){
+                const std::string tag = "folder in a chunk file's place (" + folder.filename().string() + "), " +
+                                        std::to_string(threads) + " thread(s), call " + std::to_string(round) + ": ";
+                const fs::path out = work/("api_dirchunk" + std::to_string(threads) + ".ims");
+                const std::string namesBefore = threadNames();
+                const int before = processThreads();
+                Recorder rec;
+                piw::ConvertOptions o = optionsFor("zarr", findFiles(dirChunk, {"CamA"}), out, "");
+                o.numThreads = threads;
+                const piw::Status s = piw::convert(o, callbacksFor(rec));
+                const int after = processThreadsAfter(before);
+                check(s.code == piw::Code::ReadFailed && s.message.rfind("could not read ", 0) == 0 &&
+                      s.message.find("CamA_t0000.zarr") != std::string::npos,
+                      tag + "ReadFailed, naming the Zarr (" + s.message + ")");
+                check(!fs::exists(out) && !fs::exists(out.string() + ".partial"), tag + "no output and no partial file");
+                check(helperThreads() == 0 && fillThreads() == 0 && (round == 1 || after <= before),
+                      tag + "no thread left (" + std::to_string(before) + " threads before the call, " +
+                      std::to_string(after) + " after" + (after > before ? ": " + namesBefore + " -> " + threadNames() : "") + ")");
+                Recorder rec2;
+                const fs::path good = work/("api_dirchunk_next" + std::to_string(threads) + ".ims");
+                piw::ConvertOptions o2 = optionsFor("zarr", findFiles(zdir, {"CamA"}), good, "", {"CamA"});
+                o2.numThreads = threads;
+                const piw::Status s2 = piw::convert(o2, callbacksFor(rec2));
+                check(s2.ok() && sameIms(exeIms(zarrWhole), good), tag + "the next conversion in this process is right (" +
+                      s2.message + ")");
+                fs::remove(good);
+            }
+        }
+    }
     const fs::path sizes = work/"sizes";
     {
         // inputs of different sizes are refused before any output: an existing file stays as it is
@@ -2146,6 +2241,7 @@ int main(int argc, char** argv){
             {"unreadable -v", "-P CamA -F \"" + native(zdir) + "\" -r zarr -v 1" + o},
             {"zarr without metadata", "-P CamA -F \"" + native(work/"bad") + "\" -r zarr" + o},
             {"truncated chunk", "-P CamA -F \"" + native(trunc) + "\" -r zarr" + o},
+            {"folder in a chunk file's place", "-P CamA -F \"" + native(dirChunk) + "\" -r zarr" + o},
             {"different sizes", "-P CamA -F \"" + native(sizes) + "\" -r zarr" + o},
         };
         int i = 0;
@@ -2156,6 +2252,8 @@ int main(int argc, char** argv){
                   readText(log).substr(0, 160) + ")");
         }
     }
+
+    { std::error_code ec; fs::remove_all(dirChunk, ec); }   // the folder in a chunk file's place, in the temporary folder
 
     metadataTests(exe, work, mdir);
 

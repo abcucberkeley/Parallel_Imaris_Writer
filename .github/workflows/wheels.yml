@@ -149,7 +149,7 @@ jobs:
 
       - name: Install
         run: |
-          python -m pip install numpy scipy 'cpp-tiff>=1.8.1' 'cpp-zarr>=1.8.3'
+          python -m pip install numpy scipy 'cpp-tiff>=1.8.1' 'cpp-zarr>=1.8.4'
           python -m pip install --no-index --find-links wheelhouse parallel-imaris-writer
           python -m pip list
 
@@ -158,7 +158,7 @@ jobs:
       # this package too: both exported their C++ runtime's template code, and the second module ran
       # the first's copy. Since 1.8.0 each keeps its runtime private, and the two work together in
       # either order: macOS 13 arm64, Python 3.12, with 1.8.0.) Install asks for cpp-tiff 1.8.1 and
-      # cpp-zarr 1.8.3 (what this package's readers are built from, with zstd 1.6.0) or newer, so that
+      # cpp-zarr 1.8.4 (what this package's readers are built from, with zstd 1.6.0) or newer, so that
       # the tests, the import-order test included, run next to those.
       - name: Python tests
         working-directory: ${{ runner.temp }}
