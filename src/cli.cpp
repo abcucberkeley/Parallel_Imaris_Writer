@@ -205,7 +205,7 @@ std::vector<std::string> listItems(const std::string& aText)
 }
 
 // A leading ~ is a home folder on Mac and Linux, as a shell and Python's os.path.expanduser (and
-// cpp-zarr's expandTilde) take it: ~ and ~/... are $HOME (when HOME is not set, the user's home
+// cpp-zarr's cppzarrExpandTilde) take it: ~ and ~/... are $HOME (when HOME is not set, the user's home
 // folder from the user database), ~name and ~name/... that user's home folder. The home folder's
 // trailing '/' are dropped (an empty result is "/"); the rest of the path is kept as it is, and a
 // path that does not start with ~, or names a user who does not exist, is returned unchanged. Not

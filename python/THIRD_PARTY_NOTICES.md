@@ -25,11 +25,11 @@ In the wheels the libraries are in `parallel_imaris_writer.libs/` (Linux and Win
 | HDF5 | 2.3.0 | BSD-3-Clause | the program, the library | `licenses/hdf5-2.3.0/LICENSE` |
 | LZ4 | 1.10.0 | BSD-2-Clause (its `lib/`) | the program, the library, libcppZarr (in c-blosc2) | `licenses/lz4-1.10.0/LICENSE`, `licenses/lz4-1.10.0/lib/LICENSE` |
 | zlib | 1.4 | Zlib | the program, the library, libcppTiff | `licenses/zlib-1.4/LICENSE` |
-| cpp-tiff | 1.8.1 | BSD-3-Clause | libcppTiff | `licenses/cpp-tiff-1.8.1/LICENSE` |
+| cpp-tiff | 1.9.0 | BSD-3-Clause | libcppTiff | `licenses/cpp-tiff-1.9.0/LICENSE` |
 | libtiff | 4.7.1 | libtiff | libcppTiff | `licenses/libtiff-4.7.1/LICENSE.md` |
 | libdeflate | 1.25 | MIT | libcppTiff | `licenses/libdeflate-1.25/COPYING` |
 | Zstandard (zstd) | 1.6.0 | BSD-3-Clause (of BSD-3-Clause OR GPL-2.0-only); its dictionary builder's divsufsort (in libcppZarr): MIT | libcppTiff, libcppZarr (one copy in each; see the Zstandard copies below) | `licenses/zstd-1.6.0/LICENSE`, `licenses/zstd-1.6.0/divsufsort.c-header.txt` |
-| cpp-zarr | 1.8.4 | BSD-3-Clause | libcppZarr | `licenses/cpp-zarr-1.8.4/LICENSE` |
+| cpp-zarr | 1.9.0 | BSD-3-Clause | libcppZarr | `licenses/cpp-zarr-1.9.0/LICENSE` |
 | c-blosc | 1.21.6 | BSD-3-Clause, with parts under MIT (bitshuffle and, on Windows, its threads emulation); its LZ4 and FastLZ-derived BloscLZ are built but not linked | libcppZarr | `licenses/c-blosc-1.21.6/LICENSE.txt`, `licenses/c-blosc-1.21.6/LICENSES/`, `licenses/c-blosc-1.21.6/win32-pthread.c-header.txt` |
 | c-blosc2 | 2.23.1 | BSD-3-Clause, with parts under BSD-2-Clause (LZ4) and MIT (FastLZ, bitshuffle and, on Windows, its threads emulation) | libcppZarr | `licenses/c-blosc2-2.23.1/LICENSE.txt`, `licenses/c-blosc2-2.23.1/LICENSES/`, `licenses/c-blosc2-2.23.1/win32-threading.c-header.txt` |
 | zlib-ng, from c-blosc2's sources | 2.0.7 | Zlib | libcppZarr | `licenses/zlib-ng-2.0.7/LICENSE.md` |
@@ -72,14 +72,14 @@ under the same terms (c-blosc2's `LICENSES/LZ4.txt`).
 Source: https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz (or the same tarball from its
 mirrors, https://zlib.net/fossils/zlib-1.4.tar.gz and https://sources.voidlinux.org/zlib-1.4/zlib-1.4.tar.gz)
 
-Compiled statically into the program, the library and libcppTiff (for libtiff) on all platforms. cpp-tiff 1.8.1
-names zlib 1.3.1 itself; this build gives it zlib 1.4 instead. libcppZarr does not contain it: cpp-zarr 1.8.4 links
+Compiled statically into the program, the library and libcppTiff (for libtiff) on all platforms. cpp-tiff 1.9.0
+names zlib 1.3.1 itself; this build gives it zlib 1.4 instead. libcppZarr does not contain it: cpp-zarr 1.9.0 links
 its own zlib-ng 2.0.7 (below), and neither reader exports a zlib name, so the program's and the library's own zlib
 calls (and libtiff's) go to zlib 1.4.
 
-## cpp-tiff 1.8.1, libtiff 4.7.1, libdeflate 1.25 and Zstandard 1.6.0
+## cpp-tiff 1.9.0, libtiff 4.7.1, libdeflate 1.25 and Zstandard 1.6.0
 
-Sources: https://github.com/abcucberkeley/cpp-tiff (tag `v1.8.1`), which fetches
+Sources: https://github.com/abcucberkeley/cpp-tiff (tag `v1.9.0`), which fetches
 https://download.osgeo.org/libtiff/tiff-4.7.1.tar.gz (or the same tarball from its mirror,
 https://ftp.osuosl.org/pub/blfs/conglomeration/tiff/tiff-4.7.1.tar.gz),
 https://github.com/ebiggers/libdeflate/releases/download/v1.25/libdeflate-1.25.tar.gz (or the same tarball from its
@@ -90,15 +90,15 @@ from its mirrors, https://distfiles.gentoo.org/distfiles/45/zstd-1.6.0.tar.gz an
 https://sources.buildroot.net/zstd/zstd-1.6.0.tar.gz)
 
 libcppTiff is cpp-tiff's library, built here with libtiff (with its zlib, libdeflate and Zstandard codecs; no JPEG,
-JBIG, LERC, LZMA or WebP), libdeflate, Zstandard and zlib (1.4, above; cpp-tiff 1.8.1 names 1.3.1) compiled
+JBIG, LERC, LZMA or WebP), libdeflate, Zstandard and zlib (1.4, above; cpp-tiff 1.9.0 names 1.3.1) compiled
 statically into it (all platforms). libtiff's `tif_lzw.c` also carries the University of California's notice, in
 the same file. Zstandard is offered under either BSD-3-Clause or GPL-2.0-only; it is used here under BSD-3-Clause,
 whose text is its `LICENSE` (the file in zstd 1.6.0's release tarball, the same text as the copies cpp-tiff and
 cpp-zarr carry).
 
-## cpp-zarr 1.8.4 and what it bundles
+## cpp-zarr 1.9.0 and what it bundles
 
-Source: https://github.com/abcucberkeley/cpp-zarr (tag `v1.8.4`), which fetches
+Source: https://github.com/abcucberkeley/cpp-zarr (tag `v1.9.0`), which fetches
 https://github.com/Blosc/c-blosc/archive/refs/tags/v1.21.6.tar.gz (or the same tarball from its mirrors,
 https://distfiles.gentoo.org/distfiles/5f/c-blosc-1.21.6.gh.tar.gz and
 https://distfiles.macports.org/blosc/c-blosc-1.21.6.tar.gz),
@@ -185,7 +185,7 @@ Windows libgcc too (on Linux they use the system's `libgcc_s`). libgomp is shipp
 
 - **Linux wheels**: built in the manylinux_2_28 image with its gcc-toolset-14 (GCC 14.2.1). They carry the image's
   own libgomp (AlmaLinux 8's GCC 8.5.0 package; its sources are AlmaLinux's `gcc` source package) as
-  `parallel_imaris_writer.libs/libgomp-e985bcbb.so.1.0.0`.
+  `parallel_imaris_writer.libs/libgomp-6a29c32d.so.1.0.0`.
 - **Linux release folder** (`linux/`): `libgomp.so.1`, the libgomp the build was configured with (the releases: the
   same file as the Linux wheels').
 - **macOS wheels and release folder**: Homebrew's gcc@13 (https://formulae.brew.sh/formula/gcc@13; the released wheels:

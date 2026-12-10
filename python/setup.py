@@ -184,7 +184,7 @@ setup(
     include_package_data=True,
     entry_points={'console_scripts': ['parallelimariswriter = parallel_imaris_writer.__main__:main']},
     zip_safe=False,
-    python_requires='>=3.9, <3.15',
+    python_requires='>=3.9, <3.16',
     # (no License :: classifier: setuptools refuses one next to license_expression)
     classifiers=[
         'Intended Audience :: Science/Research',
@@ -201,5 +201,6 @@ setup(
         'Programming Language :: Python :: 3.12',
         'Programming Language :: Python :: 3.13',
         'Programming Language :: Python :: 3.14',
+        'Programming Language :: Python :: 3.15',
     ],
 )

@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.26)   # HDF5 2.x needs 3.26
 
 project(
   parallel-imaris-writer
-  VERSION 1.3.1
+  VERSION 1.4.0
   LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 11)
@@ -86,7 +86,7 @@ find_package(Threads REQUIRED)
 # zlib -- one in-tree build shared by this project's own code, ImarisWriter and libtiff (inside cpp-tiff).
 # Declaring it here first means cpp-tiff's own FetchContent(zlib) deduplicates to this one instead of
 # creating a second, conflicting zlibstatic target; cpp-tiff pins 1.3.1 itself and gets 1.4 here.
-# cpp-zarr (1.8.4) does not use it: it compiles zlib-ng 2.0.7 from c-blosc2's sources into a static library
+# cpp-zarr (1.9.0) does not use it: it compiles zlib-ng 2.0.7 from c-blosc2's sources into a static library
 # of its own (zlibngstaticCPPZARR) for c-blosc, c-blosc2 and itself, makes no target under a name of zlib's,
 # and reads and sets no zlib cache entry, so nothing here is set for it.
 # zlib 1.4's CMake (rewritten in 1.3.1.2, continued in 1.3.2) builds a shared "zlib" target and its
@@ -114,7 +114,7 @@ endif()
 set_property(TARGET zlibstatic PROPERTY POSITION_INDEPENDENT_CODE ON)
 if(WIN32)
   # zlib 1.4 names its MinGW archive libzs.a (1.3.1: libzlibstatic.a), and libzsd.a in a Debug
-  # build. cpp-tiff 1.8.1 links ${zlib_BINARY_DIR}/libzlibstatic.a by path (its ZLIB_STATIC_NAME), so
+  # build. cpp-tiff 1.9.0 links ${zlib_BINARY_DIR}/libzlibstatic.a by path (its ZLIB_STATIC_NAME), so
   # keep that name; this goes once cpp-tiff links the zlibstatic target instead of the file.
   set_target_properties(zlibstatic PROPERTIES ARCHIVE_OUTPUT_NAME zlibstatic DEBUG_POSTFIX "")
 endif()
@@ -196,7 +196,7 @@ endif()
 # ---------------------------------------------------------------------------
 # The two libraries link their C++ runtime (libstdc++), LZ4, zlib, blosc, zstd and libtiff
 # statically, and up to 1.7.3 exported all of it (1.8.0 keeps the C++ runtime private by default, and
-# on Linux cpp-tiff 1.8.1 its zstd, libdeflate and zlib too; cpp-tiff still exports the libtiff API,
+# on Linux cpp-tiff 1.8.1 and later its zstd, libdeflate and zlib too; cpp-tiff still exports the libtiff API,
 # and on macOS and Windows both export zstd's). Built here they export only
 # their own API (piw_reader_exports below), and every program and library of this project brings
 # its own runtime, LZ4 and zlib (piw_link_like_executable): none of them binds a symbol of these
@@ -208,28 +208,28 @@ endif()
 # piw_reader_exports gives both readers a version script and an exported-symbols list of its own,
 # which keep the runtime private already, and a second one fails the link (GNU ld: "anonymous
 # version tag cannot be combined with other version tags"; ld64 refuses an exported- and an
-# unexported-symbols list together). Windows ignores both. What cpp-tiff 1.8.1 adds on Linux
+# unexported-symbols list together). Windows ignores both. What cpp-tiff 1.9.0 adds on Linux
 # whatever its switch says, --exclude-libs for its zstd, libdeflate and zlib archives, is no version
 # script and goes with ours (whose --exclude-libs,ALL covers those archives already).
 # zstd: each library links one zstd 1.6.0 of its own, built from zstd's release tarball, which each fetches under a
-# FetchContent name of its own: cpp-tiff 1.8.1 as "zstd" (libzstd.a for libtiff, with zstd's own CMake), cpp-zarr
-# 1.8.4 as "cppzarr_zstd" (zstdstaticCPPZARR for c-blosc, c-blosc2 and itself; its configure stops if they are not
-# zstd 1.6.0, or if either blosc library would compile its bundled zstd or take another). cpp-zarr 1.8.4 also
+# FetchContent name of its own: cpp-tiff 1.9.0 as "zstd" (libzstd.a for libtiff, with zstd's own CMake), cpp-zarr
+# 1.9.0 as "cppzarr_zstd" (zstdstaticCPPZARR for c-blosc, c-blosc2 and itself; its configure stops if they are not
+# zstd 1.6.0, or if either blosc library would compile its bundled zstd or take another). cpp-zarr 1.9.0 also
 # sets no BUILD_*, ZSTD_* or PREFER_EXTERNAL_ZSTD cache entry, so the order of the two below no longer
 # matters for zstd (built in either order, this file passed its tests, with readers of the same imports and
 # exports); cpp-tiff stays first, as before. This file sets
 # none of the blosc, zstd or zlib options. (zlib: cpp-tiff forces ZLIB_INCLUDE_DIR and ZLIB_LIBRARY to the zlib
-# above; cpp-zarr 1.8.4 reads no zlib cache entry and searches for no zlib, and its configure stops if c-blosc or
+# above; cpp-zarr 1.9.0 reads no zlib cache entry and searches for no zlib, and its configure stops if c-blosc or
 # c-blosc2 would compile, link or include a zlib or LZ4 other than its own.)
 set(CPPTIFF_PRIVATE_RUNTIME OFF CACHE BOOL "" FORCE)
 set(CPPZARR_PRIVATE_RUNTIME OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(cpptiff
     GIT_REPOSITORY https://github.com/abcucberkeley/cpp-tiff.git
-    GIT_TAG        v1.8.1
+    GIT_TAG        v1.9.0
 )
 FetchContent_Declare(cppzarr
     GIT_REPOSITORY https://github.com/abcucberkeley/cpp-zarr.git
-    GIT_TAG        v1.8.4
+    GIT_TAG        v1.9.0
 )
 FetchContent_MakeAvailable(cpptiff cppzarr)
 

@@ -5,7 +5,7 @@
 > version, a build, test or release step) updates this file in the same commit, and
 > `python3 .github/scripts/check_agents_md.py` must pass. If something here is wrong, fix it; do not work around it.
 >
-> Checked against release `1.3.1`.
+> Checked against release `1.4.0`.
 
 ## What this is
 
@@ -16,7 +16,7 @@ OpenMP threads, on one machine or split into independent tasks that many machine
   package `parallel-imaris-writer` (import `parallel_imaris_writer`, the same program as its console script);
   the C++ library `libparallelImarisWriter` (`src/parallelimariswriter.h`), built from source only.
 - Runs on: Linux x86-64 (glibc 2.28 or newer), macOS 13 or newer on Apple silicon, Windows 10 or newer x86-64;
-  Python 3.9 to 3.14 (3.14 free-threaded on Linux and macOS). Needs: nothing else (Imaris only to view files).
+  Python 3.9 to 3.15 (3.14 and 3.15 free-threaded on Linux and macOS). Needs: nothing else (Imaris only to view files).
 - Status: maintained. License: Apache-2.0; third-party licenses in `THIRD_PARTY_NOTICES.md` and `licenses/`.
 - Docs: `README.md`. Builds on the packages `cpp-tiff` and `cpp-zarr` (readers), ImarisWriter and HDF5; used by `petakit5d`.
 
@@ -121,6 +121,8 @@ Tests only: `PIW_VERIFY_READERS`, `PIW_VERIFY_QUEUE`, `PIW_VERIFY_STAGE`, `PIW_V
 ### Limits and pitfalls
 
 - The command line writes `<name>.ims.partial`, then renames it; Python writes `<stem>_<8 hex>.ims` first.
+- A TIFF's Z is its pages, or an ImageJ stack's `images=` count when it is one uncompressed, untiled page followed
+  by its slices (through 1.3.1: its first slice only).
 - 3-D only; `uint8`, `uint16`, `uint32` and `float32`; no RGB TIFFs; `-C` splits a TIFF along Z only. The
   single-file cluster steps need a shared POSIX file system and are not on Windows, where paths are written with `/`.
 - Exit status: 0 done; 1 any error (one `ERROR:` line on stderr); 2 a subcommand's usage error (a `usage:`
@@ -192,10 +194,10 @@ PYTHONPATH=python python python/tests/test_python.py
 - `.github/workflows/tests.yml`: every push, pull requests, by hand. License copies match and this file's
   check (ubuntu-24.04); build, ctest, symbol report and Python tests on ubuntu-24.04, macos-15 and windows-2025
   (MSYS2, Ninja); a Windows build with MinGW Makefiles. About 10 minutes (8 to 15). No check is required.
-- `.github/workflows/wheels.yml`: tags `v*`, by hand. cibuildwheel, CPython 3.9 to 3.14: Linux x86-64
-  (manylinux_2_28), macOS arm64 (macos-15 runner: macosx_15_0), Windows AMD64; 3.14t on Linux and macOS. Tests and
-  checks each wheel (`python/tools/check_wheel.py`), then tests it next to `cpp-tiff` and `cpp-zarr` from PyPI
-  (Python 3.12, 3.14). Keeps the wheels as artifacts; uploads nothing. About 15 minutes.
+- `.github/workflows/wheels.yml`: tags `v*`, by hand. cibuildwheel, CPython 3.9 to 3.15: Linux x86-64
+  (manylinux_2_28), macOS arm64 (macos-15 runner: macosx_15_0), Windows AMD64; 3.14t and 3.15t on Linux and
+  macOS. Tests and checks each wheel (`python/tools/check_wheel.py`), then tests it next to `cpp-tiff` and
+  `cpp-zarr` from PyPI (Python 3.12, 3.14, 3.15). Keeps the wheels as artifacts; uploads nothing. About 15 minutes.
 
 ### Conventions
 
@@ -228,5 +230,4 @@ PYTHONPATH=python python python/tests/test_python.py
 - Never add a `.claude/CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.override.md`, or a `CLAUDE.md` other than a root
   one whose first line is `@AGENTS.md`: tools would read it in place of this file.
 
-<!-- check-agents-md: ignore .claude/CLAUDE.md build/_deps/ build/Parallel_Imaris_Writer/ build/imscompare build/module.map install/lib install/bin install/include install/ timepoints.txt -->
 <!-- agents-md: template 1; modules: compute -->

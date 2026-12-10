@@ -6,7 +6,7 @@ An efficient converter that writes TIFF and Zarr image stacks to the Imaris 5 (.
 Coding agents: read `AGENTS.md` (in the repository's root) first.
 
 ## Limitations
-1. Only 3D image stacks are supported (single or multiple channels, single or multiple timepoints). Reading inherits the cpp-tiff and cpp-zarr limitations, and color (RGB/RGBA) TIFFs are not supported.
+1. Only 3D image stacks are supported (single or multiple channels, single or multiple timepoints). Reading inherits the cpp-tiff and cpp-zarr limitations, and color (RGB/RGBA) TIFFs are not supported. A TIFF's Z is its pages, or, for an ImageJ stack saved as one uncompressed, untiled page followed by its slices (the `images=` of its description), every slice of it (through 1.3.1 such a stack was converted as its first slice only).
 2. Supported sample types: unsigned 8-, 16- and 32-bit integers (`uint8`, `uint16`, `uint32`) and 32-bit floats (`float32`), one sample per pixel. The type is the file's own (a TIFF's BitsPerSample and SampleFormat, a Zarr's dtype) and the `.ims` holds the same type. Signed integers, 16- and 64-bit floats, 64-bit integers, booleans, complex numbers and TIFFs with several samples per pixel are refused with an error before any output is written, and every input must have the type of the first.
 3. Block processing (`-C`) can split a Zarr along all three axes, but a TIFF can only be split along Z (full XY slices) — a limitation of the TIFF format.
 
@@ -21,7 +21,7 @@ A Python package, `parallel_imaris_writer`, writes NumPy arrays to `.ims` files,
 ### Prerequisites
 
 #### Python
-1. Python version 3.9-3.14 (3.14 free-threaded too on Linux and Mac)
+1. Python version 3.9-3.15 (3.14 and 3.15 free-threaded too on Linux and Mac)
 2. NumPy (installed with the package)
 
 #### OS

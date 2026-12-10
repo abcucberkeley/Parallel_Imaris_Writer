@@ -615,17 +615,18 @@ Status volumeInfo(bool aTiff, const std::string& aFile, uint64_t aShape[3], uint
     const std::string vFailed = "could not read " + aFile;
     try{
         if(aTiff){
-            uint64_t* vSize = getImageSize(aFile.c_str());
-            if(!vSize) return Status(Code::ReadFailed, vFailed);
-            aShape[0] = vSize[0];
-            aShape[1] = vSize[1];
-            aShape[2] = vSize[2];
-            free(vSize);
+            // The shape as the reads see it: rows, columns, and the slices a read returns (getTiffInfo's z: the
+            // images= count of an ImageJ stack read by cpp-tiff's ImageJ reader -- one uncompressed, untiled,
+            // contiguous directory with an ImageJ description, followed by every slice -- else the directories).
+            // getImageSize counted the directories only, so such a stack of N slices was converted as its first.
+            TiffInfo vInfo;
+            if(getTiffInfo(aFile.c_str(), vInfo)) return Status(Code::ReadFailed, vFailed);
+            aShape[0] = vInfo.y;
+            aShape[1] = vInfo.x;
+            aShape[2] = vInfo.z;
             aChunks[0] = 64;
             aChunks[1] = 64;
             aChunks[2] = 78;
-            TiffInfo vInfo;
-            if(getTiffInfo(aFile.c_str(), vInfo)) return Status(Code::ReadFailed, vFailed);
             aSampleType = tiffSampleType(vInfo);
         }
         else{
@@ -1275,8 +1276,9 @@ Status convertValidated(const ConvertOptions& aOptions, const Callbacks& aCallba
                 const Clock::time_point vReadStart = Clock::now();
                 try{
                     if(vTiff){
-                        // whole pages, the region's Z-slab; a read of every page uses the original
-                        // call so the default (no -C) path stays byte-identical (and ImageJ-safe).
+                        // whole slices, the region's Z-slab (cpp-tiff checks the range against the slices its
+                        // getTiffInfo counts, and reads an ImageJ stack's with its ImageJ reader); a read of every
+                        // slice uses the call without a range, as before.
                         if(inStart[2] == 0 && inEnd[2] == vFull[2]) vData = readTiffParallelWrapper(fileName);
                         else vData = readTiffParallelWrapper(fileName, {inStart[2], inEnd[2]});
                     }

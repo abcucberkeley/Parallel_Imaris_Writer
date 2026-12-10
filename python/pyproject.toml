@@ -13,7 +13,7 @@ build-backend = "setuptools.build_meta"
 # Wheels: cibuildwheel, from the repository (cibuildwheel python --output-dir wheelhouse, as the
 # Wheels workflow, .github/workflows/wheels.yml, runs it) or, on macOS and Windows, from this folder
 # too (cibuildwheel --output-dir dist; Linux builds in a container that gets only the folder
-# cibuildwheel runs in, and the library's build needs the whole repository). CPython 3.9 to 3.14
+# cibuildwheel runs in, and the library's build needs the whole repository). CPython 3.9 to 3.15
 # (setup.py's python_requires) on Linux x86_64, macOS arm64 and Windows AMD64, each wheel tested
 # with tests/test_python.py. The [tool.cibuildwheel.<os>] tables override single keys (each key is
 # inherited unless overridden).
@@ -26,14 +26,15 @@ test-command = "python \"{package}/tests/test_python.py\""
 
 # In the manylinux_2_28 image; the library is found for the repair in the CMake build's install
 # folder (/project is the folder cibuildwheel was run from: the repository, or this folder with the
-# repository's files copied into it). The image is pinned to the one cpp-tiff's and cpp-zarr's wheels
-# are built in, so that the wheels bundle the same libgomp (the image's own, which auditwheel names
-# libgomp-e985bcbb.so.1.0.0 after its hash) and a process that loads all three packages runs one
+# repository's files copied into it). The image is pinned, by its digest, to the one cpp-tiff's and
+# cpp-zarr's 1.9.0 wheels are built in (2026.10.26-1, cibuildwheel 4.3.5's default, with CPython 3.15),
+# so that the wheels bundle the same libgomp (the image's own, which auditwheel names
+# libgomp-6a29c32d.so.1.0.0 after its hash) and a process that loads all three packages runs one
 # OpenMP runtime. A change here goes with the same change in cpp-tiff and cpp-zarr.
 [tool.cibuildwheel.linux]
 archs = ["x86_64"]
 environment = {CXX="g++", CC="gcc", LD_LIBRARY_PATH="/project/python/build/install/lib:/project/build/install/lib:$LD_LIBRARY_PATH"}
-manylinux-x86_64-image = "quay.io/pypa/manylinux_2_28_x86_64:2026.06.04-1"
+manylinux-x86_64-image = "quay.io/pypa/manylinux_2_28_x86_64@sha256:e0adf18521ad35192df733a6c62d35df7801957d24e0470238aacecfab2188a3"
 
 # Homebrew's gcc@13. The wheels' macOS version is the one Homebrew's libgomp (bundled into the wheel)
 # was built for, read from it: the macOS release the build machine runs (the released wheels are built

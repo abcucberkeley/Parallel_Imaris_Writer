@@ -1,10 +1,10 @@
 name: Wheels
 
 # Builds the Python package's wheels with cibuildwheel (configured in python/pyproject.toml):
-# CPython 3.9 to 3.14 on Linux x86_64 (manylinux_2_28, 3.14 free-threaded too), macOS arm64
-# (3.14 free-threaded too) and Windows AMD64. Every wheel is tested with python/tests/test_python.py
+# CPython 3.9 to 3.15 on Linux x86_64 (manylinux_2_28, 3.14 and 3.15 free-threaded too), macOS arm64
+# (3.14 and 3.15 free-threaded too) and Windows AMD64. Every wheel is tested with python/tests/test_python.py
 # as it is built, its contents are listed and checked (python/tools/check_wheel.py), and the wheels
-# are kept as the run's artifacts. Then each system's wheel is installed for Python 3.12 and 3.14
+# are kept as the run's artifacts. Then each system's wheel is installed for Python 3.12, 3.14 and 3.15
 # next to numpy, scipy, cpp-tiff and cpp-zarr from PyPI and the tests run again, the import-order
 # test included. Nothing is uploaded to PyPI.
 
@@ -131,7 +131,7 @@ jobs:
           - { name: Linux,   os: ubuntu-24.04 }
           - { name: macOS,   os: macos-15 }
           - { name: Windows, os: windows-2025 }
-        python: ['3.12', '3.14']
+        python: ['3.12', '3.14', '3.15']
     defaults:
       run:
         shell: bash
@@ -149,7 +149,7 @@ jobs:
 
       - name: Install
         run: |
-          python -m pip install numpy scipy 'cpp-tiff>=1.8.1' 'cpp-zarr>=1.8.4'
+          python -m pip install numpy scipy 'cpp-tiff>=1.9.0' 'cpp-zarr>=1.9.0'
           python -m pip install --no-index --find-links wheelhouse parallel-imaris-writer
           python -m pip list
 
@@ -157,8 +157,8 @@ jobs:
       # (cpp-tiff 1.7.3's and cpp-zarr 1.7.3's macOS wheels crashed each other in one process, without
       # this package too: both exported their C++ runtime's template code, and the second module ran
       # the first's copy. Since 1.8.0 each keeps its runtime private, and the two work together in
-      # either order: macOS 13 arm64, Python 3.12, with 1.8.0.) Install asks for cpp-tiff 1.8.1 and
-      # cpp-zarr 1.8.4 (what this package's readers are built from, with zstd 1.6.0) or newer, so that
+      # either order: macOS 13 arm64, Python 3.12, with 1.8.0.) Install asks for cpp-tiff 1.9.0 and
+      # cpp-zarr 1.9.0 (what this package's readers are built from, with zstd 1.6.0) or newer, so that
       # the tests, the import-order test included, run next to those.
       - name: Python tests
         working-directory: ${{ runner.temp }}

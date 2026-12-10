@@ -62,6 +62,13 @@
 //     give the cropped input, the same file as on a Zarr of the same data
 //   - inputAxes ZYX: a C-order (z, y, x) Zarr gives the file of the (y, x, z) Zarr of the same
 //     image (with xOnImarisX, -C and a box too); TIFF input refuses it
+//   - ImageJ stacks (written here byte by byte): one uncompressed directory with an ImageJ description and
+//     images=N, followed by N slices (the layout cpp-tiff's ImageJ reader reads), converts as N slices -- whole and
+//     with -C slabs that split it, with 1 thread and 4, through piw::convert, the executable and (Linux, macOS) the
+//     cluster steps -- its voxels the stack's and its file the one of the same slices in N directories (the slabs: 16
+//     slices with blocks of 32 x 32 x 16, each read with a slice range); a file of N directories whose ImageJ
+//     description says another count, and a compressed (PackBits) one-slice file whose description says N, keep their
+//     directory count (N; 1)
 //   usage: apiTest <path-to-parallelimariswriter> [workdir]
 //          apiTest --tiff <file.tif> <workdir> [bx,by,bz]   (timing: writeVolumes of a TIFF from
 //          its (y, x, z) buffer and from a (z, y, x) C-contiguous copy; the files are left there)
@@ -96,10 +103,11 @@
 #include <ctime>
 #include <omp.h>
 #include "parallelimariswriter.h"
+#include "parallel.h"             // src/: the cluster steps (imageJTests)
 #include "imsmeta.h"             // src/: the metadata helpers both conversion paths use
 #include "piwfile.h"             // src/: the Windows moves and removes that wait for other programs' handles
 #include "imsutil.h"             // independent .ims decoder (imsReadVolume), imsCheckDataSetInfo, imsCompare
-#include "helperfunctions.h"     // cpp-tiff's (getImageSize, getDataType): its folder comes first
+#include "helperfunctions.h"     // cpp-tiff's (getTiffInfo): its folder comes first
 #include "parallelreadtiff.h"    // cpp-tiff
 #include "parallelwritetiff.h"
 #include "zarr.h"                // cpp-zarr
@@ -887,11 +895,10 @@ static void testAxesAndBoxes(const fs::path& work, const fs::path& tdir, const f
 // buffer and from a (z, y, x) C-contiguous copy of it, with the seconds of each.
 static int tiffTiming(const std::string& file, const fs::path& work, const char* blocks){
     fs::create_directories(work);
-    uint64_t* size = getImageSize(file.c_str());
-    const uint64_t bits = getDataType(file.c_str());
-    if(!size || bits != 16){ std::fprintf(stderr, "need a readable 16-bit TIFF\n"); return 2; }
-    const Dims d = {size[0], size[1], size[2]};
-    free(size);
+    // (getTiffInfo's z: the slices a read returns, an ImageJ stack's images= count included)
+    TiffInfo info;
+    if(getTiffInfo(file.c_str(), info) || info.bits != 16){ std::fprintf(stderr, "need a readable 16-bit TIFF\n"); return 2; }
+    const Dims d = {info.y, info.x, info.z};
     auto now = []{ return std::chrono::steady_clock::now(); };
     auto seconds = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b){
         return std::chrono::duration<double>(b - a).count(); };
@@ -1950,6 +1957,171 @@ static void windowsMoveTests(const fs::path& work, const fs::path& zdir){
 }
 #endif
 
+// --- ImageJ stacks ---
+
+// A little-endian, classic TIFF of N slices of W x H uint16 (data: slice p, row r, column c at p*W*H + r*W + c), each
+// slice one strip. dirs == 1: one directory, its strip the first slice and the rest after it, contiguous (ImageJ's
+// layout for a stack); dirs == N: a directory per slice. desc: the first directory's ImageDescription ("" none).
+// packbits: the first slice PackBits-compressed (dirs == 1 only).
+static void writeRawTiff(const fs::path& path, uint32_t W, uint32_t H, uint32_t N, const std::vector<uint16_t>& data,
+                         uint32_t dirs, const std::string& desc, bool packbits = false){
+    std::vector<uint8_t> f(8, 0);
+    auto put16 = [&](size_t at, uint32_t v){ f[at] = (uint8_t)v; f[at + 1] = (uint8_t)(v >> 8); };
+    auto put32 = [&](size_t at, uint32_t v){ for(int i = 0; i < 4; ++i) f[at + i] = (uint8_t)(v >> (8*i)); };
+    f[0] = 'I'; f[1] = 'I'; put16(2, 42);
+    const size_t descAt = f.size();
+    f.insert(f.end(), desc.begin(), desc.end()); f.push_back(0);
+    if(f.size() % 2) f.push_back(0);
+    const size_t sliceBytes = (size_t)W*H*2;
+    std::vector<size_t> stripAt(N), stripBytes(N, sliceBytes);
+    if(packbits){
+        // literal runs of at most 128 bytes (a header byte n - 1, then n bytes), row by row
+        stripAt[0] = f.size();
+        for(uint32_t r = 0; r < H; ++r){
+            std::vector<uint8_t> row(W*2);
+            for(uint32_t c = 0; c < W; ++c){ row[2*c] = (uint8_t)data[r*W + c]; row[2*c + 1] = (uint8_t)(data[r*W + c] >> 8); }
+            for(size_t i = 0; i < row.size(); i += 128){
+                const size_t n = std::min<size_t>(128, row.size() - i);
+                f.push_back((uint8_t)(n - 1)); f.insert(f.end(), row.begin() + i, row.begin() + i + n);
+            }
+        }
+        stripBytes[0] = f.size() - stripAt[0];
+    }
+    else for(uint32_t p = 0; p < N; ++p){
+        stripAt[p] = f.size();
+        for(size_t i = 0; i < (size_t)W*H; ++i){ const uint16_t v = data[(size_t)p*W*H + i]; f.push_back((uint8_t)v); f.push_back((uint8_t)(v >> 8)); }
+    }
+    if(f.size() % 2) f.push_back(0);
+    size_t link = 4;   // where the offset of the next directory goes
+    for(uint32_t d = 0; d < dirs; ++d){
+        struct E { uint16_t tag, type; uint32_t count, value; };
+        std::vector<E> e = {{256, 4, 1, W}, {257, 4, 1, H}, {258, 3, 1, 16}, {259, 3, 1, packbits ? 32773u : 1u},
+                            {262, 3, 1, 1}};
+        if(d == 0 && !desc.empty()) e.push_back({270, 2, (uint32_t)desc.size() + 1, (uint32_t)descAt});
+        e.push_back({273, 4, 1, (uint32_t)stripAt[d]}); e.push_back({277, 3, 1, 1}); e.push_back({278, 4, 1, H});
+        e.push_back({279, 4, 1, (uint32_t)stripBytes[d]}); e.push_back({339, 3, 1, 1});
+        const size_t at = f.size();
+        put32(link, (uint32_t)at);
+        f.resize(at + 2 + 12*e.size() + 4, 0);
+        put16(at, (uint32_t)e.size());
+        for(size_t i = 0; i < e.size(); ++i){
+            const size_t q = at + 2 + 12*i;
+            put16(q, e[i].tag); put16(q + 2, e[i].type); put32(q + 4, e[i].count);
+            if(e[i].type == 3) put16(q + 8, e[i].value); else put32(q + 8, e[i].value);
+        }
+        link = at + 2 + 12*e.size();
+    }
+    std::ofstream out(path, std::ios::binary);
+    out.write((const char*)f.data(), (std::streamsize)f.size());
+}
+
+// The .ims's level 0 against the TIFF's slices 0 .. Z-1: Imaris X is the TIFF's row, Y its column, Z its slice.
+static bool imsHoldsSlices(const fs::path& ims, const std::vector<uint16_t>& data, uint32_t W, uint32_t H, uint32_t Z){
+    const piw::ImsInfo info = infoOf(ims, false);
+    if(info.size[0] != H || info.size[1] != W || info.size[2] != Z){
+        std::printf("  %s: size %llu x %llu x %llu, expected %u x %u x %u\n", ims.filename().string().c_str(),
+                    (unsigned long long)info.size[0], (unsigned long long)info.size[1], (unsigned long long)info.size[2], H, W, Z);
+        return false;
+    }
+    std::vector<uint16_t> v;
+    const Dims d = {H, W, Z};
+    if(!readWhole(ims, 0, d, v)) return false;
+    for(uint32_t p = 0; p < Z; ++p)
+        for(uint32_t c = 0; c < W; ++c)
+            for(uint32_t r = 0; r < H; ++r)
+                if(v[r + (size_t)c*H + (size_t)p*H*W] != data[(size_t)p*W*H + (size_t)r*W + c]) return false;
+    return true;
+}
+
+static void imageJTests(const std::string& exe, const fs::path& work){
+    std::printf("[ImageJ stacks]\n");
+    const uint32_t W = 90, H = 70, N = 200;
+    std::vector<uint16_t> data((size_t)W*H*N);
+    for(uint32_t p = 0; p < N; ++p)
+        for(uint32_t r = 0; r < H; ++r)
+            for(uint32_t c = 0; c < W; ++c) data[(size_t)p*W*H + (size_t)r*W + c] = (uint16_t)((c*7 + r*13 + p*17) % 4093 + 1);
+    const fs::path ij = work/"ij", multi = work/"ij_multi", packed = work/"ij_packbits";
+    for(const fs::path& d : {ij, multi, packed}) fs::create_directories(d);
+    const std::string n = std::to_string(N);
+    writeRawTiff(ij/"S_t0000.tif", W, H, N, data, 1, "ImageJ=1.54f\nimages=" + n + "\nslices=" + n + "\nunit=micron\nloop=false\n");
+    // its description claims 3 slices: the directories (N) count
+    writeRawTiff(multi/"S_t0000.tif", W, H, N, data, N, "ImageJ=1.54f\nimages=3\nslices=3\nloop=false\n");
+    writeRawTiff(packed/"S_t0000.tif", W, H, N, data, 1, "ImageJ=1.54f\nimages=" + n + "\nslices=" + n + "\nloop=false\n", true);
+    TiffInfo info;
+    check(!getTiffInfo((ij/"S_t0000.tif").string().c_str(), info) && info.imageJ && info.directories == 1 && info.z == N,
+          "the one-directory stack is read as ImageJ, " + n + " slices (cpp-tiff's getTiffInfo)");
+
+    // piw::convert, whole and in slabs, with 1 thread and 4; each against the file of the same slices in N directories,
+    // converted with the same options. Slabs: blocks of 32 x 32 x 16 and -C ...,16 make 16-slice slabs (13 of them), each
+    // read with a slice range (a TIFF's blocks default to 78 slices, and a -C of fewer slices is rounded up to them).
+    const uint64_t blocks[3] = {32, 32, 16};
+    auto ijOptions = [&](const fs::path& dir, const fs::path& out, bool slabs){
+        piw::ConvertOptions o = optionsFor("tiff", findFiles(dir, {"S"}), out, slabs ? "200,200,16" : "", {"S"});
+        if(slabs){ o.hasBlockSize = true; for(int i = 0; i < 3; ++i) o.blockSize[i] = blocks[i]; }
+        return o;
+    };
+    const fs::path ref[2] = {work/"ij_ref_whole.ims", work/"ij_ref_slabs.ims"};
+    for(int slabs = 0; slabs < 2; ++slabs){
+        Recorder rec;
+        const piw::Status s = piw::convert(ijOptions(multi, ref[slabs], slabs), callbacksFor(rec));
+        check(s.ok() && imsHoldsSlices(ref[slabs], data, W, H, N),
+              "a " + n + "-directory file whose ImageJ description says 3" + (slabs ? ", in 16-slice slabs" : "") +
+              ": " + n + " slices, the file's voxels");
+    }
+    for(int slabs = 0; slabs < 2; ++slabs)
+        for(int threads : {1, 4}){
+            Recorder rec;
+            const std::string what = std::string("ImageJ stack, ") + (slabs ? "-b 32,32,16 -C 200,200,16 (16-slice slabs)" : "whole") +
+                                     ", " + std::to_string(threads) + " thread" + (threads > 1 ? "s" : "");
+            const fs::path out = work/("ij_" + std::string(slabs ? "C" : "whole") + std::to_string(threads) + ".ims");
+            piw::ConvertOptions o = ijOptions(ij, out, slabs);
+            o.numThreads = threads;
+            const piw::Status s = piw::convert(o, callbacksFor(rec));
+            if(!s.ok()) std::printf("  convert: %s\n", s.message.c_str());
+            check(s.ok() && imsHoldsSlices(out, data, W, H, N) && sameData(ref[slabs], out),
+                  what + ": " + n + " slices, the stack's voxels, the multi-directory file's data");
+        }
+    {
+        const fs::path od = work/"exe_ij"; fs::create_directories(od);
+        const int rc = runExe(exe, "-P S -F \"" + native(ij) + "\" -o \"" + native(od) +
+                              "\" -r tiff -v 1,1,1 -b 32,32,16 -C 200,200,16", work/"exe_ij.log");
+        check(rc == 0 && imsHoldsSlices(od/"output.ims", data, W, H, N) && sameIms(work/"ij_C4.ims", od/"output.ims"),
+              "executable, ImageJ stack in 16-slice slabs: " + n + " slices, the stack's voxels, piw::convert's file");
+    }
+    {
+        Recorder rec;
+        const fs::path out = work/"ij_packbits.ims";
+        const piw::Status s = piw::convert(optionsFor("tiff", findFiles(packed, {"S"}), out, "", {"S"}), callbacksFor(rec));
+        check(s.ok() && imsHoldsSlices(out, data, W, H, 1),
+              "a compressed one-directory file whose ImageJ description says " + n + ": 1 slice, the first slice's voxels");
+    }
+#ifndef _WIN32
+    // the cluster steps (series), in 16-slice slabs: plan, the convert stage's task, finish
+    {
+        const fs::path wd = work/"ij_cluster";
+        piw::ClusterPlanOptions po;
+        po.workdir = native(wd);
+        po.folders = {native(ij)}; po.patterns = {"S"};
+        po.convert = ijOptions(ij, wd/"output.ims", true);
+        po.convert.files.clear();
+        piw::ClusterPlan plan;
+        piw::Status s = piw::clusterPlan(po, &plan);
+        bool ok = s.ok() && plan.size[2] == N;
+        for(const piw::ClusterStage& st : plan.stages)
+            for(long i = 0; ok && i < st.tasks; ++i){
+                piw::ClusterTaskOptions to; to.numThreads = 4;
+                s = piw::clusterTask(po.workdir, st.name, i, to);
+                ok = s.ok();
+            }
+        if(ok) s = piw::clusterFinish(po.workdir, "");
+        if(!s.ok()) std::printf("  cluster: %s\n", s.message.c_str());
+        check(s.ok() && ok && imsHoldsSlices(wd/"output.ims", data, W, H, N) && sameData(ref[1], wd/"output.ims"),
+              "cluster plan, tasks and finish of the ImageJ stack in 16-slice slabs: " + n + " slices (plan size Z " +
+              std::to_string(plan.size[2]) + ")");
+    }
+#endif
+}
+
 int main(int argc, char** argv){
     if(argc >= 4 && std::string(argv[1]) == "--tiff") return tiffTiming(argv[2], argv[3], argc > 4 ? argv[4] : nullptr);
     if(argc < 2){ std::fprintf(stderr, "usage: %s <parallelimariswriter> [workdir]\n", argv[0]); return 2; }
@@ -2261,6 +2433,7 @@ int main(int argc, char** argv){
     testVolumes(work, mdir);
     testAxesAndBoxes(work, tdir, zdir, exe);
     testZyxInput(work, zdir, tdir);
+    imageJTests(exe, work);
 
     if(gFailures == 0){ std::printf("apitest PASSED\n"); return 0; }
     std::printf("apitest FAILED (%d checks)\n", gFailures);
