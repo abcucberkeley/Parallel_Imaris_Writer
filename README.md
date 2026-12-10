@@ -3,6 +3,8 @@
 
 An efficient converter that writes TIFF and Zarr image stacks to the Imaris 5 (.ims) file format, utilizing cpp-tiff, cpp-zarr, the ImarisWriter, and OpenMP. The output is a single multi-resolution .ims file ready for visualization and analysis in Imaris.
 
+Coding agents: read `AGENTS.md` (in the repository's root) first.
+
 ## Limitations
 1. Only 3D image stacks are supported (single or multiple channels, single or multiple timepoints). Reading inherits the cpp-tiff and cpp-zarr limitations, and color (RGB/RGBA) TIFFs are not supported.
 2. Supported sample types: unsigned 8-, 16- and 32-bit integers (`uint8`, `uint16`, `uint32`) and 32-bit floats (`float32`), one sample per pixel. The type is the file's own (a TIFF's BitsPerSample and SampleFormat, a Zarr's dtype) and the `.ims` holds the same type. Signed integers, 16- and 64-bit floats, 64-bit integers, booleans, complex numbers and TIFFs with several samples per pixel are refused with an error before any output is written, and every input must have the type of the first.

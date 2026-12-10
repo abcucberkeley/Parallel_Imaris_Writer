@@ -29,6 +29,10 @@ jobs:
           diff -r licenses python/licenses
           cmp third_party/imariswriter/NOTICE licenses/ImarisWriter-b128e6e/NOTICE
 
+      # AGENTS.md against the repository: what it names exists, its headings, size and form
+      - name: Check AGENTS.md
+        run: python3 .github/scripts/check_agents_md.py
+
   cpp-python:
     name: C++ and Python (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
