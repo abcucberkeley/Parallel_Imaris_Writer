@@ -74,7 +74,8 @@
 //     one 0.99999994 convert with piw::convert; the voxels are the source's, and at every level the histogram counts
 //     every voxel, its limits are finite, and so is the ColorRange; the same for a -inf, a NaN as the first voxel, one
 //     3e35, the no-data values -3.4e38 and 3.4e38, and only NaN, whose limits were nan or inf; and the ColorRange of
-//     constant images: a whole upper limit, on both sides of int32's limits and far beyond them
+//     constant images: a whole upper limit, on both sides of int32's limits and far beyond them; and 2 time points
+//     with a 3e35 each, whose limits are too far apart for a bin's position to be finite
 //   usage: apiTest <path-to-parallelimariswriter> [workdir]
 //          apiTest --tiff <file.tif> <workdir> [bx,by,bz]   (timing: writeVolumes of a TIFF from
 //          its (y, x, z) buffer and from a (z, y, x) C-contiguous copy; the files are left there)
@@ -2186,6 +2187,21 @@ static void histogramEndTests(const fs::path& work){
         histogramEndCase(work, name, f, d, "<f4");
         for(size_t i = 0; i < f.size(); i += 7) f[i] = noData;   // the first voxel too
         histogramEndCase(work, name + "_many", f, d, "<f4");
+    }
+    // 2 time points with limits so far apart that a bin's position in their common layout is infinite
+    {
+        const fs::path dir = work/"hist_far", out = work/"hist_far.ims";
+        fs::create_directories(dir);
+        f = data; f[f.size()/2] = 3e35f;
+        for(int t = 0; t < 2; ++t) writeZarrBuffer(dir/("V_t000" + std::to_string(t) + ".zarr"), f, d.x, d.y, d.z, "<f4");
+        Recorder rec;
+        const piw::Status s = piw::convert(optionsFor("zarr", findFiles(dir, {"V_"}), out, ""), callbacksFor(rec));
+        check(s.ok(), "limits far apart: piw::convert (" + s.message + ")");
+        std::vector<float> back;
+        for(unsigned t = 0; s.ok() && t < 2; ++t) check(readWhole(out, 0, d, back, t) && back == f, "limits far apart: the voxels of time point " + std::to_string(t));
+        const std::string range = s.ok() ? imsReadAttribute(out, "/DataSetInfo/Channel 0", "ColorRange").value_or("") : "";
+        double a = 0, b = 0;
+        check(std::sscanf(range.c_str(), "%lf %lf", &a, &b) == 2 && std::isfinite(a) && std::isfinite(b) && a < b, "limits far apart: ColorRange \"" + range + "\"");
     }
     histogramEndCase(work, "all_nan", std::vector<float>(d.n(), nan), d, "<f4", "0.000 0.000");
 

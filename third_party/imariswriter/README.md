@@ -212,6 +212,18 @@ more, such as the no-data values -3.4e38 and 3.4e38 among ordinary ones. `Histog
     and float32 images with larger values got a wrong range. `TruncateColorLimit` casts only what fits.
     `src/imscore.h` holds the same rule for the cluster steps.
 
+### Time points with limits far apart
+
+- `writer/bpHistogram.h`, `writer/bpMultiresolutionImsImage.cxx`
+  - With two or more time points the `ColorRange` comes from their histograms joined in one layout.
+    With limits more than about 5.2e33 apart (noise with one 3e35), `GetBin` cast an infinite position
+    to an integer, which C++ leaves undefined: x86-64 gave bin 0, arm64 an index outside the array,
+    which was then written to. Such a value now counts in bin 0 on every processor, as on x86-64.
+  - Rounding could take a value just below the upper limit one past the last bin (time points of -2e7,
+    1 and 0.5), and its count was added behind the array. It is now left out, so that files stay as
+    they were on x86-64.
+  - `layoutBin` in `src/imscore.h` holds the same rule for the cluster steps.
+
 ### The file format does not depend on the HDF5 library's defaults
 
 - `writer/bpWriterHDF5.cxx`

@@ -17,7 +17,7 @@
 // pipeline's threads ends the conversion with that error instead of being lost (which left
 // FinishWriteDataBlocks waiting forever), the file is closed by WriteMetadata, and the destructor waits
 // until no thread uses the image any more. The histograms of float32 and uint32 blocks are filled with
-// many values a call (AddValues).
+// many values a call (AddValues). GetChannelHistogram leaves out a value without a bin.
 
 #include "bpMultiresolutionImsImage.h"
 #include "bpWriterFactoryHDF5.h"
@@ -316,7 +316,9 @@ bpHistogram bpMultiresolutionImsImage<TDataType>::GetChannelHistogram(bpSize aIn
   for (const auto& vHist : vHistograms) {
     for (bpSize vBinId = 0; vBinId < vHist.GetNumberOfBins(); vBinId++) {
       bpSize vDestBinId = vLayout.GetBin(vHist.GetBinValue(vBinId));
-      vBins[vDestBinId] += vHist.GetCount(vBinId);
+      if (vDestBinId < vBins.size()) {
+        vBins[vDestBinId] += vHist.GetCount(vBinId);
+      }
     }
   }
   bpHistogram vHistogram(vMin, vMax, vBins);

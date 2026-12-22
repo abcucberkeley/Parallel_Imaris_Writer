@@ -26,6 +26,10 @@
 //    the converter merges those of a volume: if the merged histogram's limits are finite, it is upstream's bit for
 //    bit, also with a builder in it whose own limits are not.
 //
+// 4. bpHistogram::GetBin, by which the time points' histograms are joined for the ColorRange: upstream's bin wherever
+//    upstream's cast to an integer is defined and gives a bin; bin 0 for a position that is infinite or NaN; and the
+//    number of bins, for no bin, where rounding takes a value below the upper limit past the last one.
+//
 // Upstream's builder never gets a value at which the changed one closed its bins, so this test cannot hang on it.
 //
 // Built twice on x86-64: as it is (SSE2) and with -U__SSE2__, the plain loop other processors use.
@@ -470,6 +474,20 @@ int main(){
       v[501]=nan; const size_t withNan=b.mImpl->AddRun(v.data(),v.size(),counts);
       const bool ok=all==1000 && part==500 && withNan==1000 && b.mImpl->mCountTotal==2502;
       std::printf("the block loop's runs: %zu, %zu and %zu of 1003 values: %s\n",all,part,withNan,ok?"ok":"FAIL (expected 1000, 500 and 1000)"); gFail+=!ok; }
+
+    // --- the bin of a value in the layout that joins the time points ---
+    { bpHistogram ours(0.f,1.f,std::vector<bpUInt64>(65536)); upstream::bpHistogram theirs(0.f,1.f,std::vector<bpUInt64>(65536)); size_t none=0, zero=0, wrong=0; std::mt19937 own(3);
+      auto bin=[&](float lo,float hi,float v){ ours.mMin=lo; ours.mMax=hi; return ours.GetBin(v); };
+      gCompared+=6; if(bin(0.f,3e35f,1e34f)!=0 || bin(-3e38f,3e38f,100.f)!=0 || bin(-2e7f,1.f,0.5f)!=65536 || bin(0.f,3e35f,-1.f)!=0 ||
+                       bin(0.f,3e35f,3e35f)!=65535 || bin(0.f,3e35f,1e33f)!=218) failed("GetBin","not the expected bins");
+      for(int k=0;k<300000;k++){
+          float v[3]; for(float& x:v) x=std::ldexp(float(own()%16777216)-8388608.f,int(own()%(k%2?12:125))-(k%2?12:20)); std::sort(v,v+3);
+          const float position=(v[1]-v[0])*65536.f/(v[2]-v[0]+1); const size_t b=bin(v[0],v[2],v[1]); gCompared++;
+          if(v[1]<=v[0] || v[1]>=v[2] || position<65536.f){ theirs.mMin=v[0]; theirs.mMax=v[2]; wrong+=b!=theirs.GetBin(v[1]); }
+          else if(position==65536.f){ none++; wrong+=b!=65536; }
+          else { zero++; wrong+=b!=0; } }
+      std::printf("GetBin: 300000 values, %zu without a bin, %zu with an infinite position: %s\n",none,zero,wrong?"WRONG":"ok");
+      if(wrong || !none || !zero) failed("GetBin","other bins than upstream's, or not every kind of value"); }
 
     std::printf("histogramTest: %s (%d comparisons, %d failed)\n",gFail?"FAILED":"PASSED",gCompared,gFail);
     return gFail?1:0;

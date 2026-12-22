@@ -15,6 +15,9 @@
 //                  those attributes, histograms and the /Thumbnail (a pixel may differ by 1) may differ.
 //                  Again, 1 timepoint and 3, with values up to 3e12 and a NaN as each volume's first voxel: the
 //                  histograms' limits are finite, and the ColorRange's upper one is above 2^31 (int32 held it once).
+//                  Again, series whose ColorRange joins histograms with limits far apart: 2 timepoints with one 3e35
+//                  each (a bin's position in the common layout is infinite), and constant timepoints of -2e7, 1 and
+//                  0.5 (rounding takes 0.5 past the layout's last bin): the ColorRange is the reference's.
 //   refused      : a float32 or a packs-store uint8 tile plan, a uint32 series plan, setup's packs-store worker on
 //                  uint8, a float32 part placed into a uint8 workdir.
 //   usage: typesTest <parallelimariswriter> <workdir>
@@ -292,6 +295,29 @@ int main(int argc, char** argv){
             if(mn && mx){ lo = std::strtof(mn->c_str(), NULL); hi = std::strtof(mx->c_str(), NULL); }
             CHECK(std::isfinite(lo) && std::isfinite(hi) && lo < hi, "large float32 values, timepoint %d: histogram from %g to %g", t, lo, hi);
         }
+    }
+
+    std::printf("[float32, limits far apart] series plans of 2 and 3 timepoints\n");
+    for(const std::string name : {"far", "edge"}){
+        const fs::path zw = work / ("zarr_" + name), refW = work / ("ref_" + name) / "output.ims", wdW = work / ("wd_" + name), outW = wdW / "output.ims";
+        const int n = name == "far" ? 2 : 3;
+        fs::create_directories(zw);
+        for(int t = 0; t < n; t++){
+            std::vector<float> v = makeVolume<float>(X, Y, Z, t, 0);
+            if(name == "far") v[X / 2 + X * (Y / 2 + Y * (Z / 2))] = 3e35f;
+            else std::fill(v.begin(), v.end(), t == 0 ? -2e7f : t == 1 ? 1.f : 0.5f);
+            writeZarr(zw / ("CamA_t000" + std::to_string(t) + ".zarr"), v, X, Y, Z, "<f4");
+        }
+        made = run(E + " -P CamA -F " + q(zw) + " -o " + q(work / ("ref_" + name)) + convL) == 0;
+        made = made && run(E + " plan " + q(wdW) + " -F " + q(zw) + " -P CamA" + convL, &o, log) == 0 && runPlan(E, wdW);
+        made = made && run(E + " finish " + q(wdW) + " --verify --threads 3") == 0;
+        CHECK(made && fs::exists(refW) && fs::exists(outW), "float32, limits far apart (%s)", name.c_str());
+        if(!made) continue;
+        compareFloat(refW, outW, n, 1, ("float32, limits far apart (" + name + "): series plan vs the single-node conversion").c_str());
+        auto ra = imsReadAttribute(refW, "/DataSetInfo/Channel 0", "ColorRange"), rb = imsReadAttribute(outW, "/DataSetInfo/Channel 0", "ColorRange");
+        float a = NAN, b = NAN;
+        CHECK(ra && rb && *ra == *rb && floatPair(*ra, a, b) && std::isfinite(a) && std::isfinite(b), "limits far apart (%s): ColorRange \"%s\" and \"%s\"",
+              name.c_str(), ra ? ra->c_str() : "", rb ? rb->c_str() : "");
     }
 
     // ---------------- refused ----------------

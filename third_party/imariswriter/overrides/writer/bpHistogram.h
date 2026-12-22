@@ -14,7 +14,7 @@
  *   limitations under the License.                                        *
  ***************************************************************************/
 // Modified for Parallel_Imaris_Writer (see third_party/imariswriter/README.md): the adaptive builder adds
-// many values in one call (AddValues).
+// many values in one call (AddValues), and GetBin has no undefined cast.
 #ifndef __BP_HISTOGRAM__
 #define __BP_HISTOGRAM__
 
@@ -55,9 +55,19 @@ public:
     return mMin + (mMax - mMin) * aBin / mBins.size();
   }
 
+  // The bin of the value, or GetNumberOfBins() for a value that has none: rounding can take one just below the upper
+  // limit there. Limits more than about 5e33 apart make the position infinite (or NaN), which has no integer: bin 0,
+  // what x86-64 made of infinity.
   bpSize GetBin(bpFloat aValue) const
   {
-    return aValue <= mMin ? 0 : aValue >= mMax ? mBins.size() - 1 : static_cast<bpSize>((aValue - mMin) * mBins.size() / (mMax - mMin + 1));
+    if (aValue <= mMin) {
+      return 0;
+    }
+    if (aValue >= mMax) {
+      return mBins.size() - 1;
+    }
+    const bpFloat vPosition = (aValue - mMin) * mBins.size() / (mMax - mMin + 1);
+    return vPosition <= static_cast<bpFloat>(mBins.size()) ? static_cast<bpSize>(vPosition) : 0;
   }
 
 private:
