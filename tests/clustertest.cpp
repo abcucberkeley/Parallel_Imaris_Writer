@@ -17,6 +17,8 @@
 //            packs store: every task, finish merges the packs into a file equal to the same conversion.
 //   setup  : which writers a setup workdir (mono store) takes is decided by what is placed first: empty, it is a
 //            parts workdir to monostatus and monofinish ("nothing was placed yet"); after one tile worker, a tile one.
+//   ending : a float32 series of 1.0 with one 0.99999994, for which ImarisWriter's histogram never returned (see
+//            third_party/imariswriter/README.md): plan, both tasks, finish --verify.
 //   usage: clusterTest <parallelimariswriter> <workdir>
 // Exit 0 = pass, 1 = fail, 77 = skipped (Windows: the single-file path is not supported there).
 #ifdef _WIN32
@@ -24,11 +26,13 @@
 int main(){ std::printf("clusterTest: skipped (the single-file cluster output is not supported on Windows)\n"); return 77; }
 #else
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <set>
 #include <string>
 #include <vector>
 #include <dirent.h>
@@ -105,12 +109,19 @@ static bool compareFiles(const fs::path& ref, const fs::path& out, const char* w
     CHECK(ok, "%s: the files differ", what);
     return ok;
 }
-// The staged parts in a folder (piw_part_*).
-static size_t stagedParts(const fs::path& dir){
-    size_t n = 0; DIR* d = opendir(dir.c_str()); if(!d) return 0; struct dirent* e;
+// This user's staged parts in a folder (piw_part_*).
+static std::set<std::string> stagedParts(const fs::path& dir){
+    std::set<std::string> parts; DIR* d = opendir(dir.c_str()); if(!d) return parts; struct dirent* e;
     while((e = readdir(d))) if(!std::strncmp(e->d_name, "piw_part_", 9)){ struct stat st;
-        if(stat((dir / e->d_name).c_str(), &st) == 0 && st.st_uid == getuid()) n++; }
-    closedir(d); return n;
+        if(stat((dir / e->d_name).c_str(), &st) == 0 && st.st_uid == getuid()) parts.insert(e->d_name); }
+    closedir(d); return parts;
+}
+// How many of the staged parts in a folder were not there before. By name, not by their number: a task removes the
+// parts that killed tasks left in /dev/shm before this test, so the number can fall.
+static size_t newStagedParts(const fs::path& dir, const std::set<std::string>& before = std::set<std::string>()){
+    size_t n = 0;
+    for(const std::string& p : stagedParts(dir)) if(!before.count(p)){ std::printf("  staged part: %s\n", (dir / p).c_str()); n++; }
+    return n;
 }
 // The stage names and task counts of a plan.
 static bool readStages(const fs::path& wd, std::vector<std::pair<std::string, long> >& stages){
@@ -130,7 +141,7 @@ int main(int argc, char** argv){
     fs::remove_all(work); fs::create_directories(work);
     const fs::path log = work / "cmd.log";
     std::string o;
-    const size_t shmBefore = stagedParts("/dev/shm");
+    const std::set<std::string> shmBefore = stagedParts("/dev/shm");
 
     // ---------------- inputs and the two references ----------------
     const int nT = 3, nC = 2; const char* cam[2] = {"CamA", "CamB"};
@@ -208,7 +219,7 @@ int main(int argc, char** argv){
     CHECK(writeBytes(chunks.front(), chunk0), "cannot restore the chunk");
     CHECK(run(task(3, "")) == 0, "task 3 once its input is whole");
     CHECK(run(task(0, ""), &o, log) == 0 && has(o, "already done"), "a done task was not skipped");
-    CHECK(stagedParts(stage) == 0 && stagedParts(wd / "stage") == 0 && stagedParts("/dev/shm") == shmBefore, "a staged part was left behind");
+    CHECK(newStagedParts(stage) == 0 && newStagedParts(wd / "stage") == 0 && newStagedParts("/dev/shm", shmBefore) == 0, "a staged part was left behind");
     CHECK(run(E + " status " + q(wd), &o, log) == 0 && has(o, "6 of 6 tasks done"), "status when every task is done");
     std::printf("[series finish]\n");
     CHECK(run(E + " finish " + q(wd) + " --verify --threads 3") == 0 && fs::exists(out), "finish --verify");
@@ -275,6 +286,18 @@ int main(int argc, char** argv){
     CHECK(run(E + " monostatus " + q(wds), &o, log) == 3 && has(o, "tiles placed"), "monostatus after one tile worker");
     CHECK(run(E + " status " + q(wds), &o, log) == 3 && has(o, "tiles (mono store)") && has(o, "stage level0"), "status after one tile worker");
     CHECK(run(E + " task " + q(wds) + " level0 0", &o, log) == 0 && has(o, "already done"), "a task of a setup tile workdir");
+
+    // ---------------- values for which ImarisWriter's histogram never returned ----------------
+    std::printf("[a histogram that never ended] float32, 1.0 and one 0.99999994\n");
+    const fs::path ones = work / "ones", wdo = work / "wd_ones", outO = work / "ones.ims";
+    fs::create_directories(ones);
+    std::vector<float> one(X * Y * Z, 1.0f); one[0] = std::nextafter(1.0f, 0.0f);
+    for(int t = 0; t < 2; t++) writeZarr(ones / ("One_t000" + std::to_string(t) + ".zarr"), one, X, Y, Z, "<f4");
+    CHECK(run(E + " plan " + q(wdo) + " -F " + q(ones) + " -P One_ -r zarr -v " + VOXEL + " -o " + q(work) + " -n ones", &o, log) == 0 && has(o, "stage convert: 2 tasks"), "plan of the float32 series");
+    for(int t = 0; t < 2; t++) CHECK(run(E + " task " + q(wdo) + " convert " + std::to_string(t) + " --threads 2") == 0, "float32 task %d", t);
+    CHECK(newStagedParts(wdo / "stage") == 0, "the float32 tasks left a staged part behind");   // (finish removes the folder)
+    CHECK(run(E + " finish " + q(wdo) + " --verify") == 0 && fs::exists(outO), "finish --verify of the float32 series");
+    CHECK(newStagedParts("/dev/shm", shmBefore) == 0, "the float32 series left a staged part behind");
 
     if(gFail){ std::printf("clustertest FAILED (%d checks)\n", gFail); return 1; }
     fs::remove_all(work);

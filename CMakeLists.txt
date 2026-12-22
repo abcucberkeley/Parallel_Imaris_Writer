@@ -819,6 +819,7 @@ if(PIW_BUILD_TESTS)
     piw_add_test(apiEquivalence tests/apitest.cpp LIBS ${PIW_LINK_LIBRARIES})
     target_sources(apiEquivalenceTest PRIVATE $<TARGET_OBJECTS:piw_core>)
     target_include_directories(apiEquivalenceTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
+    set_tests_properties(apiEquivalence PROPERTIES TIMEOUT 600)   # about 30 s; a histogram that never ends would hang it
 
     # imscompare: compares two .ims files chunk by chunk (--all: also the metadata),
     # --map (t,c) pairs between files, or checks one (--deep). A test and validation
@@ -836,9 +837,9 @@ if(PIW_BUILD_TESTS)
     piw_add_test(imscompare tests/imscomparetest.cpp LIBS cppZarr_shared)
     add_dependencies(imscompareTest imscompare)
 
-    # ImarisWriter's adaptive histogram (float32, uint32): the block call added in third_party/imariswriter
-    # against one call per value. The test includes the patched bpHistogram.cxx, no executable to stage. On
-    # x86-64 a second build without __SSE2__ runs the plain loop that other processors use.
+    # ImarisWriter's adaptive histogram (float32, uint32) as changed in third_party/imariswriter, against
+    # upstream's. The test includes both bpHistogram.cxx, no executable to stage. On x86-64 a second build
+    # without __SSE2__ runs the plain loop that other processors use.
     set(PIW_HISTOGRAM_TESTS histogram)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
         list(APPEND PIW_HISTOGRAM_TESTS histogramScalar)
@@ -846,12 +847,12 @@ if(PIW_BUILD_TESTS)
     foreach(name IN LISTS PIW_HISTOGRAM_TESTS)
         add_executable(${name}Test ${CMAKE_CURRENT_SOURCE_DIR}/tests/histogramtest.cpp)
         set_target_properties(${name}Test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
-        target_include_directories(${name}Test PRIVATE ${IW_DIR}/writer)
+        target_include_directories(${name}Test PRIVATE ${IW_DIR}/writer ${imariswriter_SOURCE_DIR})   # changed, upstream's
         piw_link_like_executable(${name}Test)
         piw_warnings(${name}Test)
         target_compile_options(${name}Test PRIVATE -Wno-reorder)   # upstream's constructor
         add_test(NAME ${name} COMMAND ${name}Test)
-        set_tests_properties(${name} PROPERTIES TIMEOUT 300)   # seconds; AddValue does not return for some values
+        set_tests_properties(${name} PROPERTIES TIMEOUT 300)   # a few seconds; over a minute at -O0 or under ThreadSanitizer. Without the change some of their values never end
     endforeach()
     if(TARGET histogramScalarTest)
         target_compile_options(histogramScalarTest PRIVATE -U__SSE2__)

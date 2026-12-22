@@ -143,14 +143,52 @@ moves nothing. The histograms written are the same.
   - `bpHistogramBuilderAdaptive::AddValues`, for `bpFloat` and `bpUInt32` values: the same result as
     `AddValue` on each value in order. Values inside the bins are counted four at a time with the
     arithmetic of `GetBinId` (SSE2 where the compiler has it, as on every x86-64, else a plain
-    loop); the values that move the bins, NaN, calls of a few values, and every value while the
-    builder has no finite range (empty, a single value so far, infinite or NaN limits) go to
-    `AddValue`. The rest of both files is upstream's. The `histogram` test compares the two
-    (`tests/histogramtest.cpp`), and `histogramScalar` does with the plain loop on x86-64.
+    loop), and NaN beside them in the first bin, as `AddValue` does; the values that move the bins,
+    calls of a few values, and every value while the builder has no finite range (empty, a single
+    value so far, infinite or NaN limits) go to `AddValue`. The `histogram` test compares both with
+    upstream's `AddValue` (`tests/histogramtest.cpp`), and `histogramScalar` does with the plain
+    loop on x86-64.
 - `writer/bpMultiresolutionImsImage.cxx`
   - `AddHistogramValues` hands float32 and uint32 blocks to `AddValues`: a whole block in one call,
     the rows of a padded one gathered 4,096 values at a time. uint8 and uint16 blocks are counted as
     before.
+
+### A histogram that never ended
+
+For some float32 and uint32 values upstream's `AddValue` never returned, and the conversion hung. It
+moves the bins in two loops until they cover the value, and three things could keep them from it:
+
+- `ToInt` casts a float to an integer that cannot hold it, which C++ leaves undefined. On x86-64 the
+  result is the smallest integer, and the bins never reach the value: +inf after a finite value, 1e19
+  after 5. arm64 returns the nearest integer, and only two huge values (1e30, then 1.1e30) did it.
+- With an infinite lower limit (-inf first, or after a constant), `ResetBins` doubled the bin size
+  for ever (x86-64).
+- The upper limit belongs to no bin, and just below a power of two it can round to the largest value:
+  16777215 and 16777216, or 0.99999994 and 1.0 (a mask or a ratio that is 1.0 almost everywhere).
+
+`writer/bpHistogram.cxx` now detects this and goes on with bins that always end. **Every other
+histogram is upstream's, bit for bit.**
+
+- `MoveBins` holds the two loops. A loop that calls `ResetBins` a second time never ends: within a
+  loop every such call has the same arguments and leaves the same bins, and between two calls each
+  turn moves a limit outwards, to another float. A loop that ends calls it at most once, so none of
+  those is stopped. `ResetBins` itself never ends if its bin size is infinite and still too small.
+- From that value on the builder's bins are closed: the upper limit belongs to the last bin, the
+  limits are finite, and they widen by doubling the range, which joins whole bins (`Widen`). Values
+  beyond +-1e33, infinities and NaN are counted apart, and `GetHistogram` adds them to its first and
+  last bin (NaN to the first), so the limits are those of the finite values. A merge with a closed
+  builder gives a closed one. Only where a builder that is not closed held values beyond 1e33 can the
+  limits be useless, though finite: its bins are so wide that one holds all ordinary values, and a
+  merge adds them at its middle. Noise with one 3e33 in each of two builders gets 2.5e30 for both.
+- `ToInt` gives what the cast gives on each processor, without the undefined cast, since histograms
+  that end depend on it. For infinities and values above about 1e19 arm64 and x86-64 files can
+  therefore still have other limits.
+
+Histograms that ended with limits that are not finite still do: a -inf after ordinary values, NaN as
+the first value, the lowest float (-3.4e38, a common no-data value) among ordinary ones, and any
+infinity on arm64 give `nan`; the largest float (3.4e38) gives `nan` and `inf`. The `histogram` test
+compiles upstream's file too: it compares the two for data upstream ends on, and checks the closed
+bins for data it does not.
 
 ### The file format does not depend on the HDF5 library's defaults
 

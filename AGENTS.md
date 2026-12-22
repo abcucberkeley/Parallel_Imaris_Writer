@@ -123,6 +123,9 @@ Tests only: `PIW_VERIFY_READERS`, `PIW_VERIFY_QUEUE`, `PIW_VERIFY_STAGE`, `PIW_V
 - The command line writes `<name>.ims.partial`, then renames it; Python writes `<stem>_<8 hex>.ims` first.
 - A TIFF's Z is its pages, or an ImageJ stack's `images=` count when it is one uncompressed, untiled page followed
   by its slices (through 1.3.1: its first slice only).
+- float32: NaN as the first voxel, a -inf or a no-data value of +-3.4e38 among ordinary ones, or (arm64) any infinity
+  can give `nan` or `inf` display limits (`HistogramMin`, `HistogramMax`, `ColorRange`); the voxels are right. Through
+  1.4.0 +inf and a few other values hung the conversion.
 - 3-D only; `uint8`, `uint16`, `uint32` and `float32`; no RGB TIFFs; `-C` splits a TIFF along Z only. The
   single-file cluster steps need a shared POSIX file system and are not on Windows, where paths are written with `/`.
 - Exit status: 0 done; 1 any error (one `ERROR:` line on stderr); 2 a subcommand's usage error (a `usage:`

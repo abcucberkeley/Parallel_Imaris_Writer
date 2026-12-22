@@ -14,7 +14,7 @@
  *   limitations under the License.                                        *
  ***************************************************************************/
 // Modified for Parallel_Imaris_Writer (see third_party/imariswriter/README.md): the adaptive builder adds
-// many values in one call (AddValues).
+// many values in one call (AddValues), and its loops that move the bins end for every value (MoveBins).
 #include "bpHistogram.h"
 
 #include <limits>
@@ -62,6 +62,17 @@ public:
     return mBinCounts[aBinId];
   }
 
+  // The values of closed bins (see Close) that are counted apart from the bins.
+  bpUInt64 GetCountBelow() const
+  {
+    return mCountBelow;
+  }
+
+  bpUInt64 GetCountAbove() const
+  {
+    return mCountAbove;
+  }
+
   bpUInt64 GetCountTotal() const
   {
     return mCountTotal;
@@ -94,6 +105,14 @@ public:
 
   bpSize GetBinId(const bpFloat& aValue) const
   {
+    // a value inside the bins: the quotient is not negative, so truncating it is ToInt's floor
+    const bpFloat vValueDelta = GetValueDelta();
+    if (vValueDelta > 0) {
+      const bpFloat vBin = (aValue - mBinValueMin) / vValueDelta;
+      if (vBin >= 0 && vBin < GetNumberOfBins()) {
+        return static_cast<bpSize>(vBin);
+      }
+    }
     bpSizeSigned vBinId = GetBinIdSigned(aValue);
     if (vBinId < 0) {
       return 0;
@@ -112,19 +131,21 @@ public:
       return;
     }
 
+    if (mIsClosed) {
+      AddValueClosed(aValue, aCount);
+      return;
+    }
+
     if (Empty()) {
       mValueMin = aValue;
       mValueMax = aValue;
       mBinValueMin = aValue;
       mBinValueMax = aValue;
     }
-    else {
-      while (aValue < mBinValueMin) {
-        ExpandLeft(aValue);
-      }
-      while (aValue > mBinValueMax || (mValueMin < mValueMax && aValue == mBinValueMax)) {
-        ExpandRight(aValue);
-      }
+    else if ((aValue < mBinValueMin || IsRightOfBins(aValue)) && !MoveBins(aValue)) {
+      Close();
+      AddValueClosed(aValue, aCount);
+      return;
     }
 
     bpSize vBinId = GetBinId(aValue);
@@ -141,7 +162,8 @@ public:
   // The same as AddValue on each of the values in order. While the bins cover the values, adding one changes
   // no bin limits, so the order does not matter and runs of values are counted by AddRun. AddValue takes the
   // rest: the values that move the bins, short calls (clearing the counts of a run costs more), and all values
-  // while the builder has no usable range (empty, one value only, or limits that are infinite or NaN).
+  // while the builder has no usable range (empty, one value only, or limits that are infinite or NaN). NaN moves no
+  // bins, nor do the values that closed bins count apart: AddRun counts them too.
   void AddValues(const bpFloat* aValues, bpSize aCount)
   {
     const bpSize vMinRun = 64;
@@ -160,6 +182,11 @@ public:
 
   void Merge(const cImpl& aOther)
   {
+    if (aOther.mIsClosed) {
+      Close();
+      AddValueClosed(-std::numeric_limits<bpFloat>::infinity(), aOther.mCountBelow);
+      AddValueClosed(std::numeric_limits<bpFloat>::infinity(), aOther.mCountAbove);
+    }
     // remember actual min and max
     bpFloat vValueMin = mValueMin;
     bpFloat vValueMax = mValueMax;
@@ -186,19 +213,152 @@ public:
     mValueMax = bpFloat();
     mBinValueMin = bpFloat();
     mBinValueMax = bpFloat();
+    mIsClosed = false;
+    mCountBelow = 0;
+    mCountAbove = 0;
   }
 
 private:
+  // ---- moving the bins to a value ----
+
+  bool IsRightOfBins(const bpFloat& aValue) const
+  {
+    return aValue > mBinValueMax || (mValueMin < mValueMax && aValue == mBinValueMax);
+  }
+
+  // Upstream's two loops, which move the bins until they cover a value. For some values they never end; then this
+  // returns false, with the bins as they were. How it knows: the smallest and largest value and the total do not
+  // change within a loop, so each call of ResetBins has the same arguments and leaves the same bins (or returns at
+  // once and changes nothing): a loop that calls it a second time repeats itself for ever. Between two calls each
+  // turn moves a limit outwards, to another float, which cannot go on for ever. So a loop ends if and only if it
+  // calls ResetBins at most once and that call ends (ResetBins says when it does not).
+  bool MoveBins(const bpFloat& aValue)
+  {
+    const std::vector<bpUInt64> vBinCounts = mBinCounts;
+    const bpFloat vBinValueMin = mBinValueMin;
+    const bpFloat vBinValueMax = mBinValueMax;
+    mResetCount = 0;
+    while (mResetCount < 2 && aValue < mBinValueMin) {
+      ExpandLeft(aValue);
+    }
+    if (mResetCount < 2) {
+      mResetCount = 0;
+    }
+    while (mResetCount < 2 && IsRightOfBins(aValue)) {
+      ExpandRight(aValue);
+    }
+    if (mResetCount < 2) {
+      return true;
+    }
+    mBinCounts = vBinCounts;
+    mBinValueMin = vBinValueMin;
+    mBinValueMax = vBinValueMax;
+    return false;
+  }
+
+  // ---- closed bins, from the first value on for which upstream's loops never end ----
+  // The upper limit belongs to the last bin (upstream: to none), the limits are finite, and Widen, which always
+  // ends, moves them. Values beyond +-MaxLimit(), so the infinities too, are counted apart, NaN with those below;
+  // GetHistogram adds them to the first and the last bin it returns. mValueMin and mValueMax are not used any more.
+
+  // so that the limits' difference times 65536 (bpHistogram::GetBin and GetBinValue) is a finite bpFloat
+  static bpFloat MaxLimit()
+  {
+    return 1e33f;
+  }
+
+  void Close()
+  {
+    if (mIsClosed) {
+      return;
+    }
+    mIsClosed = true;
+    if (std::abs(mBinValueMin) <= MaxLimit() && std::abs(mBinValueMax) <= MaxLimit()) {
+      return;
+    }
+    // The limits are infinite, NaN or too large: count the values again, those of the first bin at the lower
+    // limit, those of the last bin at the upper one, and those of any other bin at its middle or, where that is
+    // not finite, at the limit that is.
+    const bpSize vSize = GetNumberOfBins();
+    const bpFloat vFinite = std::isfinite(mBinValueMin) ? mBinValueMin : mBinValueMax;
+    std::vector<bpFloat> vValues(vSize);
+    for (bpSize vBinId = 0; vBinId < vSize; ++vBinId) {
+      const bpFloat vValue = vBinId == 0 ? mBinValueMin : vBinId == vSize - 1 ? mBinValueMax : GetValue(vBinId);
+      vValues[vBinId] = vBinId == 0 || vBinId == vSize - 1 || std::isfinite(vValue) ? vValue : vFinite;
+    }
+    std::vector<bpUInt64> vBinCounts(vSize);
+    vBinCounts.swap(mBinCounts);
+    mCountTotal = 0;
+    mBinValueMin = bpFloat();
+    mBinValueMax = bpFloat();
+    for (bpSize vBinId = 0; vBinId < vSize; ++vBinId) {
+      AddValueClosed(vValues[vBinId], vBinCounts[vBinId]);
+    }
+  }
+
+  void AddValueClosed(const bpFloat& aValue, bpUInt64 aCount)
+  {
+    if (aCount == 0) {
+      return;
+    }
+    if (aValue > MaxLimit()) {
+      mCountAbove += aCount;
+    }
+    else if (!(aValue >= -MaxLimit())) {
+      mCountBelow += aCount;
+    }
+    else {
+      if (mCountTotal == mCountBelow + mCountAbove) {   // the first value in the bins
+        mBinValueMin = aValue;
+        mBinValueMax = aValue;
+      }
+      else if (aValue < mBinValueMin || aValue > mBinValueMax) {
+        Widen(aValue);
+      }
+      mBinCounts[GetBinId(aValue)] += aCount;
+    }
+    mCountTotal += aCount;
+  }
+
+  // Moves one limit of closed bins so that they cover a value: 2, 4, 8, ... times the range, which joins whole
+  // bins (at most 300 doublings: from the smallest denormal to twice MaxLimit()).
+  void Widen(const bpFloat& aValue)
+  {
+    const std::vector<bpUInt64> vBinCounts = mBinCounts;
+    const bpFloat vBinValueMin = mBinValueMin;
+    const bpFloat vValueDelta = GetValueDelta();
+    const double vMin = mBinValueMin;
+    const double vMax = mBinValueMax;
+    double vRange = vMin < vMax ? vMax - vMin : std::abs(aValue - vMax);
+    while (aValue < vMax - vRange || aValue > vMin + vRange) {
+      vRange *= 2;
+    }
+    if (aValue < vMin) {
+      mBinValueMin = std::max(static_cast<bpFloat>(vMax - vRange), -MaxLimit());
+    }
+    else {
+      mBinValueMax = std::min(static_cast<bpFloat>(vMin + vRange), MaxLimit());
+    }
+    std::fill(mBinCounts.begin(), mBinCounts.end(), 0);
+    for (bpSize vBinId = 0; vBinId < vBinCounts.size(); ++vBinId) {
+      if (vBinCounts[vBinId] > 0) {
+        mBinCounts[GetBinId(vBinValueMin + (vBinId + 0.5f) * vValueDelta)] += vBinCounts[vBinId];
+      }
+    }
+  }
+
+  // ---- many values a call ----
+
   bool HasFiniteRange() const
   {
-    if (!(mValueMin < mValueMax)) {
+    if (!mIsClosed && !(mValueMin < mValueMax)) {
       return false;
     }
     bpFloat vValueDelta = GetValueDelta();
     return vValueDelta > 0 && vValueDelta <= std::numeric_limits<bpFloat>::max();
   }
 
-  // Counts values, four at a time, up to the first four of which one is outside the bins, and returns how many
+  // Counts values, four at a time, up to the first four of which one would move the bins, and returns how many
   // it took. Needs HasFiniteRange(). The bins are those of GetBinId (the same float operations; the quotient is
   // not negative, so truncating it is floor). Even and odd values have counts of their own: equal neighbours
   // then do not wait for each other's increment.
@@ -206,7 +366,9 @@ private:
   {
     const bpSize vNBins = GetNumberOfBins();
     const bpFloat vMin = mBinValueMin;
-    const bpFloat vMax = mBinValueMax;
+    // (closed bins include their upper limit)
+    const bpFloat vMax =
+      mIsClosed ? std::nextafter(mBinValueMax, std::numeric_limits<bpFloat>::max()) : mBinValueMax;
     const bpFloat vValueDelta = GetValueDelta();
     const bpFloat vLastBin = static_cast<bpFloat>(vNBins - 1);
     aCounts.assign(2 * vNBins, 0);
@@ -239,14 +401,29 @@ private:
       if (!vInside) {
         bool vOutside = false;
         for (int vI = 0; vI < 4; ++vI) {
-          vOutside = vOutside || vValues[vI] < vMin || vValues[vI] >= vMax;
+          const bool vIsCountedApart = mIsClosed && std::abs(vValues[vI]) > MaxLimit();
+          vOutside = vOutside || ((vValues[vI] < vMin || vValues[vI] >= vMax) && !vIsCountedApart);
         }
         if (vOutside) {
           break;
         }
-        // only NaN besides values inside the bins: AddValue counts them and moves no bins
+        // None of the four moves the bins: each is inside them, NaN (which GetBinId puts in the first bin), or
+        // counted apart by closed bins (NaN too). They are counted here and not by AddValue: with a call in this
+        // loop, the compiler would keep the running minimum and maximum of the values inside in memory.
         for (int vI = 0; vI < 4; ++vI) {
-          AddValue(vValues[vI]);
+          const bpFloat vValue = vValues[vI];
+          if (vValue >= vMin && vValue < vMax) {
+            ++vCountsEven[static_cast<bpInt32>(std::min((vValue - vMin) / vValueDelta, vLastBin))];
+            mValueMin = std::min(mValueMin, vValue);
+            mValueMax = std::max(mValueMax, vValue);
+          }
+          else if (!mIsClosed) {
+            ++vCountsEven[0];
+          }
+          else {
+            ++(vValue > MaxLimit() ? mCountAbove : mCountBelow);
+            ++mCountTotal;
+          }
         }
         continue;
       }
@@ -289,10 +466,22 @@ private:
     return vIndex;
   }
 
-  template<typename T>
-  static bpSizeSigned ToInt(T aValue)
+  // Upstream casts any floor to an integer, which C++ leaves undefined where the integer does not hold it (large
+  // values, infinities, NaN). The results are those of the cast on the processor, which files depend on: the
+  // smallest integer on x86-64, the nearest one (NaN: 0) on arm64.
+  static bpSizeSigned ToInt(double aValue)
   {
-    return static_cast<bpSizeSigned>(floor(aValue));
+    const double vFloor = std::floor(aValue);
+    const double vEnd = 9223372036854775808.0;   // 2^63
+    if (vFloor >= -vEnd && vFloor < vEnd) {
+      return static_cast<bpSizeSigned>(vFloor);
+    }
+#if defined(__aarch64__)
+    if (!(vFloor < 0)) {
+      return vFloor > 0 ? std::numeric_limits<bpSizeSigned>::max() : 0;
+    }
+#endif
+    return std::numeric_limits<bpSizeSigned>::min();
   }
 
   void ShiftAndMergeBinCountsToLeft()
@@ -465,8 +654,13 @@ private:
     return aBinSize / 2 > 0 && aBinSize / 2 < aBinSize;
   }
 
+  // Counts its calls for MoveBins, and makes them two where its own second loop would never end: the bin size is
+  // infinite and still too small (an infinite aValueMin on x86-64).
   void ResetBins(bpFloat aValueMin, bpFloat aValueMax)
   {
+    if (++mResetCount == 2) {
+      return;
+    }
     if (aValueMin >= aValueMax) {
       return;
     }
@@ -477,6 +671,10 @@ private:
       vValueDelta /= 2;
     }
     while (ToInt(aValueMin / vValueDelta + vLast) < ToInt(aValueMax / vValueDelta)) {
+      if (vValueDelta > std::numeric_limits<bpFloat>::max()) {
+        mResetCount = 2;
+        return;
+      }
       vValueDelta *= 2;
     }
 
@@ -502,6 +700,11 @@ private:
   bpFloat mBinValueMax;
 
   std::vector<bpUInt64> mBinCounts;
+
+  int mResetCount = 0;         // calls of ResetBins in the current loop of MoveBins
+  bool mIsClosed = false;
+  bpUInt64 mCountBelow = 0;    // closed bins: values below any limit, and NaN
+  bpUInt64 mCountAbove = 0;    // closed bins: values above any limit
 };
 
 
@@ -525,6 +728,8 @@ bpHistogram bpHistogramBuilderAdaptive::GetHistogram() const
   for (bpSize vBinId = vMin; vBinId <= vMax; ++vBinId) {
     vBins[vBinId - vMin] = mImpl->GetCount(vBinId);
   }
+  vBins.front() += mImpl->GetCountBelow();
+  vBins.back() += mImpl->GetCountAbove();
   bpFloat vBinValueMin = mImpl->GetBinValueMin();
   bpFloat vBinValueMax = mImpl->GetBinValueMax();
   bpFloat vValueMin = vBinValueMin + (vBinValueMax - vBinValueMin) * vMin / (vSize - 1);

@@ -69,6 +69,10 @@
 //     slices with blocks of 32 x 32 x 16, each read with a slice range); a file of N directories whose ImageJ
 //     description says another count, and a compressed (PackBits) one-slice file whose description says N, keep their
 //     directory count (N; 1)
+//   - values that ImarisWriter's adaptive histogram never took in (third_party/imariswriter/README.md, "A histogram that
+//     never ended"): a float32 Zarr with one +inf, a uint32 one of 16777216 with one 16777215, a float32 one of 1 with
+//     one 0.99999994 convert with piw::convert; the voxels are the source's, and at every level the histogram counts
+//     every voxel and its limits are finite (with +inf not on arm64, where the limits have always been nan)
 //   usage: apiTest <path-to-parallelimariswriter> [workdir]
 //          apiTest --tiff <file.tif> <workdir> [bx,by,bz]   (timing: writeVolumes of a TIFF from
 //          its (y, x, z) buffer and from a (z, y, x) C-contiguous copy; the files are left there)
@@ -87,6 +91,7 @@
 #include <direct.h>   // _wrmdir
 #endif
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <random>
 #include <string>
@@ -146,16 +151,17 @@ static std::vector<uint16_t> makeVolume(uint64_t X, uint64_t Y, uint64_t Z, int 
     return buf;
 }
 
-// A uint16 Zarr of buf (X fastest: dims 0, 1, 2 = X, Y, Z).
-static void writeZarrBuffer(const fs::path& path, std::vector<uint16_t> buf, uint64_t X, uint64_t Y, uint64_t Z){
+// A Zarr of buf (X fastest: dims 0, 1, 2 = X, Y, Z).
+template<typename T>
+static void writeZarrBuffer(const fs::path& path, std::vector<T> buf, uint64_t X, uint64_t Y, uint64_t Z, const char* dtype = "<u2"){
     std::vector<uint64_t> shape={X,Y,Z}, chunks={32,32,32};   // 32^3 so -C 32,32,32 splits every axis
     zarr Zw;
     Zw.set_fileName(path.string());
     Zw.set_cname("zstd"); Zw.set_clevel(5); Zw.set_order("F");
-    Zw.set_chunks(chunks); Zw.set_dimension_separator("."); Zw.set_dtype("<u2"); Zw.set_shape(shape);
+    Zw.set_chunks(chunks); Zw.set_dimension_separator("."); Zw.set_dtype(dtype); Zw.set_shape(shape);
     Zw.write_zarray();
     Zw.set_chunkInfo({0,0,0}, shape);
-    if(parallelWriteZarr(Zw, buf.data(), {0,0,0}, shape, shape, 16, false, false, false)){
+    if(parallelWriteZarr(Zw, buf.data(), {0,0,0}, shape, shape, sizeof(T)*8, false, false, false)){
         std::fprintf(stderr,"Zarr write failed: %s\n", Zw.get_errString().c_str()); std::exit(1); }
 }
 
@@ -2122,6 +2128,49 @@ static void imageJTests(const std::string& exe, const fs::path& work){
 #endif
 }
 
+// --- Values for which ImarisWriter's adaptive histogram never returned ---
+template<typename T> static void histogramEndCase(const fs::path& work, const std::string& name, const std::vector<T>& v,
+                                                  const Dims& d, const char* dtype, bool finiteLimits){
+    const fs::path dir = work/("hist_" + name), out = work/("hist_" + name + ".ims");
+    fs::create_directories(dir);
+    writeZarrBuffer(dir/"V_t0000.zarr", v, d.x, d.y, d.z, dtype);
+    Recorder rec;
+    const piw::Status s = piw::convert(optionsFor("zarr", findFiles(dir, {"V_"}), out, ""), callbacksFor(rec));
+    check(s.ok(), name + ": piw::convert (" + s.message + ")");
+    if(!s.ok()) return;
+    std::vector<T> back;
+    check(readWhole(out, 0, d, back) && back == v, name + ": the voxels equal the source's");
+    for(const piw::ImsDataset& l : infoOf(out).datasets){
+        const std::string where = name + ", level " + std::to_string(l.level);
+        uint64_t n = 0; for(uint64_t c : imsReadHistogram(out, (int)l.level, 0, 0)) n += c;
+        check(n == l.size[0]*l.size[1]*l.size[2], where + ": the histogram counts every voxel (" + std::to_string(n) + ")");
+        const std::string group = imsutil::datasetGroup((int)l.level, 0, 0);
+        const std::string lo = imsReadAttribute(out, group, "HistogramMin").value_or(""), hi = imsReadAttribute(out, group, "HistogramMax").value_or("");
+        char *endLo = nullptr, *endHi = nullptr;
+        const double a = std::strtod(lo.c_str(), &endLo), b = std::strtod(hi.c_str(), &endHi);
+        check(endLo != lo.c_str() && endHi != hi.c_str() && (!finiteLimits || (std::isfinite(a) && std::isfinite(b) && a <= b)),
+              where + ": histogram limits " + lo + " to " + hi);
+    }
+}
+static void histogramEndTests(const fs::path& work){
+    std::printf("[values the histogram never took in]\n");
+    const Dims d = {70, 50, 40};
+#if defined(__aarch64__)
+    const bool infFinite = false;
+#else
+    const bool infFinite = true;
+#endif
+    std::vector<float> f = makeTyped<float>(d, 3);
+    f[f.size()/2] = std::numeric_limits<float>::infinity();
+    histogramEndCase(work, "plus_inf", f, d, "<f4", infFinite);
+    std::vector<uint32_t> u(d.n(), 16777216u);
+    u[0] = 16777215u;
+    histogramEndCase(work, "uint32_2p24", u, d, "<u4", true);
+    std::fill(f.begin(), f.end(), 1.0f);
+    f[0] = std::nextafter(1.0f, 0.0f);
+    histogramEndCase(work, "below_one", f, d, "<f4", true);
+}
+
 int main(int argc, char** argv){
     if(argc >= 4 && std::string(argv[1]) == "--tiff") return tiffTiming(argv[2], argv[3], argc > 4 ? argv[4] : nullptr);
     if(argc < 2){ std::fprintf(stderr, "usage: %s <parallelimariswriter> [workdir]\n", argv[0]); return 2; }
@@ -2434,6 +2483,7 @@ int main(int argc, char** argv){
     testAxesAndBoxes(work, tdir, zdir, exe);
     testZyxInput(work, zdir, tdir);
     imageJTests(exe, work);
+    histogramEndTests(work);
 
     if(gFailures == 0){ std::printf("apitest PASSED\n"); return 0; }
     std::printf("apitest FAILED (%d checks)\n", gFailures);
