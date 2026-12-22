@@ -1,0 +1,44 @@
+// The HDF5 structure of an .ims file over chunks that are already in it, shared by the single-file cluster finisher
+// (mono.cpp, which defines these) and the direct engine (engine.cpp). Not on Windows.
+#ifndef PIW_MONOBUILD_H
+#define PIW_MONOBUILD_H
+#ifndef _WIN32
+#include "imscore.h"
+#include "mono.h"
+#include "monoidx.h"
+#include "monovfd.h"
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace piw { namespace detail {
+
+// What the finished file holds, whichever writers placed the chunks: nT x nC datasets per level (dataset k = t*nC + c)
+// over chunks already in the file, and the metadata of a single-node conversion of all of them.
+struct FileSpec {
+    std::string wd, partial;
+    int nT=0, nC=0, threads=1;
+    std::vector<MonoIdxLevel> geo;   // each level as the file stores it
+    imscore::Manifest im;            // the metadata's source: size, voxel size, channels, timepoints
+    std::function<void(int k,size_t r,size_t& n,MonoChunkAt& at)> chunks;            // dataset (k, r): its chunks, (z, y, x) order
+    std::function<Status(int r,int t,int c,std::vector<uint64_t>& bins)> hist;        // level r of (t, c): exact 65536 bins
+    std::function<Status(int r,int t,int c,hid_t g)> writeHist;                       // set: writes level r of (t, c)'s histograms
+                                                                                      // itself (float32), and hist is not used
+    imscore::ColorRangeFn colorRange;                                                 // set: the ColorRange (float32)
+    std::function<Status(int k,size_t r,hid_t g,MonoVfd& vfd)> data;                  // writes <g>/Data (library mutex held)
+    uint64_t armedWant=0;            // chunks indexed through the placement driver
+};
+
+// HDF5 is called under the library mutex: these take it, or the caller has it (a conversion holds it throughout).
+enum class Library { Take, Held };
+
+// Builds the HDF5 structure over the placed chunks, in ImarisWriter's order (imscore.h): root attributes and
+// /DataSet, every (t, c) and its levels, /DataSetInfo, then the thumbnail. thumbVol: the voxels of level
+// imsthumb::thumbnailLevel of timepoint 0, a dense volume per channel.
+Status buildFile(const FileSpec& s,MonoVfd& vfd,const std::vector<std::vector<uint8_t> >& thumbVol,MonoFinishResult& res,Library library);
+// Reopens the file with the stock driver: every chunk index must equal the chunks it was built from.
+Status checkFile(const FileSpec& s,const MonoVfd& vfd,MonoFinishResult& res,Library library);
+
+} }
+#endif
+#endif

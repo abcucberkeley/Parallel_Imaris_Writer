@@ -821,6 +821,14 @@ if(PIW_BUILD_TESTS)
     target_include_directories(apiEquivalenceTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
     set_tests_properties(apiEquivalence PROPERTIES TIMEOUT 600)   # about 30 s; a histogram that never ends would hang it
 
+    # The direct engine (src/engine.h) writes ImarisWriter's file but for the chunks' places: its arithmetic, whole
+    # files over sizes, blocks, slabs, threads and data, the ways of writing and failed writes. Links the core
+    # like apiEquivalence. Reports "skipped" on Windows, where the engine is not built.
+    piw_add_test(engine tests/enginetest.cpp LIBS ${PIW_LINK_LIBRARIES})
+    target_sources(engineTest PRIVATE $<TARGET_OBJECTS:piw_core>)
+    target_include_directories(engineTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
+    set_tests_properties(engine PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
     # imscompare: compares two .ims files chunk by chunk (--all: also the metadata),
     # --map (t,c) pairs between files, or checks one (--deep). A test and validation
     # tool (HDF5 + lz4 only): staged next to the test binaries, never released.

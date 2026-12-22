@@ -6,6 +6,12 @@ fetches at a pinned commit (`b128e6e7d1a147261e9d5caf24ebc6b5c9c63779`, see `CMa
 They are Apache-2.0 like the rest of ImarisWriter, keep the original copyright and license header,
 and say at the top that they were modified; `NOTICE` says the same for the directory.
 
+The converter writes float32 and uint32 images, and every image on Windows, with it. uint8 and uint16
+images on Linux and macOS are written by `src/engine.cpp`, which must give the same chunks, histograms,
+metadata and thumbnail: the `engine` test compares the two (`PIW_ENGINE=iw` sends every image here). It
+takes the pyramid and the chunk sizes from `src/imscore.h`, and the thumbnail from ImarisWriter's builder,
+so moving the pin or changing how the voxels are averaged, counted or compressed concerns both.
+
 ## How the build uses them
 
 `cmake/imariswriter_overrides.cmake` copies the fetched `c/`, `interface/`, `interfaceC/` and

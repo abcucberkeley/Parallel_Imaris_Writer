@@ -32,16 +32,16 @@ struct Status {
 };
 
 // All are optional. message, cancel and timing are called on the thread that called convert();
-// progress on the Imaris writer's own thread, with a fraction that never decreases (1 when all
-// blocks are written).
+// progress on a thread of the writer's, one call at a time, with a fraction that never decreases
+// (1 when all blocks are written).
 struct Callbacks {
     void (*message)(const char* text, void* user) = nullptr;   // the command line's stdout lines, newline included
     void (*progress)(float fraction, unsigned long long bytesWritten, void* user) = nullptr;
     int  (*cancel)(void* user) = nullptr;                       // polled between blocks; non-zero stops the conversion
     void* user = nullptr;
     // Called once when the file is written (not after a failure): the wall-clock seconds spent
-    // reading the inputs (0 for writeVolumes), handing the blocks to the Imaris writer (copying them
-    // and waiting for its queue), in its finish, which writes the histograms and metadata and
+    // reading the inputs (0 for writeVolumes), handing the blocks to the writer (making the chunks, or
+    // copying the blocks and waiting for its queue), in its finish, which writes the histograms and metadata and
     // closes the file, and in the check of the closed file (verifyIms; 0 without it). The command
     // line prints them with PIW_TIMING=1.
     void (*timing)(double readSeconds, double feedSeconds, double finishSeconds, double verifySeconds, void* user) = nullptr;

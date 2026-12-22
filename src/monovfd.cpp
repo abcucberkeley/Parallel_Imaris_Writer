@@ -48,7 +48,7 @@ bool lessZYX(const MonoChunk& a,const MonoChunk& b){
 // ---------------- the driver ----------------
 const uint64_t FAPL_MAGIC=0x31646676706d7770ull;   // "pwmpvfd1"
 struct FaplInfo { uint64_t magic; MonoVfd* s; };    // driver info carried by the FAPL (copied by HDF5)
-struct PFile { H5FD_t pub; int fd; haddr_t eoa, eof; bool first; dev_t dev; ino_t ino; MonoVfd* s; };
+struct PFile { H5FD_t pub; int fd; haddr_t eoa, eof, front; bool first; dev_t dev; ino_t ino; MonoVfd* s; };
 
 bool pwriteAll(int fd,const void* b,size_t n,uint64_t off){
     const char* p=(const char*)b; size_t put=0;
@@ -65,14 +65,14 @@ H5FD_t* pvOpen(const char* name,unsigned flags,hid_t fapl,haddr_t){
     // would be written over the file).
     if(!(flags&H5F_ACC_RDWR)||!(flags&H5F_ACC_TRUNC)) return NULL;
     if(s.inUse){ fail(s,"the placement session is already bound to an open file"); return NULL; }
-    if(s.rawEnd<MONO_RAW_BEGIN){ fail(s,"raw region end "+u64s(s.rawEnd)+" is below its start"); return NULL; }
+    if(s.rawEnd<s.rawBegin){ fail(s,"raw region end "+u64s(s.rawEnd)+" is below its start"); return NULL; }
     int fd=open(name,O_RDWR|O_CREAT,0666);     // never O_TRUNC: the raw region is already there
     if(fd<0){ fail(s,std::string("cannot open ")+name+": "+strerror(errno)); return NULL; }
     struct stat sb;
     if(fstat(fd,&sb)<0){ fail(s,std::string("cannot stat ")+name+": "+strerror(errno)); close(fd); return NULL; }
     // A new HDF5 structure over the placed chunks: zero the header region and drop the tail of an earlier
     // finish, so nothing stale is left in the file.
-    std::vector<char> zeros(MONO_RAW_BEGIN,0);
+    std::vector<char> zeros((size_t)s.rawBegin,0);
     if(!pwriteAll(fd,zeros.data(),zeros.size(),0)||((uint64_t)sb.st_size>s.rawEnd&&ftruncate(fd,(off_t)s.rawEnd)<0)){
         fail(s,std::string("cannot reset the header/tail of ")+name+": "+strerror(errno)); close(fd); return NULL; }
     PFile* f=(PFile*)calloc(1,sizeof(PFile));
@@ -84,7 +84,7 @@ H5FD_t* pvOpen(const char* name,unsigned flags,hid_t fapl,haddr_t){
 }
 herr_t pvClose(H5FD_t* _f){
     PFile* f=(PFile*)_f; MonoVfd& s=*f->s; herr_t rc=0;
-    if(fsync(f->fd)<0){ fail(s,std::string("fsync failed: ")+strerror(errno)); rc=-1; }
+    if(s.sync&&fsync(f->fd)<0){ fail(s,std::string("fsync failed: ")+strerror(errno)); rc=-1; }
     if(close(f->fd)<0){ fail(s,std::string("close failed: ")+strerror(errno)); rc=-1; }
     s.st.eoa=f->eoa; s.inUse=false; free(f); return rc;
 }
@@ -99,6 +99,10 @@ herr_t pvQuery(const H5FD_t*,unsigned long* flags){
     if(flags) *flags=H5FD_FEAT_AGGREGATE_METADATA|H5FD_FEAT_ACCUMULATE_METADATA|H5FD_FEAT_DEFAULT_VFD_COMPATIBLE;
     return 0;
 }
+// Bytes of a node of a 3-D dataset's chunk index (version 1 B-tree, 2 x 32 children: a header, their addresses and
+// 65 keys of a size, a mask and 4 offsets). HDF5 allocates each by itself, larger than its metadata blocks (2048
+// bytes), and does not tell the driver what it is for.
+const hsize_t INDEX_NODE=24+64*8+65*(4+4+4*8);
 haddr_t pvAlloc(H5FD_t* _f,H5FD_mem_t type,hid_t,hsize_t size){
     PFile* f=(PFile*)_f; MonoVfd& s=*f->s;
     if(type==H5FD_MEM_DRAW&&armed(s)){                      // the armed chunk: it is already at armAddr
@@ -111,9 +115,10 @@ haddr_t pvAlloc(H5FD_t* _f,H5FD_mem_t type,hid_t,hsize_t size){
     haddr_t a=f->eoa;
     if(!f->first){                                         // superblock block at the start; then skip the raw region
         f->first=true;
-        if(a+size>MONO_RAW_BEGIN){ fail(s,"first metadata block ("+u64s(size)+" bytes at "+u64s(a)+") does not fit the header region"); return HADDR_UNDEF; }
-        f->eoa=std::max<haddr_t>(a+size,s.rawEnd); return a;
+        if(a+size>s.rawBegin){ fail(s,"first metadata block ("+u64s(size)+" bytes at "+u64s(a)+") does not fit the header region"); return HADDR_UNDEF; }
+        f->eoa=std::max<haddr_t>(a+size,s.rawEnd); f->front=a+size; s.st.frontUsed=f->front; return a;
     }
+    if(s.packFront&&!(type!=H5FD_MEM_DRAW&&size==INDEX_NODE)&&size<=s.rawBegin-f->front){ a=f->front; f->front+=size; s.st.frontUsed=f->front; return a; }
     f->eoa=a+size; return a;                                // everything else: the tail
 }
 haddr_t pvGetEoa(const H5FD_t* f,H5FD_mem_t){ return ((const PFile*)f)->eoa; }
@@ -145,8 +150,9 @@ herr_t pvWrite(H5FD_t* _f,H5FD_mem_t type,hid_t,haddr_t addr,size_t size,const v
         return 0;
     }
     if(size==0) return 0;
-    if(addr<s.rawEnd&&addr+size>MONO_RAW_BEGIN){ fail(s,"HDF5 write of "+u64s(size)+" bytes at "+u64s(addr)+" overlaps the raw region"); return -1; }
-    if(!pwriteAll(f->fd,buf,size,addr)){ fail(s,"write of "+u64s(size)+" bytes at "+u64s(addr)+" failed: "+strerror(errno)); return -1; }
+    if(addr<s.rawEnd&&addr+size>s.rawBegin){ fail(s,"HDF5 write of "+u64s(size)+" bytes at "+u64s(addr)+" overlaps the raw region"); return -1; }
+    // Recorded only (monovfd.h): HDF5 cannot close a file whose last writes fail.
+    if(!pwriteAll(f->fd,buf,size,addr)) fail(s,"write of "+u64s(size)+" bytes at "+u64s(addr)+" failed: "+strerror(errno));
     s.st.writes++; s.st.writeBytes+=size;
     if(type==H5FD_MEM_DRAW){ s.st.rawWrites++; s.st.rawWriteBytes+=size; }   // small contiguous datasets
     if(addr+size>f->eof) f->eof=addr+size;
@@ -155,7 +161,7 @@ herr_t pvWrite(H5FD_t* _f,H5FD_mem_t type,hid_t,haddr_t addr,size_t size,const v
 herr_t pvTruncate(H5FD_t* _f,hid_t,hbool_t){
     PFile* f=(PFile*)_f; MonoVfd& s=*f->s;
     if(f->eoa<s.rawEnd){ fail(s,"truncate to "+u64s(f->eoa)+" would cut the raw region (ends at "+u64s(s.rawEnd)+")"); return -1; }
-    if(ftruncate(f->fd,(off_t)f->eoa)<0){ fail(s,std::string("ftruncate failed: ")+strerror(errno)); return -1; }
+    if(ftruncate(f->fd,(off_t)f->eoa)<0) fail(s,std::string("ftruncate failed: ")+strerror(errno));   // recorded only, as a write
     f->eof=f->eoa; return 0;
 }
 herr_t pvLock(H5FD_t*,hbool_t){ return 0; }
@@ -233,7 +239,7 @@ bool mono_index_dataset(MonoVfd& s,hid_t loc,const char* name,const MonoGeom& g,
         c=MonoChunk(); at(k,c);
         if(c.cx>=g.grid[0]||c.cy>=g.grid[1]||c.cz>=g.grid[2]){ e="chunk ("+u64s(c.cx)+","+u64s(c.cy)+","+u64s(c.cz)+") is outside the chunk grid"; break; }
         if(k>0&&!lessZYX(prev,c)){ e="chunks are not sorted by (z,y,x) or a chunk is listed twice"; break; }
-        if(c.size==0||c.offset<MONO_RAW_BEGIN||c.offset>s.rawEnd||c.size>s.rawEnd-c.offset){
+        if(c.size==0||c.offset<s.rawBegin||c.offset>s.rawEnd||c.size>s.rawEnd-c.offset){
             e="chunk ("+u64s(c.cx)+","+u64s(c.cy)+","+u64s(c.cz)+"): "+u64s(c.size)+" bytes at "+u64s(c.offset)+" are not inside the raw region"; break; }
         if(s.zeros.size()<c.size) s.zeros.assign(c.size,0);   // H5Dwrite_chunk wants a buffer; the driver drops it
         hsize_t off[3]={(hsize_t)c.cz*g.chunk[2],(hsize_t)c.cy*g.chunk[1],(hsize_t)c.cx*g.chunk[0]};

@@ -1371,6 +1371,30 @@ static void destroyTests(const fs::path& work, int reps){
 // written, and on every early stop (a cancel, which is also what Python's Ctrl-C does; a failed read; a
 // failed write), before the partial file is removed.
 
+// An environment variable for the time of a block (POSIX; Windows has no direct engine to steer).
+class Setting {
+public:
+    Setting(const char* name, const char* value) : mName(name) {
+#ifndef _WIN32
+        const char* old = std::getenv(name);
+        mHad = old != nullptr;
+        if(old) mOld = old;
+        setenv(name, value, 1);
+#else
+        (void)value;
+#endif
+    }
+    ~Setting(){
+#ifndef _WIN32
+        if(mHad) setenv(mName.c_str(), mOld.c_str(), 1);
+        else unsetenv(mName.c_str());
+#endif
+    }
+private:
+    std::string mName, mOld;
+    bool mHad = false;
+};
+
 struct Timed {
     std::atomic<int> polls{0};
     int cancelAt = 0;          // 0: never
@@ -1428,6 +1452,7 @@ static piw::Callbacks timedCallbacks(Timed& t){
 
 static void writebackTests(const std::string& exe, const fs::path& work, const fs::path& zdir, const fs::path& trunc){
     std::printf("[writeback and timing]\n");
+    const Setting buffered("PIW_ENGINE_IO", "buffered");   // the helper only serves writes through the page cache
 #if defined(__linux__)
     const bool onLinux = true;
 #else
@@ -1539,7 +1564,7 @@ static void writebackTests(const std::string& exe, const fs::path& work, const f
 }
 
 // --- Small blocks filled several at a time (src/converter.cpp's FillPool) ---
-// Blocks under 8 MiB are filled in batches by up to 16 threads ("piw-fill" on Linux) and handed to the Imaris
+// For ImarisWriter: blocks under 8 MiB are filled in batches by up to 16 threads ("piw-fill" on Linux) and handed to the Imaris
 // writer one by one in the order of one-at-a-time filling: every case must give the file of numThreads = 1
 // (the serial fill), with the same number of cancel polls (one per block, and one per volume); a cancel in the
 // middle of a batch stops the call at that poll, and a failed write (whose error surfaces at a later CopyBlock
@@ -1681,6 +1706,7 @@ template<typename T> static void fillBatchCases(const fs::path& work, bool onLin
 
 static void fillBatchTests(const fs::path& work){
     std::printf("[small blocks filled several at a time]\n");
+    const Setting imarisWriter("PIW_ENGINE", "iw");   // the direct engine (tests/enginetest.cpp) has no fill
 #if defined(__linux__)
     const bool onLinux = true;
 #else

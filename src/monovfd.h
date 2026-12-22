@@ -22,7 +22,11 @@
 //              the end of allocation (EOA) jumps to rawEnd; anything else -> appended at EOA (the tail).
 //   write    : armed raw chunk -> must hit the armed address and size, payload discarded; anything else
 //              must not touch [1 MiB, rawEnd) and is written.
-//   truncate : requires EOA >= rawEnd; the file ends at EOA. Close fsyncs.
+//   truncate : requires EOA >= rawEnd; the file ends at EOA. Close fsyncs (unless sync is false).
+//
+// An error of the system in a write or the truncate is recorded in the session, not returned: HDF5 cannot close a file
+// whose metadata it fails to write, and would keep it, and the session behind it, open until the process ends. So the
+// file closes, and the caller must ask mono_vfd_ok after H5Fclose.
 //
 // HDF5 is pinned at 2.3.0 (monoCore, mono, cluster, types and monoScale pass with it, as with 1.14.6). This
 // relies on H5FD__alloc_real calling the driver's `alloc` for raw data and on raw allocations bypassing the
@@ -63,6 +67,7 @@ struct MonoGeom { uint64_t size[3]; uint32_t chunk[3]; uint32_t grid[3]; unsigne
 struct MonoVfdStats {
     uint64_t rawEnd = 0;
     uint64_t eoa = 0;                        // end of allocation = file size after close
+    uint64_t frontUsed = 0;                  // bytes allocated below rawBegin
     uint64_t armed = 0;                      // chunk writes armed
     uint64_t placed = 0;                     // ... whose allocation got the armed address
     uint64_t discarded = 0;                  // ... whose payload write was dropped
@@ -78,6 +83,12 @@ struct MonoVfdStats {
 struct MonoVfd {
     explicit MonoVfd(uint64_t rawEnd);
     uint64_t rawEnd;
+    uint64_t rawBegin = MONO_RAW_BEGIN;   // the direct engine chooses its own (a multiple of 4096)
+    // Everything but the chunk indexes (groups, attributes, histograms, the thumbnail) goes to [0, rawBegin) while it
+    // fits, right behind the superblock, so that opening the file reads one run of pages; the rest to the tail.
+    // Off: only the superblock's block goes there (the cluster steps' files).
+    bool packFront = false;
+    bool sync = true;        // fsync before the close (the cluster steps: other machines rename and read the file)
     int armState;
     uint64_t armAddr, armSize;
     bool inUse;

@@ -5,6 +5,7 @@
 #include "imscore.h"
 #include "imsthumb.h"
 #include "monoclaim.h"
+#include "monobuild.h"
 #include "monoidx.h"
 #include "monovfd.h"
 #include <algorithm>
@@ -805,25 +806,11 @@ Status checkBlobEnds(const std::string& partial,const std::vector<BlobEnds>& v,i
     return Status();
 }
 
-// What the finished file holds, whichever writers placed the chunks: nT x nC datasets per level (dataset k = t*nC + c)
-// over chunks already in the file, and the metadata of a single-node conversion of all of them.
-struct FileSpec {
-    std::string wd, partial;
-    int nT=0, nC=0, threads=1;
-    std::vector<MonoIdxLevel> geo;   // each level as the file stores it
-    imscore::Manifest im;            // the metadata's source: size, voxel size, channels, timepoints
-    std::function<void(int k,size_t r,size_t& n,MonoChunkAt& at)> chunks;            // dataset (k, r): its chunks, (z, y, x) order
-    std::function<Status(int r,int t,int c,std::vector<uint64_t>& bins)> hist;        // level r of (t, c): exact 65536 bins
-    std::function<Status(int r,int t,int c,hid_t g)> writeHist;                       // set: writes level r of (t, c)'s histograms
-                                                                                      // itself (float32), and hist is not used
-    imscore::ColorRangeFn colorRange;                                                 // set: the ColorRange (float32)
-    std::function<Status(int k,size_t r,hid_t g,MonoVfd& vfd)> data;                  // writes <g>/Data (library mutex held)
-    uint64_t armedWant=0;            // chunks indexed through the placement driver
-};
-// Step 3: the HDF5 structure over the placed chunks, in ImarisWriter's order (imscore.h): root attributes and
-// /DataSet, every (t, c) and its levels, /DataSetInfo, then the thumbnail.
-Status buildFile(const FileSpec& s,MonoVfd& vfd,const std::vector<std::vector<uint8_t> >& thumbVol,MonoFinishResult& res){
-    std::lock_guard<std::mutex> lock(detail::libraryMutex());
+}  // namespace
+
+// Step 3: the HDF5 structure over the placed chunks (monobuild.h; also the direct engine's last step).
+Status detail::buildFile(const FileSpec& s,MonoVfd& vfd,const std::vector<std::vector<uint8_t> >& thumbVol,MonoFinishResult& res,Library library){
+    std::unique_lock<std::mutex> lock(detail::libraryMutex(),std::defer_lock); if(library==Library::Take) lock.lock();
     const double ti=seconds(); std::string e;
     hid_t fapl=mono_vfd_fapl(vfd,&e);
     if(fapl<0) return Status(Code::WriteFailed,e);
@@ -858,13 +845,13 @@ Status buildFile(const FileSpec& s,MonoVfd& vfd,const std::vector<std::vector<ui
     const MonoVfdStats& st=mono_vfd_stats(vfd);
     if(bs.ok()&&(st.armed!=s.armedWant||st.placed!=s.armedWant||st.discarded!=s.armedWant))
         bs=Status(Code::Internal,"indexed "+u64s(st.placed)+" of "+u64s(s.armedWant)+" placed chunks");
-    if(!bs.ok()) return Status(bs.code,bs.message+" (the placed chunks are untouched: monofinish can run again)");
+    if(!bs.ok()) return bs;
     res.indexSeconds=seconds()-ti;
     return Status();
 }
 // Step 4: reopened with the stock driver, every chunk index must equal the chunks it was built from.
-Status checkFile(const FileSpec& s,const MonoVfd& vfd,MonoFinishResult& res){
-    std::lock_guard<std::mutex> lock(detail::libraryMutex());
+Status detail::checkFile(const FileSpec& s,const MonoVfd& vfd,MonoFinishResult& res,Library library){
+    std::unique_lock<std::mutex> lock(detail::libraryMutex(),std::defer_lock); if(library==Library::Take) lock.lock();
     const double tc=seconds();
     hid_t fapl=H5Pcreate(H5P_FILE_ACCESS); H5Pset_file_locking(fapl,false,true);
     hid_t f=H5Fopen(s.partial.c_str(),H5F_ACC_RDONLY,fapl); H5Pclose(fapl);
@@ -887,6 +874,7 @@ Status checkFile(const FileSpec& s,const MonoVfd& vfd,MonoFinishResult& res){
     res.checkSeconds=seconds()-tc;
     return Status();
 }
+namespace {
 // Step 5 (--verify): decode every chunk the file's index holds; each level's histogram must equal the writer's
 // (float32: decoded only). Each level's chunk list is cut into segments of 16,384 chunks (about 6 GB of a 153.7 GB
 // file's stored bytes), and each segment takes one of two paths, chosen by what the page cache holds of it:
@@ -983,7 +971,7 @@ long probeSegment(int fd,size_t b,size_t m,const MonoChunkAt& at,bool fail){
     (void)fd; (void)b; (void)m; (void)at; (void)fail; return -1;
 #endif
 }
-Status verifyFile(const FileSpec& s,MonoFinishResult& res){
+Status verifyFile(const detail::FileSpec& s,MonoFinishResult& res){
     const double tv=seconds(); const int T=s.threads; const VerifyStages vs=verifyStages(T);
     FdGuard fd(open(s.partial.c_str(),O_RDONLY));
     if(fd.fd<0) return Status(Code::ReadFailed,"cannot open "+s.partial+": "+strerror(errno));
@@ -1127,10 +1115,11 @@ Status verifyFile(const FileSpec& s,MonoFinishResult& res){
     return Status();
 }
 // Steps 3 to 6: build, check, verify, record the output and rename the file to it.
-Status finishFile(const FileSpec& s,uint64_t rawEnd,bool verify,const std::vector<std::vector<uint8_t> >& thumbVol,MonoFinishResult& res,double t0){
+Status finishFile(const detail::FileSpec& s,uint64_t rawEnd,bool verify,const std::vector<std::vector<uint8_t> >& thumbVol,MonoFinishResult& res,double t0){
     MonoVfd vfd(rawEnd);
-    Status st=buildFile(s,vfd,thumbVol,res); if(!st.ok()) return st;
-    st=checkFile(s,vfd,res); if(!st.ok()) return st;
+    Status st=detail::buildFile(s,vfd,thumbVol,res,detail::Library::Take);
+    if(!st.ok()) return Status(st.code,st.message+" (the placed chunks are untouched: monofinish can run again)");
+    st=detail::checkFile(s,vfd,res,detail::Library::Take); if(!st.ok()) return st;
     if(verify){ st=verifyFile(s,res); if(!st.ok()) return st; }
     std::string e; const std::string& out=res.outputFile;
     if(!mono_write_atomic(finishedPath(s.wd),out.data(),out.size(),&e)) return Status(Code::WriteFailed,e);
@@ -1209,7 +1198,7 @@ Status finishParts(const MonoFinishOptions& o,const MonoManifest& m,const std::s
     res.readSeconds=seconds()-t0;
 
     // levels whose chunks a single-node conversion of all nT timepoints lays out differently: re-chunked
-    FileSpec fs; fs.wd=wd; fs.partial=partial; fs.nT=nT; fs.nC=nC; fs.threads=T;
+    detail::FileSpec fs; fs.wd=wd; fs.partial=partial; fs.nT=nT; fs.nC=nC; fs.threads=T;
     std::vector<char> rechunk;
     if(!singleNodeLayout(geo,nT,fs.geo,rechunk)) res.note="the parts' chunks are not the converter's 1-timepoint layout: no level was re-chunked";
     for(size_t r=0;r<geo.size();r++){ if(rechunk[r]) res.rechunkedLevels.push_back((int)r); else fs.armedWant+=(uint64_t)nP*geo[r].nChunks; }
@@ -1341,7 +1330,7 @@ Status finishTiles(const MonoFinishOptions& o,const std::string& wd,const std::s
     res.readSeconds=seconds()-t0;
 
     // 3.-6. the file: every placed chunk indexed as it is (setup laid the levels out for nT timepoints)
-    FileSpec fs; fs.wd=wd; fs.partial=partial; fs.nT=nT; fs.nC=nC; fs.threads=T; fs.geo=geo; fs.im=im; fs.armedWant=res.chunks;
+    detail::FileSpec fs; fs.wd=wd; fs.partial=partial; fs.nT=nT; fs.nC=nC; fs.threads=T; fs.geo=geo; fs.im=im; fs.armedWant=res.chunks;
     fs.chunks=denseAt;
     std::map<int,std::vector<uint64_t> > level0;   // (t, c) -> level 0's histogram, also used for the ColorRange
     fs.hist=[&](int r,int t,int c,std::vector<uint64_t>& bins)->Status{

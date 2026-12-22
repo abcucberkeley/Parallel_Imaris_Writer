@@ -106,7 +106,7 @@ cluster steps) and `src/mono.h`: all `noexcept`, all return a `piw::Status` but 
 | `SLURM_MEM_PER_NODE`, `SLURM_MEM_PER_CPU`, `SLURM_CPUS_PER_TASK` | read by `task` to size its `/dev/shm` staging |
 | `PIW_BUILD_JOBS` | parallel jobs of `python/setup.py`'s CMake build (default: the CPUs it may use) |
 
-Tests only: `PIW_VERIFY_READERS`, `PIW_VERIFY_QUEUE`, `PIW_VERIFY_STAGE`, `PIW_VERIFY_SEGMENT`, `PIW_VERIFY_READFAIL`, `PIW_FAILTEST_TIMEOUT`.
+Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`buffered`, `direct`, `einval`), `PIW_VERIFY_READERS`, `PIW_VERIFY_QUEUE`, `PIW_VERIFY_STAGE`, `PIW_VERIFY_SEGMENT`, `PIW_VERIFY_READFAIL`, `PIW_FAILTEST_TIMEOUT`.
 
 ### Threads and memory
 
@@ -114,9 +114,9 @@ Tests only: `PIW_VERIFY_READERS`, `PIW_VERIFY_QUEUE`, `PIW_VERIFY_STAGE`, `PIW_V
   `monoplace`, `monofinish`, `monitor`) set it for one call. `worker` takes `OMP_NUM_THREADS` only.
 - One conversion runs at a time in a process (calls from other threads wait); Python releases the GIL. Convert
   several files at once in separate processes, each with its share of the CPUs.
-- Without `-C` (`process_block_size`) a whole time point is held in memory, plus a buffer (at least 2 GB) for
-  blocks waiting to be written. `task` stages each part in `/dev/shm` when it fits in the job's memory.
-  `finish --verify` and `monofinish --verify` read the whole output file.
+- Without `-C` (`process_block_size`) a whole time point is held in memory, plus what waits to be
+  written: about 0.6 GB (uint8, uint16; Linux, macOS), else at least 2 GB. `task` stages each part in `/dev/shm`
+  when it fits in the job's memory. `finish --verify` and `monofinish --verify` read the whole output file.
 
 ### Limits and pitfalls
 
@@ -140,6 +140,7 @@ Tests only: `PIW_VERIFY_READERS`, `PIW_VERIFY_QUEUE`, `PIW_VERIFY_STAGE`, `PIW_V
 ```text
 src/                       the converter, the command line (cli.cpp), the cluster steps, the API headers
 python/                    the Python package, its bindings, setup.py, tests/ and tools/
+src/engine.cpp             writes uint8 and uint16 files (Linux, macOS); ImarisWriter writes all others
 tests/                     the C++ tests: each makes its own data; most run the release folder's program
 third_party/imariswriter/  modified ImarisWriter files used in place of upstream's (its README lists the changes)
 licenses/                  third-party license files; python/ holds copies of these and of LICENSE and THIRD_PARTY_NOTICES.md
@@ -167,11 +168,11 @@ libuuid step calls make). Without the two `PIW_` options it builds only the prog
 ```sh
 ctest --test-dir build -N                                          # lists the tests; -R <name> runs one
 ctest --test-dir build -R roundtrip --output-on-failure            # quick: seconds
-ctest --test-dir build --output-on-failure                         # the suite: about 1 min on 8 cores
+ctest --test-dir build --output-on-failure                         # the suite: 2 to 7 min on 8 cores
 ctest --test-dir build -R runtimeIsolation -V --no-tests=error     # what each binary binds to the readers
 ```
 
-- A pass: every test passes; on Windows 5 report "skipped" by design. Before a commit: the suite.
+- A pass: every test passes; on Windows 6 report "skipped" by design. Before a commit: the suite.
 - Python (Linux, after the build; macOS and Windows flags: the "Python tests" step of `.github/workflows/tests.yml`),
   about 40 s; cases print `skip` unless cpp-zarr, cpp-tiff, scipy, h5py and hdf5plugin are installed:
 
@@ -204,7 +205,8 @@ PYTHONPATH=python python python/tests/test_python.py
 
 ### Conventions
 
-- With the same inputs and options the program, the library, Python and the cluster steps write the same file
+- With the same inputs and options the program, the library, Python and the cluster steps write the same file, but
+  for the chunks' places in it, and so do `src/engine.cpp` and ImarisWriter
   (compare with `build/imscompare`); a file named `<name>.ims` is always complete.
 - `LICENSE`, `THIRD_PARTY_NOTICES.md` and `licenses/` have copies in `python/` that must match (CI checks it):
   never change one side only.

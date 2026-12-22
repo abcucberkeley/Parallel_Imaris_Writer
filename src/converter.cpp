@@ -27,6 +27,8 @@
 #include "imsmeta.h"
 #include "piwfile.h"
 #include "h5plugins.h"
+#include "blockcopy.h"
+#include "engine.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -37,9 +39,6 @@
 #include <stdint.h>
 #include <sys/stat.h>
 #include <omp.h>
-#if defined(__SSE2__)
-#include <emmintrin.h>
-#endif
 #if defined(__linux__)
 #include <fcntl.h>
 #include <pthread.h>
@@ -52,6 +51,7 @@
 #include <condition_variable>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -73,39 +73,11 @@ std::mutex& libraryMutex(){
 Status verifyImsLocked(const std::string& aFile, ImsVerifyResult& aResult);   // src/imsread.cpp
 }
 using detail::libraryMutex;
+using detail::fillBlockStrided;
+using detail::forBlockRows;
+using detail::kFillSmall;
 
 namespace {
-
-// Blocks of kFillSmall bytes or more are filled one at a time, their rows by up to 16 threads
-// (forBlockRows); smaller ones several at a time (FillPool, ImsWriter::writeRegion).
-const uint64_t kFillSmall = 8ull << 20;
-
-// Runs fn(r0, r1) over the rows [0, nRows) of one block. No OpenMP here: an OpenMP region per
-// block (thousands per volume) kept the idle workers spinning between regions for the whole
-// conversion, on the cores that ImarisWriter's compression threads need. Blocks of 8 MiB or more
-// are copied by threads that live only for this call; smaller ones on the caller's thread.
-template<typename F>
-static void forBlockRows(uint64_t nRows, uint64_t blockBytes, const F& fn){
-    const int nThreads = std::min(omp_get_max_threads(), 16);
-    if(blockBytes < kFillSmall || nThreads <= 1){
-        fn(0, nRows);
-        return;
-    }
-    const uint64_t rowsPerChunk = 64;
-    std::atomic<uint64_t> next(0);
-    auto worker = [&](){
-        for(;;){
-            const uint64_t r0 = next.fetch_add(rowsPerChunk);
-            if(r0 >= nRows) break;
-            fn(r0, std::min(r0 + rowsPerChunk, nRows));
-        }
-    };
-    std::vector<std::thread> threads;
-    threads.reserve(nThreads - 1);
-    for(int i = 0; i < nThreads - 1; ++i) threads.emplace_back(worker);
-    worker();
-    for(auto& t : threads) t.join();
-}
 
 // Blocks under kFillSmall bytes are filled kFillBatchBytes at a time (at most 256 blocks) by up to
 // kFillThreads threads, each block by one thread (ImsWriter::writeRegion); larger blocks one at a time,
@@ -228,113 +200,6 @@ void FillPool::stop(){
         mThreads.clear();
     }
     mStarted = true;   // one-shot: no restart after a stop (see the class comment)
-}
-
-// Copies one K x K tile, transposed: d[i + j*ds] = s[i*ss + j] for i, j < K. Scalar here; SSE2
-// versions (always there on x86-64) for 2- and 4-byte samples below.
-template<typename T>
-struct TransposeTile {
-    static const int K = 8;
-    static void copy(const T* s, int64_t ss, T* d, uint64_t ds){
-        for(int i = 0; i < K; ++i)
-            for(int j = 0; j < K; ++j) d[i + j*ds] = s[i*ss + j];
-    }
-};
-#if defined(__SSE2__)
-template<>
-struct TransposeTile<uint16_t> {
-    static const int K = 8;
-    static void copy(const uint16_t* s, int64_t ss, uint16_t* d, uint64_t ds){
-        __m128i r[8], a[8], b[8];
-        for(int i = 0; i < 8; ++i) r[i] = _mm_loadu_si128((const __m128i*)(s + i*ss));
-        for(int i = 0; i < 4; ++i){
-            a[2*i] = _mm_unpacklo_epi16(r[2*i], r[2*i + 1]);
-            a[2*i + 1] = _mm_unpackhi_epi16(r[2*i], r[2*i + 1]);
-        }
-        for(int i = 0; i < 2; ++i){
-            b[4*i] = _mm_unpacklo_epi32(a[4*i], a[4*i + 2]);
-            b[4*i + 1] = _mm_unpackhi_epi32(a[4*i], a[4*i + 2]);
-            b[4*i + 2] = _mm_unpacklo_epi32(a[4*i + 1], a[4*i + 3]);
-            b[4*i + 3] = _mm_unpackhi_epi32(a[4*i + 1], a[4*i + 3]);
-        }
-        for(int j = 0; j < 4; ++j){
-            _mm_storeu_si128((__m128i*)(d + (2*j)*ds), _mm_unpacklo_epi64(b[j], b[j + 4]));
-            _mm_storeu_si128((__m128i*)(d + (2*j + 1)*ds), _mm_unpackhi_epi64(b[j], b[j + 4]));
-        }
-    }
-};
-template<typename T>
-struct TransposeTile4 {
-    static const int K = 4;
-    static void copy(const T* s, int64_t ss, T* d, uint64_t ds){
-        const __m128i r0 = _mm_loadu_si128((const __m128i*)(s)), r1 = _mm_loadu_si128((const __m128i*)(s + ss));
-        const __m128i r2 = _mm_loadu_si128((const __m128i*)(s + 2*ss)), r3 = _mm_loadu_si128((const __m128i*)(s + 3*ss));
-        const __m128i t0 = _mm_unpacklo_epi32(r0, r1), t1 = _mm_unpacklo_epi32(r2, r3);
-        const __m128i t2 = _mm_unpackhi_epi32(r0, r1), t3 = _mm_unpackhi_epi32(r2, r3);
-        _mm_storeu_si128((__m128i*)(d), _mm_unpacklo_epi64(t0, t1));
-        _mm_storeu_si128((__m128i*)(d + ds), _mm_unpackhi_epi64(t0, t1));
-        _mm_storeu_si128((__m128i*)(d + 2*ds), _mm_unpacklo_epi64(t2, t3));
-        _mm_storeu_si128((__m128i*)(d + 3*ds), _mm_unpackhi_epi64(t2, t3));
-    }
-};
-template<> struct TransposeTile<uint32_t> : TransposeTile4<uint32_t> {};
-template<> struct TransposeTile<float> : TransposeTile4<float> {};
-#endif
-
-// fillBlock for sources whose X stride is not 1: the in-image part of the block is copied in
-// lines along the source axis with the smallest stride, so the source is read in contiguous runs
-// (for a (z, y, x) C-contiguous array: along its x, which is Imaris Y) and never element by
-// element with a large stride. When that axis is contiguous and the block's X runs across the
-// lines (the (z, y, x) case), K x K tiles are transposed at once, which keeps the writes into the
-// block contiguous too: 1.4 s -> 0.5 s for the 757 M voxels of a 1 GB tile, against 0.37 s for
-// the row memcpy of an X-contiguous source (one thread, 64^3 uint16 blocks).
-template<typename T>
-static void fillBlockStrided(T* buf, const T* origin, const uint64_t aBlock[3], const uint64_t aValid[3],
-                             const int64_t aStride[3]){
-    const uint64_t blockElems = aBlock[0]*aBlock[1]*aBlock[2];
-    if(aValid[0] < aBlock[0] || aValid[1] < aBlock[1] || aValid[2] < aBlock[2]) memset(buf, 0, blockElems*sizeof(T));
-    const uint64_t bufStride[3] = {1, aBlock[0], aBlock[0]*aBlock[1]};
-    int inner = 0;
-    for(int a = 1; a < 3; ++a) if(aStride[a] < aStride[inner]) inner = a;
-    const int middle = inner == 0 ? 1 : 0;              // of the other two, the one with the
-    const int outer = inner == 2 ? 1 : 2;               // smaller block stride runs faster
-    const uint64_t n = aValid[inner], nMiddle = aValid[middle], nOuter = aValid[outer];
-    const int64_t sIn = aStride[inner], sMid = aStride[middle], sOut = aStride[outer];
-    const uint64_t dIn = bufStride[inner], dMid = bufStride[middle], dOut = bufStride[outer];
-    if(sIn == 1 && middle == 0){
-        const uint64_t K = TransposeTile<T>::K;
-        const uint64_t nTiles = (nMiddle + K - 1)/K;
-        forBlockRows(nTiles*nOuter, blockElems*sizeof(T), [&](uint64_t r0, uint64_t r1){   // rows: (tile of X, outer)
-            for(uint64_t r = r0; r < r1; ++r){
-                const uint64_t m0 = (r % nTiles)*K, o = r / nTiles;
-                const uint64_t mEnd = std::min(m0 + K, nMiddle);
-                const T* s = origin + (int64_t)o*sOut;
-                T* d = buf + o*dOut;
-                uint64_t j = 0;
-                if(mEnd - m0 == K){
-                    for(; j + K <= n; j += K) TransposeTile<T>::copy(s + (int64_t)m0*sMid + j, sMid, d + m0 + j*dIn, dIn);
-                }
-                for(uint64_t m = m0; m < mEnd; ++m){             // what is left of the lines
-                    const T* sl = s + (int64_t)m*sMid;
-                    T* dl = d + m;
-                    for(uint64_t i = j; i < n; ++i) dl[i*dIn] = sl[i];
-                }
-            }
-        });
-        return;
-    }
-    forBlockRows(nMiddle*nOuter, blockElems*sizeof(T), [&](uint64_t r0, uint64_t r1){
-        for(uint64_t r = r0; r < r1; ++r){
-            const uint64_t m = r % nMiddle, o = r / nMiddle;
-            const T* s = origin + (int64_t)m*sMid + (int64_t)o*sOut;
-            T* d = buf + m*dMid + o*dOut;
-            if(sIn == 1){
-                for(uint64_t i = 0; i < n; ++i) d[i*dIn] = s[i];
-            } else {
-                for(uint64_t i = 0; i < n; ++i) d[i*dIn] = s[(int64_t)i*sIn];
-            }
-        }
-    });
 }
 
 // Fill one Imaris block-sized buffer from the read-block data: image voxel (gx, gy, gz) is
@@ -732,9 +597,10 @@ bool validDataType(DataType aType){
     return aType == DataType::UInt8 || aType == DataType::UInt16 || aType == DataType::Float32 || aType == DataType::UInt32;
 }
 
-// One output file through the ImarisWriter C interface. open, writeRegion and finish make the
-// file, under partialName(aOutputFile) until finish has checked it (aVerify) and renamed it; without
-// a successful finish the destructor stops the writer and removes the partial file.
+// One output file, through the direct engine (engine.h: uint8 and uint16, not on Windows) or else the
+// ImarisWriter C interface. open, writeRegion and finish make the file, under partialName(aOutputFile) until
+// finish has checked it (aVerify) and renamed it; without a successful finish the destructor stops the writer
+// and removes the partial file.
 class ImsWriter {
 public:
     ImsWriter(const Callbacks& aCallbacks, bool aVerify)
@@ -764,12 +630,15 @@ private:
     void fillOne(void* aBuffer, const void* aSrc, uint64_t aX, uint64_t aY, uint64_t aZ, uint64_t aX0, uint64_t aY0, uint64_t aZ0,
                  const int64_t aStride[3]);
     void copyOne(void* aBuffer, bpConverterTypesC_Index5D& aIndex);
+    Status writeWithEngine(int aC, int aT, const uint64_t aBlockBase[3], const uint64_t aBlockLimit[3],
+                           const void* aSrc, uint64_t aX0, uint64_t aY0, uint64_t aZ0, const int64_t aStride[3]);
     void writeMetadata();
     Status verifyWritten();
     static void onProgress(bpConverterTypesC_Float aProgress, bpConverterTypesC_UInt64 aTotalBytesWritten, void* aUserData);
 
     const Callbacks& mCallbacks;
     const bool mVerify;
+    std::unique_ptr<detail::Engine> mEngine;   // set: writes the file, and mConverter, mBuffer and mFill are not used
     bpImageConverterCPtr mConverter;
     DataType mDataType;
     bpConverterTypesC_Size5D mImageSize;
@@ -793,6 +662,8 @@ ImsWriter::~ImsWriter(){
     // Without a successful finish, destroying the writer stops it (third_party/imariswriter/README.md):
     // no histograms, metadata or thumbnail are written, and the incomplete file is removed below
     // (also a complete one that failed its check; one that could not be renamed is kept).
+    // The same with the engine: its destructor drops what is not written and joins its threads.
+    mEngine.reset();
     if(mConverter) bpImageConverterC_Destroy(mConverter);
     free(mBuffer);
     if(!mPartialFile.empty() && !mFinished && !mKeepPartial) removeOutput(mPartialFile);
@@ -820,6 +691,23 @@ Status ImsWriter::open(DataType aDataType, const bpConverterTypesC_Size5D& aImag
     mMetadata = aMetadata;
     mOutputFile = aOutputFile;
     mPartialFile = partialName(aOutputFile);
+
+    detail::EngineImage vImage;
+    vImage.type = aDataType;
+    vImage.size[0] = aImageSize.mValueX;
+    vImage.size[1] = aImageSize.mValueY;
+    vImage.size[2] = aImageSize.mValueZ;
+    vImage.channels = (int)aImageSize.mValueC;
+    vImage.timepoints = (int)aImageSize.mValueT;
+    for(int i = 0; i < 3; ++i) vImage.voxelSize[i] = aVoxelSize[i];
+    vImage.metadata = aMetadata;
+    if(detail::engineTakes(vImage)){
+        piwNoFilterPlugins();
+        Status vStatus;
+        mEngine = detail::openEngine(vImage, mPartialFile, omp_get_max_threads(), mCallbacks, vStatus);
+        if(vStatus.ok() && mEngine->buffered()) mWriteback.start(mPartialFile);
+        return vStatus;
+    }
 
     bpConverterTypesC_DataType vType = aDataType == DataType::UInt8 ? bpConverterTypesC_UInt8Type :
                                        aDataType == DataType::UInt16 ? bpConverterTypesC_UInt16Type :
@@ -920,6 +808,7 @@ Status ImsWriter::writeRegion(uint64_t aC, uint64_t aT, const uint64_t aBlockBas
         Clock::time_point start;
         ~AddTime(){ total += secondsSince(start); }
     } vAddTime = {mFeedSeconds, Clock::now()};
+    if(mEngine) return writeWithEngine((int)aC, (int)aT, aBlockBase, aBlockLimit, aSrc, aX0, aY0, aZ0, aStride);
     bpConverterTypesC_Index5D aBlockIndex = { 0, 0, 0, (unsigned int)aC, (unsigned int)aT };
     const uint64_t nX = aBlockLimit[0] - aBlockBase[0], nY = aBlockLimit[1] - aBlockBase[1], nZ = aBlockLimit[2] - aBlockBase[2];
     const uint64_t vTotal = nX*nY*nZ;
@@ -957,6 +846,28 @@ Status ImsWriter::writeRegion(uint64_t aC, uint64_t aT, const uint64_t aBlockBas
         }
     }
     return Status();
+}
+
+// writeRegion with the engine: the blocks only say which voxels the region holds and, one poll a block as with the
+// Imaris writer, how often a cancel is asked for.
+Status ImsWriter::writeWithEngine(int aC, int aT, const uint64_t aBlockBase[3], const uint64_t aBlockLimit[3],
+                                  const void* aSrc, uint64_t aX0, uint64_t aY0, uint64_t aZ0, const int64_t aStride[3]){
+    const uint64_t vBlock[3] = {mBlockSize.mValueX, mBlockSize.mValueY, mBlockSize.mValueZ};
+    const uint64_t vSize[3] = {mImageSize.mValueX, mImageSize.mValueY, mImageSize.mValueZ};
+    const uint64_t vOrigin[3] = {aX0, aY0, aZ0};
+    uint64_t vLo[3], vHi[3], vPolls = 1;
+    bool vEmpty = !aSrc;
+    int64_t vAt = 0;
+    for(int i = 0; i < 3; ++i){
+        vPolls *= aBlockLimit[i] - aBlockBase[i];
+        vLo[i] = aBlockBase[i]*vBlock[i];
+        vHi[i] = std::min(aBlockLimit[i]*vBlock[i], vSize[i]);
+        if(vLo[i] >= vHi[i]) vEmpty = true;
+        else vAt += (int64_t)(vLo[i] - vOrigin[i])*aStride[i];
+    }
+    if(vEmpty) return Status();   // outside the image: the engine pads its own chunks
+    const char* vSrc = (const char*)aSrc + vAt*(int64_t)dataTypeBytes(mDataType);
+    return mEngine->writeRegion(aC, aT, vLo, vHi, vSrc, aStride, vPolls, [this]{ return cancelled(mCallbacks); });
 }
 
 // The metadata resolved by imsmeta::resolveMetadata (src/imscore.h's writeImsMeta writes the
@@ -1048,10 +959,17 @@ Status ImsWriter::finish(){
     mFill.stop();
     // One line at the start of each step, so that a slow or stuck end shows where it is.
     say(mCallbacks, "Finishing the file\n");
-    writeMetadata();   // bpImageConverterC_Finish closes the file
-    Status vStatus = checkErrors();
+    Status vStatus;
+    if(mEngine){
+        vStatus = mEngine->finish(mVerify);   // closes the file
+    } else {
+        writeMetadata();   // bpImageConverterC_Finish closes the file
+        vStatus = checkErrors();
+    }
     mWriteback.stop();   // joined before the file is checked, renamed or removed
-    if(vStatus.ok()){
+    if(mEngine){
+        mEngine.reset();   // joins its threads and frees its buffers
+    } else if(vStatus.ok()){
         bpImageConverterC_Destroy(mConverter);   // joins the writer's threads; nothing is left to write
         mConverter = NULL;
         free(mBuffer);

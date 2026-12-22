@@ -10,7 +10,8 @@
 //      also with -C 64,64,64 (block processing) and with two timepoints, and once with SIGXFSZ at its
 //      default (as under a shell's ulimit -f): the executable ignores it itself.
 //   2. a limit one byte below the size of the complete file, single-threaded (then every run writes
-//      the same layout): the last write fails, which may be the flush when the file is closed.
+//      the same layout): the last write fails, which may be the flush when the file is closed; with the direct
+//      engine it is in the chunk indexes, behind the chunks. Also with ImarisWriter (PIW_ENGINE=iw).
 //   3. the output file name is taken by a directory, so the file cannot get its name.
 // After each of these, the output folder holds neither output.ims nor output.ims.partial (the file
 // is written under the second name and renamed only when complete).
@@ -260,6 +261,8 @@ static void expectWriteFailure(const std::string& what, const std::string& exe, 
     const std::string o = lower(r.output);
     check(o.find("error:") != std::string::npos && o.find("write") != std::string::npos,
           "no \"ERROR: ... write ...\" message in the output");
+    // HDF5 says so on exit when it could not close a file
+    check(r.output.find("infinite loop") == std::string::npos, "HDF5 kept the failed file open");
     if(fs::is_directory(out/"output.ims")) check(!fs::exists(out/"output.ims.partial"), "output.ims.partial was left");
     else expectNoOutput(out);
     std::printf("  exit %d after %.1f s\n%s", r.exitCode, r.seconds, tail(r.output).c_str());
@@ -314,11 +317,22 @@ int main(int argc, char** argv){
     expectWriteFailure("8 MB file-size limit, SIGXFSZ at its default", exe, one, work/"out_limit_sig", {}, kLimit, 0);
     gIgnoreXfsz = true;
 
-    // 2. limit one byte below the complete file; one thread, so that both runs write the same layout
-    const uintmax_t full = expectSuccess("no limit, one thread", exe, one, work/"out_full1", {}, 1, {&v0});
-    if(full > 1)
-        expectWriteFailure("file-size limit of the complete size - 1, one thread", exe, one, work/"out_short",
-                           {}, (rlim_t)(full - 1), 1);
+    // 2. limit one byte below the complete file; one thread, so that ImarisWriter writes the same layout twice
+    {
+        const char* set = std::getenv("PIW_ENGINE");
+        const std::string engine = set ? set : "";
+        const uintmax_t direct = expectSuccess("no limit, one thread", exe, one, work/"out_full1", {}, 1, {&v0});
+        if(direct > 1)
+            expectWriteFailure("file-size limit of the complete size - 1, one thread", exe, one, work/"out_short",
+                               {}, (rlim_t)(direct - 1), 1);
+        setenv("PIW_ENGINE", "iw", 1);
+        const uintmax_t full = expectSuccess("no limit, one thread, ImarisWriter", exe, one, work/"out_full1_iw", {}, 1, {&v0});
+        if(full > 1)
+            expectWriteFailure("file-size limit of the complete size - 1, one thread, ImarisWriter", exe, one, work/"out_short_iw",
+                               {}, (rlim_t)(full - 1), 1);
+        if(set) setenv("PIW_ENGINE", engine.c_str(), 1);
+        else unsetenv("PIW_ENGINE");
+    }
 
     // 3. the output file name is taken by a directory
     {

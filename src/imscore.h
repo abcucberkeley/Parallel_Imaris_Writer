@@ -109,15 +109,24 @@ inline void unshuffleN(const uint8_t* s,size_t n,size_t eb,uint8_t* d){
     const size_t q=n/4; for(size_t i=0;i<q;i++){ d[4*i]=s[i]; d[4*i+1]=s[q+i]; d[4*i+2]=s[2*q+i]; d[4*i+3]=s[3*q+i]; } }
 inline void wbe(uint8_t* d,uint64_t v,int nb){ for(int i=0;i<nb;i++) d[nb-1-i]=(uint8_t)((v>>(8*i))&0xff); }
 inline uint64_t rbe(const uint8_t* d,int nb){ uint64_t v=0; for(int i=0;i<nb;i++)v=(v<<8)|d[i]; return v; }
-// The LZ4 stage of encodeChunk: nb already shuffled bytes. false if LZ4 failed (or nb is beyond what one LZ4
-// block takes).
+// One chunk as the LZ4 filter stores it: the raw size (8 bytes, big-endian), the size of a block (4; one block holds
+// the chunk), the block's compressed size (4), the block. nb already shuffled bytes to out, which has room for cap
+// bytes (at least CHUNK_HEADER + LZ4_compressBound(nb)); returns the bytes written, 0 if LZ4 failed (or nb is beyond
+// what one LZ4 block takes).
+const size_t CHUNK_HEADER=16;
+inline size_t encodeChunkTo(const uint8_t* sh,size_t nb,uint8_t* out,size_t cap){
+    if(nb>(size_t)LZ4_MAX_INPUT_SIZE) return 0;
+    const int c=LZ4_compress_default((const char*)sh,(char*)out+CHUNK_HEADER,(int)nb,(int)(cap-CHUNK_HEADER));
+    if(c<=0) return 0;
+    wbe(out,nb,8); wbe(out+8,nb,4); wbe(out+12,(uint64_t)c,4);
+    return CHUNK_HEADER+(size_t)c;
+}
+// The LZ4 stage of encodeChunk, into a vector; false if LZ4 failed.
 inline bool encodeChunkShuffled(const uint8_t* sh,size_t nb,std::vector<uint8_t>& out){
     if(nb>(size_t)LZ4_MAX_INPUT_SIZE){ out.clear(); return false; }
-    int bd=LZ4_compressBound((int)nb); out.resize(16+bd);
-    int c=LZ4_compress_default((const char*)sh,(char*)out.data()+16,(int)nb,bd);
-    if(c<=0&&nb>0){ out.clear(); return false; }
-    wbe(out.data(),nb,8); wbe(out.data()+8,nb,4); wbe(out.data()+12,(uint64_t)c,4); out.resize(16+c);
-    return true;
+    out.resize(CHUNK_HEADER+(size_t)LZ4_compressBound((int)nb));
+    out.resize(encodeChunkTo(sh,nb,out.data(),out.size()));
+    return !out.empty();
 }
 // nb voxel bytes, shuffle width eb; false if LZ4 failed (or nb is beyond what one LZ4 block takes)
 inline bool encodeChunk(const uint8_t* vox,size_t nb,std::vector<uint8_t>& out,size_t eb=2){
