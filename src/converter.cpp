@@ -605,7 +605,7 @@ class ImsWriter {
 public:
     ImsWriter(const Callbacks& aCallbacks, bool aVerify)
         : mCallbacks(aCallbacks), mVerify(aVerify), mConverter(NULL), mDataType(DataType::UInt16), mBuffer(NULL),
-          mBlockBytes(0), mBatch(1), mFinished(false), mKeepPartial(false), mFeedSeconds(0), mFinishSeconds(0), mVerifySeconds(0) {}
+          mBlockBytes(0), mBatch(1), mByEngine(false), mFinished(false), mKeepPartial(false), mFeedSeconds(0), mFinishSeconds(0), mVerifySeconds(0) {}
     ~ImsWriter();
 
     Status open(DataType aDataType, const bpConverterTypesC_Size5D& aImageSize, const bpConverterTypesC_Size5D& aBlockSize,
@@ -638,6 +638,7 @@ private:
 
     const Callbacks& mCallbacks;
     const bool mVerify;
+    detail::OwnFile mOwn;                      // the partial file, when the engine writes it
     std::unique_ptr<detail::Engine> mEngine;   // set: writes the file, and mConverter, mBuffer and mFill are not used
     bpImageConverterCPtr mConverter;
     DataType mDataType;
@@ -650,6 +651,7 @@ private:
     uint64_t mBlockBytes;
     uint64_t mBatch;        // blocks filled at a time: 1 for blocks of 8 MiB or more
     FillPool mFill;         // started at the first batch, stopped by finish and the destructor
+    bool mByEngine;         // mOwn is the partial file, or could not be created
     bool mFinished;
     bool mKeepPartial;   // complete but not renamed (the output's name is taken, e.g. open elsewhere): kept
     double mFeedSeconds, mFinishSeconds, mVerifySeconds;
@@ -666,7 +668,10 @@ ImsWriter::~ImsWriter(){
     mEngine.reset();
     if(mConverter) bpImageConverterC_Destroy(mConverter);
     free(mBuffer);
-    if(!mPartialFile.empty() && !mFinished && !mKeepPartial) removeOutput(mPartialFile);
+    if(!mPartialFile.empty() && !mFinished && !mKeepPartial){
+        if(mByEngine) mOwn.remove();   // not a file another conversion has under this name
+        else removeOutput(mPartialFile);
+    }
 }
 
 void ImsWriter::onProgress(bpConverterTypesC_Float aProgress, bpConverterTypesC_UInt64 aTotalBytesWritten, void* aUserData){
@@ -703,8 +708,10 @@ Status ImsWriter::open(DataType aDataType, const bpConverterTypesC_Size5D& aImag
     vImage.metadata = aMetadata;
     if(detail::engineTakes(vImage)){
         piwNoFilterPlugins();
-        Status vStatus;
-        mEngine = detail::openEngine(vImage, mPartialFile, omp_get_max_threads(), mCallbacks, vStatus);
+        mByEngine = true;
+        Status vStatus = mOwn.create(mPartialFile);
+        if(!vStatus.ok()) return vStatus;
+        mEngine = detail::openEngine(vImage, mOwn, mPartialFile, omp_get_max_threads(), mCallbacks, vStatus);
         if(vStatus.ok() && mEngine->buffered()) mWriteback.start(mPartialFile);
         return vStatus;
     }
@@ -982,6 +989,10 @@ Status ImsWriter::finish(){
         const Clock::time_point vCheck = Clock::now();
         vStatus = verifyWritten();
         mVerifySeconds = secondsSince(vCheck);
+        if(!vStatus.ok()) return vStatus;
+    }
+    if(mByEngine){
+        vStatus = mOwn.check();
         if(!vStatus.ok()) return vStatus;
     }
     say(mCallbacks, "Renaming to %s\n", mOutputFile.c_str());

@@ -101,12 +101,15 @@ int preadAll(int fd,void* buf,size_t n,uint64_t off){   // 0, or an errno (EIO f
 }
 bool exists(const std::string& p){ struct stat st; return stat(p.c_str(),&st)==0; }
 struct FdGuard { int fd; explicit FdGuard(int f):fd(f){} ~FdGuard(){ if(fd>=0) close(fd); } FdGuard(const FdGuard&)=delete; FdGuard& operator=(const FdGuard&)=delete; };
-// Runs fn(worker) on n threads (the caller's thread is worker 0); exceptions become a message.
+// Runs fn(worker) on n threads (the caller's thread is worker 0); exceptions, and a thread that cannot start, become a
+// message.
 template<class Fn> std::string runThreads(int n,Fn fn){
     std::mutex mu; std::string err;
     auto body=[&](int w){ try{ fn(w); }catch(const std::exception& e){ std::lock_guard<std::mutex> g(mu); if(err.empty()) err=e.what(); } };
     std::vector<std::thread> th;
-    for(int w=1;w<n;w++) th.push_back(std::thread(body,w));
+    // reserved first: a push_back that throws would destroy a running thread, which ends the program
+    try{ th.reserve((size_t)std::max(n,1)); for(int w=1;w<n;w++) th.push_back(std::thread(body,w)); }
+    catch(const std::exception& e){ std::lock_guard<std::mutex> g(mu); if(err.empty()) err=e.what(); }
     body(0);
     for(size_t i=0;i<th.size();i++) th[i].join();
     return err;
@@ -807,17 +810,19 @@ Status detail::buildFile(const FileSpec& s,MonoVfd& vfd,const std::vector<std::v
     const double ti=seconds(); std::string e;
     hid_t fapl=mono_vfd_fapl(vfd,&e);
     if(fapl<0) return Status(Code::WriteFailed,e);
-    hid_t f=H5Fcreate(s.partial.c_str(),H5F_ACC_TRUNC,H5P_DEFAULT,fapl); H5Pclose(fapl);
+    // Closed on every way out: a file left open by an exception would be written at the process's exit, through vfd,
+    // which is gone by then.
+    H5Handle f(H5Fcreate(s.partial.c_str(),H5F_ACC_TRUNC,H5P_DEFAULT,fapl),H5Fclose); H5Pclose(fapl);
     std::string why; mono_vfd_ok(vfd,&why);
     if(f<0) return Status(Code::WriteFailed,"cannot build the HDF5 structure in "+s.partial+(why.empty()?std::string(" (HDF5 error above)"):": "+why));
-    hid_t lcpl=H5Pcreate(H5P_LINK_CREATE); H5Pset_create_intermediate_group(lcpl,1);
+    H5Handle lcpl(H5Pcreate(H5P_LINK_CREATE),H5Pclose); H5Pset_create_intermediate_group(lcpl,1);
     std::vector<int> chs,tps; for(int c=0;c<s.nC;c++) chs.push_back(c); for(int t=0;t<s.nT;t++) tps.push_back(t);
     imscore::Status ws=imscore::writeImsRoot(f,lcpl);
     Status bs=ws.ok()?Status():Status(Code::WriteFailed,ws.message);
     std::vector<uint64_t> bins;
     for(int t=0;bs.ok()&&t<s.nT;t++) for(int c=0;bs.ok()&&c<s.nC;c++) for(size_t r=0;bs.ok()&&r<s.geo.size();r++){
         const std::string gp="DataSet/ResolutionLevel "+u64s(r)+"/TimePoint "+std::to_string(t)+"/Channel "+std::to_string(c);
-        hid_t g=H5Gcreate2(f,gp.c_str(),lcpl,H5P_DEFAULT,H5P_DEFAULT);
+        H5Handle g(H5Gcreate2(f,gp.c_str(),lcpl,H5P_DEFAULT,H5P_DEFAULT),H5Gclose);
         if(g<0){ bs=Status(Code::WriteFailed,"cannot create "+gp+" (HDF5 error above)"); break; }
         bool ok=imscore::setStrAttr(g,"ImageSizeX",u64s(s.geo[r].size[0]))&&imscore::setStrAttr(g,"ImageSizeY",u64s(s.geo[r].size[1]))&&imscore::setStrAttr(g,"ImageSizeZ",u64s(s.geo[r].size[2]));
         if(ok){ Status ds=s.data(t*s.nC+c,r,g,vfd); if(!ds.ok()) bs=Status(ds.code,gp+": "+ds.message); }
@@ -825,15 +830,14 @@ Status detail::buildFile(const FileSpec& s,MonoVfd& vfd,const std::vector<std::v
         else if(bs.ok()&&ok){ Status hs=s.hist((int)r,t,c,bins);
             if(!hs.ok()) bs=hs; else ok=imscore::writeHistogramFromBins(g,bins,s.geo[r].dtype==MONO_U8); }
         if(bs.ok()&&!ok) bs=Status(Code::WriteFailed,"cannot write "+gp+" (HDF5 error above)");
-        H5Gclose(g);
     }
     std::vector<imscore::ChannelDisplay> display;
     auto colorHist=[&](int r,int c,int t,std::vector<uint64_t>& b)->imscore::Status{
         Status hs=s.hist(r,t,c,b); return hs.ok()?imscore::Status():imscore::Status::fail(hs.message); };
     if(bs.ok()){ ws=imscore::writeImsDataSetInfo(f,s.im,lcpl,chs,tps,colorHist,&display,s.colorRange?&s.colorRange:NULL); if(!ws.ok()) bs=Status(Code::WriteFailed,ws.message); }
     if(bs.ok()) bs=writeThumbnail(f,s.geo,s.im,thumbVol,display);
-    H5Pclose(lcpl);
-    if(H5Fclose(f)<0&&bs.ok()) bs=Status(Code::WriteFailed,"cannot close "+s.partial+" (HDF5 error above)");
+    lcpl.close();
+    if(!f.close()&&bs.ok()) bs=Status(Code::WriteFailed,"cannot close "+s.partial+" (HDF5 error above)");
     if(bs.ok()&&!mono_vfd_ok(vfd,&why)) bs=Status(Code::WriteFailed,"the placement driver refused a write: "+why);
     const MonoVfdStats& st=mono_vfd_stats(vfd);
     if(bs.ok()&&(st.armed!=s.armedWant||st.placed!=s.armedWant||st.discarded!=s.armedWant))
@@ -847,18 +851,17 @@ Status detail::checkFile(const FileSpec& s,const MonoVfd& vfd,MonoFinishResult& 
     std::unique_lock<std::mutex> lock(detail::libraryMutex(),std::defer_lock); if(library==Library::Take) lock.lock();
     const double tc=seconds();
     hid_t fapl=H5Pcreate(H5P_FILE_ACCESS); H5Pset_file_locking(fapl,false,true);
-    hid_t f=H5Fopen(s.partial.c_str(),H5F_ACC_RDONLY,fapl); H5Pclose(fapl);
+    H5Handle f(H5Fopen(s.partial.c_str(),H5F_ACC_RDONLY,fapl),H5Fclose); H5Pclose(fapl);
     if(f<0) return Status(Code::ReadFailed,"the finished "+s.partial+" does not open with the stock HDF5 driver (HDF5 error above)");
     Status cs;
     for(int t=0;cs.ok()&&t<s.nT;t++) for(int c=0;cs.ok()&&c<s.nC;c++) for(size_t r=0;cs.ok()&&r<s.geo.size();r++){
         const std::string dp="DataSet/ResolutionLevel "+u64s(r)+"/TimePoint "+std::to_string(t)+"/Channel "+std::to_string(c)+"/Data";
-        hid_t d=H5Dopen2(f,dp.c_str(),H5P_DEFAULT); uint64_t bad=0; std::string ve; size_t n=0; MonoChunkAt at;
+        H5Handle d(H5Dopen2(f,dp.c_str(),H5P_DEFAULT),H5Dclose); uint64_t bad=0; std::string ve; size_t n=0; MonoChunkAt at;
         s.chunks(t*s.nC+c,r,n,at);
         if(d<0) cs=Status(Code::ReadFailed,"cannot open "+dp+" in the finished file");
         else if(!mono_verify_dataset(d,mono_idx_geom(s.geo[r]),n,at,&bad,&ve)) cs=Status(Code::ReadFailed,dp+" in the finished file: "+ve);
-        if(d>=0){ H5Dclose(d); }
     }
-    if(H5Fclose(f)<0&&cs.ok()) cs=Status(Code::ReadFailed,"cannot close "+s.partial);
+    if(!f.close()&&cs.ok()) cs=Status(Code::ReadFailed,"cannot close "+s.partial);
     if(!cs.ok()) return cs;
     struct stat st;
     if(stat(s.partial.c_str(),&st)!=0||(uint64_t)st.st_size!=mono_vfd_stats(vfd).eoa)

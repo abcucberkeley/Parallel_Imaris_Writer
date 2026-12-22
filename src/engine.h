@@ -54,10 +54,32 @@ public:
     virtual bool buffered() const = 0;
 };
 
+// The file under its temporary name while a conversion writes it. It is new, never one that another conversion may
+// have open, and stays this conversion's until the rename: a descriptor and a shared lock (flock) are held, and the
+// lock tells the next conversion to the same output that this one runs. Where the file system has no locks, check
+// finds out that another one took the name. (A shared lock: HDF5 takes one too when it reads a file.)
+class OwnFile {
+public:
+    OwnFile() : mFd(-1) {}
+    ~OwnFile();   // gives up the lock and the descriptor; the file stays
+    // Replaces what a killed conversion left under the name; fails when a running one has it.
+    Status create(const std::string& file);
+    int descriptor() const { return mFd; }
+    Status check() const;      // whether the name still is this file
+    void remove() noexcept;    // the file, if the name still is this file
+private:
+    OwnFile(const OwnFile&);
+    OwnFile& operator=(const OwnFile&);
+    bool ours(int& error) const noexcept;
+    std::string mFile;
+    int mFd;
+};
+
 // For tests/enginetest.cpp alone, which sets it between conversions: 0 is the engine's own choice.
 struct EngineProbe {
     uint64_t structureBytes = 0;            // the room in front of the chunks (a multiple of 4096)
     int workers = 0;                        // the threads that make chunks, whatever the call's threads and the CPUs
+    bool noLocks = false;                   // as on a file system without locks
     std::atomic<size_t> waiting{0};         // compressed chunks that wait for their turn: now,
     std::atomic<size_t> mostWaiting{0};     // and at most since the file was opened
 };
@@ -66,9 +88,9 @@ EngineProbe& engineProbe();
 // Whether the engine writes this image: uint8 and uint16, not on Windows, and not with PIW_ENGINE=iw (tests).
 bool engineTakes(const EngineImage& image);
 
-// Creates file (replacing one of that name). threads: the thread count of the call (OMP_NUM_THREADS). callbacks:
-// its progress is called on the writer threads, one call at a time. NULL with status set when the file cannot be made.
-std::unique_ptr<Engine> openEngine(const EngineImage& image, const std::string& file, int threads,
+// file: created, and open longer than the engine. name: its name. threads: the thread count of the call (OMP_NUM_THREADS). callbacks:
+// its progress is called on the writer threads, one call at a time. NULL with status set on an error.
+std::unique_ptr<Engine> openEngine(const EngineImage& image, const OwnFile& file, const std::string& name, int threads,
                                    const Callbacks& callbacks, Status& status);
 
 }  // namespace detail

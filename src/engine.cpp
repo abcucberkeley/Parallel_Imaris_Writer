@@ -17,10 +17,15 @@
 #ifdef _WIN32
 namespace piw { namespace detail {
 bool engineTakes(const EngineImage&){ return false; }
-std::unique_ptr<Engine> openEngine(const EngineImage&, const std::string&, int, const Callbacks&, Status& status){
+std::unique_ptr<Engine> openEngine(const EngineImage&, const OwnFile&, const std::string&, int, const Callbacks&, Status& status){
     status = Status(Code::Unsupported, "The direct engine is not supported on this platform.");
     return std::unique_ptr<Engine>();
 }
+OwnFile::~OwnFile(){}
+Status OwnFile::create(const std::string&){ return Status(Code::Unsupported, "The direct engine is not supported on this platform."); }
+Status OwnFile::check() const { return Status(); }
+void OwnFile::remove() noexcept {}
+bool OwnFile::ours(int&) const noexcept { return false; }
 } }
 #else
 
@@ -51,6 +56,7 @@ std::unique_ptr<Engine> openEngine(const EngineImage&, const std::string&, int, 
 #include <vector>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #if defined(__linux__)
@@ -191,19 +197,22 @@ public:
         : mCallbacks(callbacks), mFd(-1), mDirect(false), mRefuse(false), mCapacity(0), mMaxBuffers(0), mWriters(0), mIdle(0),
           mStop(false), mFailed(false), mTotalChunks(0), mWrittenChunks(0), mWrittenBytes(0) {}
     ~SegmentWriter(){
-        fail(Status(Code::Cancelled, "The file was not finished."));   // what still waits is dropped
+        Status status;
+        status.code = Code::Cancelled;   // no text, which could need memory that is not there
+        fail(std::move(status));         // what still waits is dropped
         join();
         if(mFd >= 0) ::close(mFd);
         for(uint8_t* p : mBuffers) free(p);
     }
 
     // holders: segments that are open at once, one a level. largest: the largest chunk's bytes, compressed at worst.
-    Status open(const std::string& file, int holders, size_t largest, uint64_t totalChunks){
+    // The file stays open after close: its owner holds it.
+    Status open(const OwnFile& own, const std::string& file, int holders, size_t largest, uint64_t totalChunks){
         mFile = file;
         mTotalChunks = totalChunks;
         mCapacity = (kSegmentBytes + largest + kPage - 1)/kPage*kPage;
-        mFd = ::open(file.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
-        if(mFd < 0) return Status(Code::WriteFailed, "Could not create " + file + ": " + strerror(errno));
+        mFd = fcntl(own.descriptor(), F_DUPFD_CLOEXEC, 0);
+        if(mFd < 0) return Status(Code::WriteFailed, "Could not open " + file + ": " + strerror(errno));
         // Tests only: buffered = as on a local disk; direct = as on network storage; einval = that, with the first
         // write refused as some file systems do that accept the flag.
         const char* io = getenv("PIW_ENGINE_IO");
@@ -284,7 +293,7 @@ public:
         }
         work(true);   // no thread to be had: written here
     }
-    // Writes what is queued, joins the threads and closes the file.
+    // Writes what is queued, joins the threads and closes its descriptor.
     Status close(){
         join();
         const int fd = mFd;
@@ -436,7 +445,7 @@ uint64_t structureBytes(const EngineImage& image){
 template<class T>
 class DirectEngine : public Engine {
 public:
-    DirectEngine(const EngineImage& image, const std::string& file, int threads, const Callbacks& callbacks);
+    DirectEngine(const EngineImage& image, const OwnFile& own, const std::string& file, int threads, const Callbacks& callbacks);
     ~DirectEngine();
     Status open();
     Status writeRegion(int channel, int timepoint, const uint64_t lo[3], const uint64_t hi[3], const void* src,
@@ -508,6 +517,7 @@ private:
 
     const EngineImage mImage;
     const uint64_t mRawBegin;            // where the chunks begin: before them the file's structure
+    const OwnFile& mOwn;
     const std::string mFile;
     const int mThreads;                  // of the call
     int mWorkers;
@@ -540,8 +550,8 @@ private:
 };
 
 template<class T>
-DirectEngine<T>::DirectEngine(const EngineImage& image, const std::string& file, int threads, const Callbacks& callbacks)
-    : mImage(image), mRawBegin(structureBytes(image)), mFile(file), mThreads(std::max(1, threads)), mLevels(layout(image)), mVolumeChunks(0), mLargest(0),
+DirectEngine<T>::DirectEngine(const EngineImage& image, const OwnFile& own, const std::string& file, int threads, const Callbacks& callbacks)
+    : mImage(image), mRawBegin(structureBytes(image)), mOwn(own), mFile(file), mThreads(std::max(1, threads)), mLevels(layout(image)), mVolumeChunks(0), mLargest(0),
       mEnd(mRawBegin), mNumbers(0), mNextNumber(0), mMaxWaiting(0), mCopying(0), mPackedBytes(0), mWriter(callbacks) {
     // ImarisWriter, told to use N threads, runs N that compress, up to N that read ahead, and three that feed, copy and
     // write: about 2N busy ones when N is small. The same number here, but never more than there are CPUs.
@@ -591,7 +601,7 @@ DirectEngine<T>::~DirectEngine(){
 
 template<class T>
 Status DirectEngine<T>::open(){
-    return mWriter.open(mFile, (int)mLevels.size(), mPackedBytes,
+    return mWriter.open(mOwn, mFile, (int)mLevels.size(), mPackedBytes,
                         mVolumeChunks*mWritten.size());
 }
 
@@ -1117,6 +1127,7 @@ Status DirectEngine<T>::finish(bool check){
     };
     MonoVfd vfd(mEnd);
     vfd.rawBegin = mRawBegin;
+    vfd.owned = mOwn.descriptor();
     vfd.packFront = true;
     vfd.sync = false;   // ImarisWriter leaves the file to the page cache too
     MonoFinishResult result;
@@ -1124,6 +1135,10 @@ Status DirectEngine<T>::finish(bool check){
         imscore::H5Quiet quiet;   // an error is told by the Status, not by HDF5 on stderr
         status = buildFile(spec, vfd, mThumb, result, Library::Held);
         if(status.ok() && check) status = checkFile(spec, vfd, result, Library::Held);
+    }
+    if(!status.ok()){
+        const Status own = mOwn.check();
+        if(!own.ok()) return own;
     }
     std::string why;
     if(!status.ok() && !mono_vfd_ok(vfd, &why)) return Status(Code::WriteFailed, "Could not write to " + mFile + ": " + why);
@@ -1134,14 +1149,89 @@ Status DirectEngine<T>::finish(bool check){
 }
 
 template<class T>
-std::unique_ptr<Engine> make(const EngineImage& image, const std::string& file, int threads, const Callbacks& callbacks, Status& status){
-    std::unique_ptr<DirectEngine<T> > engine(new DirectEngine<T>(image, file, threads, callbacks));
+std::unique_ptr<Engine> make(const EngineImage& image, const OwnFile& own, const std::string& file, int threads, const Callbacks& callbacks, Status& status){
+    std::unique_ptr<DirectEngine<T> > engine(new DirectEngine<T>(image, own, file, threads, callbacks));
     status = engine->open();
     if(!status.ok()) engine.reset();
     return std::unique_ptr<Engine>(engine.release());
 }
 
 }  // namespace
+
+OwnFile::~OwnFile(){
+    if(mFd < 0) return;
+    flock(mFd, LOCK_UN);   // a child of fork may still have the descriptor
+    ::close(mFd);
+}
+
+namespace {
+// Whether another program has the file locked against kind (LOCK_SH, LOCK_EX); if not, it is locked now, where the
+// file system can (else the conversion goes on without: ENOLCK, ENOSYS, EOPNOTSUPP ...).
+bool lockedByOther(int fd, int kind){
+    if(engineProbe().noLocks) return false;
+    int result;
+    do result = flock(fd, kind | LOCK_NB); while(result != 0 && errno == EINTR);
+    return result != 0 && errno == EWOULDBLOCK;
+}
+bool sameFile(int a, int b){
+    struct stat x, y;
+    return fstat(a, &x) == 0 && fstat(b, &y) == 0 && x.st_dev == y.st_dev && x.st_ino == y.st_ino;
+}
+}  // namespace
+
+Status OwnFile::create(const std::string& file){
+    const auto failed = [&file](const std::string& why){ return Status(Code::WriteFailed, "Could not create " + file + ": " + why); };
+    const std::string running = "another conversion is writing it (if none is running, delete it).";
+    mFile = file;
+    const int old = ::open(file.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    if(old < 0 && errno != ENOENT) return failed(strerror(errno));
+    if(old >= 0){
+        // locked while it is removed: its owner would hold a lock, and of several that find it one goes on
+        const bool busy = lockedByOther(old, LOCK_EX);
+        int error = 0;
+        if(!busy){
+            const int now = ::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+            if(now >= 0){
+                if(sameFile(old, now) && unlink(file.c_str()) != 0 && errno != ENOENT) error = errno;
+                ::close(now);   // another file: O_EXCL finds it
+            }
+            flock(old, LOCK_UN);
+        }
+        ::close(old);
+        if(busy) return failed(running);
+        if(error) return failed(strerror(error));
+    }
+    mFd = ::open(file.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if(mFd < 0) return failed(errno == EEXIST ? running : strerror(errno));
+    // Another one may have found the new file before this lock, and be removing it.
+    int error = 0;
+    if(!lockedByOther(mFd, LOCK_SH) && ours(error)) return Status();
+    ::close(mFd);
+    mFd = -1;
+    return failed(error && error != ENOENT ? strerror(error) : running);
+}
+
+bool OwnFile::ours(int& error) const noexcept {
+    // opened, not only asked for: a network file system answers a stat from its cache
+    const int fd = ::open(mFile.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    error = fd < 0 ? errno : 0;
+    if(fd < 0) return false;
+    const bool same = sameFile(mFd, fd);
+    ::close(fd);
+    return same;
+}
+
+Status OwnFile::check() const {
+    int error = 0;
+    if(ours(error)) return Status();
+    return Status(Code::WriteFailed, "Could not finish " + mFile + ": " +
+                  (error ? std::string("it cannot be opened any more: ") + strerror(error) : std::string("another program has replaced it")) + ".");
+}
+
+void OwnFile::remove() noexcept {
+    int error = 0;
+    if(mFd >= 0 && ours(error)) unlink(mFile.c_str());
+}
 
 EngineProbe& engineProbe(){
     static EngineProbe probe;
@@ -1158,9 +1248,9 @@ bool engineTakes(const EngineImage& image){
     return true;
 }
 
-std::unique_ptr<Engine> openEngine(const EngineImage& image, const std::string& file, int threads, const Callbacks& callbacks, Status& status){
-    if(image.type == DataType::UInt8) return make<uint8_t>(image, file, threads, callbacks, status);
-    return make<uint16_t>(image, file, threads, callbacks, status);
+std::unique_ptr<Engine> openEngine(const EngineImage& image, const OwnFile& own, const std::string& file, int threads, const Callbacks& callbacks, Status& status){
+    if(image.type == DataType::UInt8) return make<uint8_t>(image, own, file, threads, callbacks, status);
+    return make<uint16_t>(image, own, file, threads, callbacks, status);
 }
 
 }  // namespace detail

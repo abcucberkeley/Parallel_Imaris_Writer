@@ -13,12 +13,17 @@
 //   - the chunks' hand-over in order, with a thread that is held up in one chunk (a source page that faults) while the
 //     others go on: no more chunks wait than may, the file is the same, and a failed write, a cancel and a failed
 //     allocation while chunks wait end the call; and every allocation of the engine's threads failing once;
+//   - the partial file: of two conversions to one output at the same time (the second in a process of its own) the
+//     first goes on and the second is refused; where there are no locks the one that lost its file says so and leaves
+//     the other's alone; a partial file that is deleted or replaced during the run is an error too, never a file under
+//     the final name; one that a killed conversion left is replaced;
 //   - the ways of writing (PIW_ENGINE_IO: through the page cache, past it, and with the first direct write refused)
 //     give equal files; a cancel at any poll and a failed write in each end at once, with no file and no thread left.
 // PIW_ENGINETEST_LONG=1 runs the long matrix (several times the time): uint8 through every image too, larger Zarr
 // inputs, more thread counts, more chunks held up, more failed allocations.
 // Reports "skipped" (exit status 77) on Windows, where the engine is not built.
 //   usage: engineTest <path-to-parallelimariswriter (not used)> [workdir]
+//          engineTest --write <file> <seed> [<poll to be killed at>]   (the tests' second process)
 #include <cstdio>
 #ifdef _WIN32
 int main(){ std::printf("the direct engine is not built on Windows: skipped\n"); return 77; }
@@ -32,6 +37,7 @@ int main(){ std::printf("the direct engine is not built on Windows: skipped\n");
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <new>
 #include <random>
 #include <string>
@@ -40,9 +46,11 @@ int main(){ std::printf("the direct engine is not built on Windows: skipped\n");
 #include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 
 #include "engine.h"
 #include "enginekernels.h"
@@ -808,12 +816,22 @@ static void handOverTests(const fs::path& work){
     munmap(v, bytes);
 }
 
-// Every allocation of the engine's and the writers' threads (not the calling one's, but where it does their work)
+// Every allocation of the engine's, the writers' and the calling thread, from the volume's first block to the end,
 // fails once: an error, no file, no thread left; under AddressSanitizer, no leak.
-static int mainIsDone(void* user){   // the last poll of the volume follows all its chunks
+static int volumeBegins(void* user){   // from here on the calling thread's allocations fail too, to the end of the call
     Watch* w = (Watch*)user;
-    tMayFail = ++w->polls > 1 && w->polls < w->cancelAt;
+    if(++w->polls > 1) tMayFail = true;
     return 0;
+}
+static int volumeEnds(void* user){   // the last poll follows all the volume's chunks: w->cancelAt polls in all
+    Watch* w = (Watch*)user;
+    if(++w->polls == w->cancelAt){ tMayFail = true; gFailAllocation = gFailAfter.load(); }
+    return 0;
+}
+static ssize_t openHandles(){ return H5Fget_obj_count((hid_t)H5F_OBJ_ALL, H5F_OBJ_ALL); }
+// bad_alloc by name, or, where it came in a callback of HDF5, which must not throw, the check that cannot read the file.
+static bool outOfMemory(const piw::Status& s){
+    return s.message.find("bad_alloc") != std::string::npos || s.message.find("The written file is not complete: ") == 0;
 }
 static void allocationTests(const fs::path& work){
     std::printf("[failed allocations]\n");
@@ -826,9 +844,8 @@ static void allocationTests(const fs::path& work){
         int failed = 0, survived = 0;
         for(long n = 1; survived < 3 && n < 5000; n += 1 + n/(gLong ? 40 : 10)){
             Watch w;
-            w.cancelAt = 1 + 8*7*2;   // the polls: one before the volume, one a block
             piw::Callbacks cb = callbacksFor(w);
-            cb.cancel = mainIsDone;
+            cb.cancel = volumeBegins;
             tMayFail = false;
             gFailAllocation = n;
             const piw::Status s = writeSame<uint16_t>(out.string(), d, 1, 1, {{64, 64, 64}}, v.data(), cb);
@@ -837,18 +854,153 @@ static void allocationTests(const fs::path& work){
             tMayFail = true;
             if(s.ok()) ++survived; else { ++failed; survived = 0; }
             // one the standard library or the engine can do without (a thread's) may pass unseen
-            check(s.ok() || (threw && s.code == piw::Code::Internal && s.message.find("bad_alloc") != std::string::npos && !fs::exists(out) &&
+            check(s.ok() || (threw && outOfMemory(s) && !fs::exists(out) &&
                              !fs::exists(partial) && noThreadLeft()), mode + ", allocation " + std::to_string(n) + ": " + s.message);
             fs::remove(out);
         }
         std::printf("  %s: %d conversions ended by a failed allocation\n", mode.c_str(), failed);
         check(failed > 20, mode + ": too few failed allocations");
     }
-    piw::detail::engineProbe().workers = 0;
     unsetenv("PIW_ENGINE_IO");
+    // the end by itself: the structure, the check, the rename. Nothing stays open in HDF5, which would write to the
+    // file again at the exit.
+    // Enough chunks for an index of two levels, which the check reads ahead with threads of its own.
+    const Dims empty = {{1024, 1024, 40}};
+    const std::vector<uint16_t> zeros((size_t)(empty[0]*empty[1]*empty[2]));
+    Watch dry;   // how many polls the volume has: gFailAfter is 0, so that nothing fails
+    piw::Callbacks count = callbacksFor(dry);
+    count.cancel = volumeEnds;
+    const piw::Status whole = writeSame<uint16_t>(out.string(), empty, 1, 1, {{1024, 1024, 40}}, zeros.data(), count);
+    check(whole.ok() && dry.polls > 1, "the empty image: " + whole.message);
+    fs::remove(out);
+    const ssize_t before = openHandles();
+    int failed = 0, survived = 0;
+    bool closed = true;
+    for(long n = 1; survived < 3 && n < 20000; n += gLong ? 1 : 1 + n/50){
+        Watch w;
+        w.cancelAt = dry.polls;
+        piw::Callbacks cb = callbacksFor(w);
+        cb.cancel = volumeEnds;
+        tMayFail = false;
+        gFailAfter = n;
+        const piw::Status s = writeSame<uint16_t>(out.string(), empty, 1, 1, {{1024, 1024, 40}}, zeros.data(), cb);
+        const bool threw = gFailAllocation <= 0;
+        gFailAllocation = 0;
+        gFailAfter = 0;
+        tMayFail = true;
+        if(s.ok()) ++survived; else { ++failed; survived = 0; }
+        closed = closed && openHandles() == before;
+        check(s.ok() ? fs::exists(out) : threw && outOfMemory(s) && !fs::exists(out) && !fs::exists(partial) && noThreadLeft(), "allocation " + std::to_string(n) + " of the end: " + s.message);
+        fs::remove(out);
+    }
+    std::printf("  the end: %d conversions ended by a failed allocation\n", failed);
+    check(failed > 50 && closed, "failed allocations of the end: " + std::to_string(failed) + (closed ? "" : ", HDF5 handles left open"));
+    piw::detail::engineProbe().workers = 0;
+}
+
+// ---------------- the partial file ----------------
+
+static std::string gSelf;
+static const Dims kShared = {{500, 400, 90}};
+
+// What the second process does: writes the image of seed; killed at a poll when killAt is set.
+static int killedAt(void* user){
+    Watch* w = (Watch*)user;
+    if(++w->polls == w->cancelAt) raise(SIGKILL);
+    return 0;
+}
+static int writeAlone(const std::string& file, unsigned seed, int killAt){
+    const std::vector<uint16_t> v = makeVolume<uint16_t>(kShared, Data::Noise, seed);
+    Watch w;
+    w.cancelAt = killAt;
+    piw::Callbacks cb;
+    cb.cancel = killedAt; cb.user = &w;
+    const piw::Status s = writeSame<uint16_t>(file, kShared, 1, 1, {{64, 64, 64}}, v.data(), cb);
+    if(!s.ok()) std::printf("  the second process: %s\n", s.message.c_str());
+    return s.ok() ? 0 : s.message.find("another conversion is writing it") != std::string::npos ? 3 : 1;
+}
+// The exit status of a process that writes file (128: killed).
+static int second(const fs::path& file, unsigned seed, int killAt = 0){
+    std::fflush(stdout);
+    const int r = std::system(("'" + gSelf + "' --write '" + file.string() + "' " + std::to_string(seed) + " " + std::to_string(killAt)).c_str());
+    return r != -1 && WIFEXITED(r) ? std::min(WEXITSTATUS(r), 128) : 128;
+}
+// Half-way through the volume something happens to the partial file.
+struct Meanwhile { int polls = 0; std::function<void()> what; };
+static int halfWay(void* user){
+    Meanwhile* m = (Meanwhile*)user;
+    if(++m->polls == 60) m->what();
+    return 0;
+}
+
+static void partialFileTests(const fs::path& work){
+    std::printf("[the partial file]\n");
+    const fs::path out = work/"one.ims", partial = work/"one.ims.partial", first = work/"first.ims", other = work/"other.ims";
+    const std::vector<uint16_t> v = makeVolume<uint16_t>(kShared, Data::Noise, 3);
+    const auto write = [&](const fs::path& file, const std::function<void()>& what){
+        Meanwhile m;
+        m.what = what;
+        piw::Callbacks cb;
+        cb.cancel = halfWay; cb.user = &m;
+        const piw::Status s = writeSame<uint16_t>(file.string(), kShared, 1, 1, {{64, 64, 64}}, v.data(), cb);
+        check(m.polls >= 60, "the image has " + std::to_string(m.polls) + " polls");
+        return s;
+    };
+    piw::Status s = write(first, []{});
+    check(s.ok() && second(other, 4) == 0, "the two files to compare with: " + s.message);
+
+    int status = -1;
+    s = write(out, [&]{ status = second(out, 4); });
+    check(s.ok() && status == 3 && !fs::exists(partial), "a second conversion to the same output while one runs: " + s.message + " (" + std::to_string(status) + ")");
+    if(s.ok()) compareFiles(first, out, "the output with a second conversion meanwhile");
+    fs::remove(out);
+
+    piw::detail::engineProbe().noLocks = true;
+    s = write(out, [&]{ status = second(out, 4); });
+    check(s.code == piw::Code::WriteFailed && status == 0 && fs::exists(out) && !fs::exists(partial), "the same without locks: " + s.message + " (" + std::to_string(status) + ")");
+    if(fs::exists(out)) compareFiles(other, out, "without locks, the output of the second conversion");
+    piw::detail::engineProbe().noLocks = false;
+    fs::remove(out);
+
+    // two that start together: one may still end before the other begins, and then both are done
+    int done = 0;
+    for(int round = 0; round < (gLong ? 20 : 4); ++round){
+        int a = -1, b = -1;
+        std::thread ta([&]{ a = second(out, 3); }), tb([&]{ b = second(out, 4); });
+        ta.join(); tb.join();
+        done += (a == 0) + (b == 0);
+        check((a == 0 || b == 0 || (a == 3 && b == 3)) && (a == 0 || a == 3) && (b == 0 || b == 3) && !fs::exists(partial) && fs::exists(out) == (a == 0 || b == 0),
+              "two conversions at once: " + std::to_string(a) + " and " + std::to_string(b));
+        if(fs::exists(out)){
+            ImsCompareReport ra, rb;
+            check((a == 0 && imsCompare(first, out, ra)) || (b == 0 && imsCompare(other, out, rb)), "two conversions at once: the output is neither's");
+        }
+        fs::remove(out);
+    }
+    check(done > 0, "two conversions at once: none was ever done");
+
+    for(const std::string mode : {"buffered", "direct"}){
+        setenv("PIW_ENGINE_IO", mode.c_str(), 1);
+        s = write(out, [&]{ fs::remove(partial); });
+        check(s.code == piw::Code::WriteFailed && !fs::exists(out) && !fs::exists(partial) && noThreadLeft(), mode + ", the partial file deleted: " + s.message);
+        s = write(out, [&]{ fs::remove(partial); std::ofstream(partial.string()) << "another program's"; });
+        check(s.code == piw::Code::WriteFailed && s.message.find("replaced") != std::string::npos && !fs::exists(out) && noThreadLeft() &&
+              fs::exists(partial) && fs::file_size(partial) == 17, mode + ", the partial file replaced: " + s.message);
+        fs::remove(partial);
+    }
+    unsetenv("PIW_ENGINE_IO");
+
+    check(second(out, 4, 60) == 128 && fs::exists(partial) && !fs::exists(out), "a killed conversion leaves its partial file only");
+    s = write(out, []{});
+    check(s.ok() && !fs::exists(partial), "over what a killed conversion left: " + s.message);
+    if(s.ok()) compareFiles(first, out, "over what a killed conversion left");
+    fs::remove(out);
+    fs::remove(first); fs::remove(other);
 }
 
 int main(int argc, char** argv){
+    if(argc > 3 && !std::strcmp(argv[1], "--write")) return writeAlone(argv[2], (unsigned)std::atoi(argv[3]), argc > 4 ? std::atoi(argv[4]) : 0);
+    gSelf = fs::absolute(argv[0]).string();
     const fs::path work = argc > 2 ? fs::path(argv[2]) : fs::temp_directory_path()/"piw_enginetest";
     fs::remove_all(work); fs::create_directories(work);
     unsetenv("PIW_ENGINE"); unsetenv("PIW_ENGINE_IO");
@@ -871,6 +1023,7 @@ int main(int argc, char** argv){
     placesTest(work);
     handOverTests(work);
     allocationTests(work);
+    partialFileTests(work);
     if(gFailures == 0){
         std::printf("enginetest PASSED (%d checks)\n", gChecks);
         fs::remove_all(work);

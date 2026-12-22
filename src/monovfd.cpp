@@ -2,6 +2,7 @@
 #include "monovfd.h"
 #include "H5FDdevelop.h"
 #include "h5plugins.h"   // piwNoFilterPlugins
+#include "h5handle.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -66,10 +67,14 @@ H5FD_t* pvOpen(const char* name,unsigned flags,hid_t fapl,haddr_t){
     if(!(flags&H5F_ACC_RDWR)||!(flags&H5F_ACC_TRUNC)) return NULL;
     if(s.inUse){ fail(s,"the placement session is already bound to an open file"); return NULL; }
     if(s.rawEnd<s.rawBegin){ fail(s,"raw region end "+u64s(s.rawEnd)+" is below its start"); return NULL; }
-    int fd=open(name,O_RDWR|O_CREAT,0666);     // never O_TRUNC: the raw region is already there
+    // never O_TRUNC: the raw region is already there. With an owner's descriptor the file must exist and be that one.
+    int fd=open(name,s.owned<0?O_RDWR|O_CREAT|O_CLOEXEC:O_RDWR|O_CLOEXEC,0666);
     if(fd<0){ fail(s,std::string("cannot open ")+name+": "+strerror(errno)); return NULL; }
     struct stat sb;
     if(fstat(fd,&sb)<0){ fail(s,std::string("cannot stat ")+name+": "+strerror(errno)); close(fd); return NULL; }
+    struct stat own;
+    if(s.owned>=0&&(fstat(s.owned,&own)<0||own.st_dev!=sb.st_dev||own.st_ino!=sb.st_ino)){
+        fail(s,std::string(name)+" is not the file the chunks were written to"); close(fd); return NULL; }
     // A new HDF5 structure over the placed chunks: zero the header region and drop the tail of an earlier
     // finish, so nothing stale is left in the file.
     std::vector<char> zeros((size_t)s.rawBegin,0);
@@ -83,10 +88,10 @@ H5FD_t* pvOpen(const char* name,unsigned flags,hid_t fapl,haddr_t){
     return (H5FD_t*)f;
 }
 herr_t pvClose(H5FD_t* _f){
-    PFile* f=(PFile*)_f; MonoVfd& s=*f->s; herr_t rc=0;
-    if(s.sync&&fsync(f->fd)<0){ fail(s,std::string("fsync failed: ")+strerror(errno)); rc=-1; }
-    if(close(f->fd)<0){ fail(s,std::string("close failed: ")+strerror(errno)); rc=-1; }
-    s.st.eoa=f->eoa; s.inUse=false; free(f); return rc;
+    PFile* f=(PFile*)_f; MonoVfd& s=*f->s;   // errors are recorded only, as in a write
+    if(s.sync&&fsync(f->fd)<0){ fail(s,std::string("fsync failed: ")+strerror(errno)); }
+    if(close(f->fd)<0){ fail(s,std::string("close failed: ")+strerror(errno)); }
+    s.st.eoa=f->eoa; s.inUse=false; free(f); return 0;
 }
 int pvCmp(const H5FD_t* a,const H5FD_t* b){
     const PFile* x=(const PFile*)a; const PFile* y=(const PFile*)b;
@@ -232,7 +237,7 @@ hid_t mono_create_dataset(hid_t loc,const char* name,const MonoGeom& g,std::stri
 bool mono_index_dataset(MonoVfd& s,hid_t loc,const char* name,const MonoGeom& g,size_t n,const MonoChunkAt& at,std::string* err){
     std::string e;
     if(!mono_vfd_ok(s,&e)) return withErr(err,std::string(name)+": the placement session already failed: "+e,false);
-    hid_t d=mono_create_dataset(loc,name,g,err);
+    H5Handle d(mono_create_dataset(loc,name,g,err),H5Dclose);
     if(d<0) return false;
     MonoChunk c, prev=MonoChunk();
     for(size_t k=0;k<n&&e.empty();k++){
@@ -253,7 +258,7 @@ bool mono_index_dataset(MonoVfd& s,hid_t loc,const char* name,const MonoGeom& g,
             e="indexing chunk ("+u64s(c.cx)+","+u64s(c.cy)+","+u64s(c.cz)+") failed"+(why.empty()?std::string():": "+why); break; }
         prev=c;
     }
-    if(H5Dclose(d)<0&&e.empty()) e="cannot close the dataset";
+    if(!d.close()&&e.empty()) e="cannot close the dataset";
     if(!e.empty()) return withErr(err,std::string(name)+": "+e,false);
     return true;
 }

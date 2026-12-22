@@ -8,6 +8,7 @@
 // its result (Status or bool; HDF5 prints its own error stack), never exits, never changes the working
 // directory, and takes its options as arguments (the environment variables are only defaults, e.g.
 // chunkBudgetBytes() for PIW_CHUNK_BYTES).
+#include "h5handle.h"
 #include "hdf5.h"
 #include "h5rawchunk.h"   // piwReadRawChunk: H5Dread_chunk of HDF5 1.14 and 2.x
 #include "h5plugins.h"    // piwNoFilterPlugins
@@ -551,9 +552,9 @@ inline std::map<std::string,std::string> timeInfoAttrs(const imsmeta::Metadata& 
 }
 // DataSetInfo/TimeInfo for the source timepoints tps, attributes in ImarisWriter's (name) order
 inline bool writeTimeInfo(hid_t out,const imsmeta::Metadata& md,hid_t lcpl,const std::vector<int>& tps){
-    hid_t ti=H5Gcreate2(out,"DataSetInfo/TimeInfo",lcpl,H5P_DEFAULT,H5P_DEFAULT); if(ti<0) return false;
+    H5Handle ti(H5Gcreate2(out,"DataSetInfo/TimeInfo",lcpl,H5P_DEFAULT,H5P_DEFAULT),H5Gclose); if(ti<0) return false;
     bool ok=true; for(const auto& a:timeInfoAttrs(md,tps)) ok&=setStrAttr(ti,a.first.c_str(),a.second);
-    return H5Gclose(ti)>=0&&ok;
+    return ti.close()&&ok;
 }
 
 // ===================== histograms + color range =====================
@@ -701,9 +702,8 @@ inline Status writeImsDataSetInfo(hid_t out,const Manifest& m,hid_t lcpl,const s
     ids["NumberOfImages"]="1"; ids["Creator"]=imsmeta::creatorName(); ids["Version"]=piw::version();
     sec["Log"]["Entries"]="0";
     for(const auto& s:sec){
-        hid_t g=H5Gcreate2(out,("DataSetInfo/"+s.first).c_str(),lcpl,H5P_DEFAULT,H5P_DEFAULT); if(g<0) return bad;
+        H5Handle g(H5Gcreate2(out,("DataSetInfo/"+s.first).c_str(),lcpl,H5P_DEFAULT,H5P_DEFAULT),H5Gclose); if(g<0) return bad;
         for(const auto& a:s.second) ok&=setStrAttr(g,a.first.c_str(),a.second);
-        H5Gclose(g);
         if(!ok) return bad;
     }
     return Status();

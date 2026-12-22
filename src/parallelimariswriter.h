@@ -149,7 +149,8 @@ PIW_API Status findInputFiles(const std::vector<std::string>& folders, const std
 // channels, it is renamed to outputFile, replacing a file of that name (on Windows that file is
 // removed first). So a file under the name outputFile is always a complete one: after any failure
 // the partial file is removed and an existing outputFile is left as it was, and a process that is
-// killed leaves only the .partial file. A folder named outputFile is refused (WriteFailed) before
+// killed leaves only the .partial file, which the next call replaces. A call whose .partial file
+// another conversion is writing fails (WriteFailed; uint8 and uint16, Linux and macOS). A folder named outputFile is refused (WriteFailed) before
 // anything is read. One conversion runs at a time in a process (calls from other threads wait).
 PIW_API Status convert(const ConvertOptions& options, const Callbacks& callbacks = Callbacks()) noexcept;
 

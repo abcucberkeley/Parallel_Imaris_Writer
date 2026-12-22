@@ -24,7 +24,7 @@
 //              must not touch [1 MiB, rawEnd) and is written.
 //   truncate : requires EOA >= rawEnd; the file ends at EOA. Close fsyncs (unless sync is false).
 //
-// An error of the system in a write or the truncate is recorded in the session, not returned: HDF5 cannot close a file
+// An error of the system in a write, the truncate or the close is recorded in the session, not returned: HDF5 cannot close a file
 // whose metadata it fails to write, and would keep it, and the session behind it, open until the process ends. So the
 // file closes, and the caller must ask mono_vfd_ok after H5Fclose.
 //
@@ -89,6 +89,7 @@ struct MonoVfd {
     // Off: only the superblock's block goes there (the cluster steps' files).
     bool packFront = false;
     bool sync = true;        // fsync before the close (the cluster steps: other machines rename and read the file)
+    int owned = -1;          // set: a descriptor of the file the chunks were written to; another file is refused
     int armState;
     uint64_t armAddr, armSize;
     bool inUse;

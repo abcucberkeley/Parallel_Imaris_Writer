@@ -186,6 +186,7 @@ void queueChildren(Prefetcher& aState, const char* aNode, size_t aSize){
     }
     if(!vQueued) return;
     try{
+        aState.threads.reserve(kPrefetchThreads);   // push_back must not throw: it would destroy a running thread
         while(aState.threads.size() < kPrefetchThreads) aState.threads.push_back(std::thread(prefetchWorker, &aState));
     }
     catch(...){}   // fewer helpers (with none, HDF5 reads every node itself)
