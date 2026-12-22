@@ -13,6 +13,8 @@
 //                  histograms): level 0 identical, levels >= 1 may differ (ImarisWriter's own runs do), and
 //                  ColorRange is identical with one timepoint and within the bound of src/mono.h with three. Only
 //                  those attributes, histograms and the /Thumbnail (a pixel may differ by 1) may differ.
+//                  Again, 1 timepoint and 3, with values up to 3e12 and a NaN as each volume's first voxel: the
+//                  histograms' limits are finite, and the ColorRange's upper one is above 2^31 (int32 held it once).
 //   refused      : a float32 or a packs-store uint8 tile plan, a uint32 series plan, setup's packs-store worker on
 //                  uint8, a float32 part placed into a uint8 workdir.
 //   usage: typesTest <parallelimariswriter> <workdir>
@@ -261,6 +263,36 @@ int main(int argc, char** argv){
     made = made && run(E + " monofinish " + q(wdf1) + " --verify") == 0 && fs::exists(outF1);
     CHECK(made, "the float32 B-4 flow failed");
     if(fs::exists(outF1) && fs::exists(ref1)) compareFloat(ref1, outF1, 1, nC, "float32, 1 timepoint: B-4 flow vs the single-node conversion");
+
+    std::printf("[float32, large values, NaN first] series plans of 1 and 3 timepoints\n");
+    const std::string convL = std::string(" -r zarr -v ") + VOXEL + " -B " + BB;   // META names two channels
+    const fs::path zl = work / "zarr_large";
+    fs::create_directories(zl);
+    for(int t = 0; t < nT; t++){
+        std::vector<float> v = makeVolume<float>(X, Y, Z, t, 0);
+        for(float& x : v) x *= 1e9f;
+        v[7 + X * (11 + Y * 5)] = std::nanf("");   // the first voxel of the crop
+        char n[64]; std::snprintf(n, sizeof n, "CamA_t%04d.zarr", t);
+        writeZarr(zl / n, v, X, Y, Z, "<f4");
+    }
+    for(int n : {1, nT}){
+        const std::string pattern = n == 1 ? "CamA_t0000" : "CamA", s = std::to_string(n);
+        const fs::path refL = work / ("ref_large" + s) / "output.ims", wdL = work / ("wd_large" + s), outL = wdL / "output.ims";
+        made = run(E + " -P " + pattern + " -F " + q(zl) + " -o " + q(work / ("ref_large" + s)) + convL) == 0;
+        made = made && run(E + " plan " + q(wdL) + " -F " + q(zl) + " -P " + pattern + convL, &o, log) == 0 && runPlan(E, wdL);
+        made = made && run(E + " finish " + q(wdL) + " --verify --threads 3") == 0;
+        CHECK(made && fs::exists(refL) && fs::exists(outL), "large float32 values, %d timepoints", n);
+        if(!made) continue;
+        compareFloat(refL, outL, n, 1, ("float32, large values, " + s + " timepoints: series plan vs the single-node conversion").c_str());
+        float a = 0, b = 0; auto r = imsReadAttribute(refL, "/DataSetInfo/Channel 0", "ColorRange");
+        CHECK(r && floatPair(*r, a, b) && a >= 0 && b > 2147483648.f && b < 4e12f, "large float32 values, %d timepoints: ColorRange \"%s\"", n, r ? r->c_str() : "");
+        for(int t = 0; t < n; t++){
+            float lo = NAN, hi = NAN; const std::string g = "/DataSet/ResolutionLevel 0/TimePoint " + std::to_string(t) + "/Channel 0";
+            auto mn = imsReadAttribute(outL, g, "HistogramMin"), mx = imsReadAttribute(outL, g, "HistogramMax");
+            if(mn && mx){ lo = std::strtof(mn->c_str(), NULL); hi = std::strtof(mx->c_str(), NULL); }
+            CHECK(std::isfinite(lo) && std::isfinite(hi) && lo < hi, "large float32 values, timepoint %d: histogram from %g to %g", t, lo, hi);
+        }
+    }
 
     // ---------------- refused ----------------
     std::printf("[refused] nothing is written\n");

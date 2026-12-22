@@ -575,6 +575,10 @@ inline ColorHist trimmedHist(const std::vector<uint64_t>& bins,bool u8){
     uint32_t vMax=65535; while(256u<vMax&&bins[vMax]==0)--vMax;
     h.bins.assign(bins.begin(),bins.begin()+vMax+1); h.hmax=(float)vMax; return h;
 }
+// As TruncateColorLimit of third_party/imariswriter's bpImageConverterImpl.cxx.
+inline float truncateColorLimit(float v){
+    return v>=-2147483648.0f&&v<2147483648.0f ? (float)static_cast<int32_t>(v) : std::trunc(v);
+}
 inline void adjustColorRange(const ColorHist& h,float& rMin,float& rMax){
     bpSize vSize=h.bins.size(); if(vSize==0){rMin=0;rMax=0;return;}
     std::vector<float> vOriginal(vSize),vBins(vSize); for(bpSize i=0;i<vSize;i++) vOriginal[i]=(float)h.bins[i];
@@ -584,7 +588,7 @@ inline void adjustColorRange(const ColorHist& h,float& rMin,float& rMax){
     bpSize vHighPercentileBinId=vSize-1; uint64_t vTotalVolumeSum=0; for(bpSize b=0;b<vSize;b++) vTotalVolumeSum+=vBins[b];
     uint64_t vVolumeSum=0; for(bpSize b=0;b<vSize;b++){ vVolumeSum+=vBins[b]; if(vTotalVolumeSum&&vVolumeSum/(float)vTotalVolumeSum>0.998f){ vHighPercentileBinId=b; break; } }
     float vMin=h.hmin+(h.hmax-h.hmin)*vFirstModeBinId/vSize, vMax=h.hmin+(h.hmax-h.hmin)*vHighPercentileBinId/vSize;
-    vMax=vMax+(vMax-vMin)*0.2f; vMax=(float)static_cast<int32_t>(std::min(vMax,h.hmax)); rMin=vMin; rMax=vMax;
+    vMax=vMax+(vMax-vMin)*0.2f; vMax=truncateColorLimit(std::min(vMax,h.hmax)); rMin=vMin; rMax=vMax;
 }
 // The level-0 channel histogram used for the color range (bpMultiresolutionImsImage::
 // GetChannelHistogram): single timepoint -> GetHistogram(1024) of the trimmed histogram;

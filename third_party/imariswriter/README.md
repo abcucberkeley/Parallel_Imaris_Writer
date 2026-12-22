@@ -167,7 +167,7 @@ moves the bins in two loops until they cover the value, and three things could k
   16777215 and 16777216, or 0.99999994 and 1.0 (a mask or a ratio that is 1.0 almost everywhere).
 
 `writer/bpHistogram.cxx` now detects this and goes on with bins that always end. **Every other
-histogram is upstream's, bit for bit.**
+histogram is upstream's, bit for bit,** unless its limits are not finite (next section).
 
 - `MoveBins` holds the two loops. A loop that calls `ResetBins` a second time never ends: within a
   loop every such call has the same arguments and leaves the same bins, and between two calls each
@@ -176,19 +176,41 @@ histogram is upstream's, bit for bit.**
 - From that value on the builder's bins are closed: the upper limit belongs to the last bin, the
   limits are finite, and they widen by doubling the range, which joins whole bins (`Widen`). Values
   beyond +-1e33, infinities and NaN are counted apart, and `GetHistogram` adds them to its first and
-  last bin (NaN to the first), so the limits are those of the finite values. A merge with a closed
-  builder gives a closed one. Only where a builder that is not closed held values beyond 1e33 can the
-  limits be useless, though finite: its bins are so wide that one holds all ordinary values, and a
-  merge adds them at its middle. Noise with one 3e33 in each of two builders gets 2.5e30 for both.
+  last bin (NaN to the first), so the limits are about those of the finite values. A merge with a closed
+  builder gives a closed one.
 - `ToInt` gives what the cast gives on each processor, without the undefined cast, since histograms
   that end depend on it. For infinities and values above about 1e19 arm64 and x86-64 files can
   therefore still have other limits.
 
-Histograms that ended with limits that are not finite still do: a -inf after ordinary values, NaN as
-the first value, the lowest float (-3.4e38, a common no-data value) among ordinary ones, and any
-infinity on arm64 give `nan`; the largest float (3.4e38) gives `nan` and `inf`. The `histogram` test
-compiles upstream's file too: it compares the two for data upstream ends on, and checks the closed
-bins for data it does not.
+The `histogram` test compiles upstream's file too: it compares the two for data upstream ends on, and
+checks the closed bins for data it does not.
+
+### Histogram limits of `nan` and `inf`
+
+Upstream's histogram could also end with limits that are not finite: `nan` for a -inf after ordinary
+values, for NaN as the first value and (arm64) for any infinity, `nan` or `inf` for values of 3e35 or
+more, such as the no-data values -3.4e38 and 3.4e38 among ordinary ones. `HistogramMin`,
+`HistogramMax`, the `ColorRange` and the thumbnail were then useless.
+
+- `writer/bpHistogram.cxx`
+  - From the first value on that takes a limit beyond +-1e33, a builder fills a second set of bins
+    (`mUsable`) beside its own: closed bins, as above, that start as its bins before that value. `Merge`
+    merges both sets. `GetHistogram` returns the second set only if the limits of the first are not
+    finite; if they are, the histogram is upstream's, bit for bit. A volume with a few NaN or -inf only
+    in a later group of blocks has finite limits upstream, so its file does not change, although
+    upstream counts all values of that group in the first bin.
+  - Where upstream would not return and there is a second set, that set is what remains (`GiveUp`).
+  - The limits are then about those of the values up to +-1e33. A merge joins whole bins, so an end can
+    miss the outermost values by about 0.3% of the range, or by more where upstream's own bins had
+    already lost a value. An image without any such value gets 0 and 0.
+
+### Display ranges beyond int32
+
+- `writer/bpImageConverterImpl.cxx`
+  - `AdjustColorRange` cut the upper limit of the `ColorRange` to a whole number with a cast to int32,
+    which is undefined from 2^31 on (`-2147483648.000` on x86-64, `2147483648.000` on arm64), so uint32
+    and float32 images with larger values got a wrong range. `TruncateColorLimit` casts only what fits.
+    `src/imscore.h` holds the same rule for the cluster steps.
 
 ### The file format does not depend on the HDF5 library's defaults
 

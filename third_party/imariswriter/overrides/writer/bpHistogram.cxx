@@ -14,7 +14,8 @@
  *   limitations under the License.                                        *
  ***************************************************************************/
 // Modified for Parallel_Imaris_Writer (see third_party/imariswriter/README.md): the adaptive builder adds
-// many values in one call (AddValues), and its loops that move the bins end for every value (MoveBins).
+// many values in one call (AddValues), its loops that move the bins end for every value (MoveBins), and its
+// histogram never has limits that are infinite or NaN (mUsable).
 #include "bpHistogram.h"
 
 #include <limits>
@@ -131,21 +132,44 @@ public:
       return;
     }
 
-    if (mIsClosed) {
-      AddValueClosed(aValue, aCount);
-      return;
+    if (mIsClosedOrHasUsable) {
+      if (mUsable && !mUsableIsFed) {
+        mUsable->AddValue(aValue, aCount);
+      }
+      if (mIsGivenUp) {
+        return;
+      }
+      if (mIsClosed) {
+        AddValueClosed(aValue, aCount);
+        return;
+      }
     }
 
     if (Empty()) {
+      if (!(std::abs(aValue) <= MaxLimit()) && !mUsable) {
+        StartUsable(mBinCounts, mBinValueMin, mBinValueMax);
+        mUsable->AddValue(aValue, aCount);
+      }
       mValueMin = aValue;
       mValueMax = aValue;
       mBinValueMin = aValue;
       mBinValueMax = aValue;
     }
-    else if ((aValue < mBinValueMin || IsRightOfBins(aValue)) && !MoveBins(aValue)) {
-      Close();
-      AddValueClosed(aValue, aCount);
-      return;
+    else if (aValue < mBinValueMin || IsRightOfBins(aValue)) {
+      const bool vHadUsable = mUsable != nullptr;
+      if (!MoveBins(aValue)) {
+        if (mUsable) {
+          GiveUp();
+        }
+        else {
+          Close();
+          AddValueClosed(aValue, aCount);
+        }
+        return;
+      }
+      if (!vHadUsable && mUsable) {
+        mUsable->AddValue(aValue, aCount);
+      }
     }
 
     bpSize vBinId = GetBinId(aValue);
@@ -169,18 +193,151 @@ public:
     const bpSize vMinRun = 64;
     std::vector<bpUInt32> vCounts;
     bpSize vIndex = 0;
-    while (vIndex < aCount) {
-      if (aCount - vIndex >= vMinRun && HasFiniteRange()) {
+    bool vFeedsUsable = false;
+    while (vIndex < aCount && !mIsGivenUp) {
+      if (mUsable && !mUsableIsFed) {
+        mUsable->AddValues(aValues + vIndex, aCount - vIndex);
+        mUsableIsFed = true;
+        vFeedsUsable = true;
+      }
+      const bool vHasRange = HasFiniteRange();
+      if (aCount - vIndex >= vMinRun && vHasRange) {
         vIndex += AddRun(aValues + vIndex, aCount - vIndex, vCounts);
       }
-      // the four values that ended the run (or its tail): one of them is outside the bins
-      for (bpSize vEnd = std::min<bpSize>(vIndex + 4, aCount); vIndex < vEnd; ++vIndex) {
+      // the four values that ended the run (or its tail): one of them is outside the bins; or 64 without a range
+      for (bpSize vEnd = std::min<bpSize>(vIndex + (vHasRange ? 4 : 64), aCount); vIndex < vEnd; ++vIndex) {
         AddValue(aValues[vIndex]);
       }
+    }
+    if (vFeedsUsable) {
+      EndFeed();
     }
   }
 
   void Merge(const cImpl& aOther)
+  {
+    if (!mUsable && !aOther.mUsable) {
+      MergeBins(aOther);
+      return;
+    }
+    const cImpl& vOther = aOther.mUsable ? *aOther.mUsable : aOther;
+    if (mIsClosed) {
+      MergeBins(vOther);
+      return;
+    }
+    if (!mUsable) {
+      StartUsable(mBinCounts, mBinValueMin, mBinValueMax);
+    }
+    mUsable->MergeBins(vOther);
+    mUsableIsFed = true;
+    if (aOther.mIsClosed) {
+      GiveUp();
+    }
+    else {
+      MergeBins(aOther);
+    }
+    EndFeed();
+  }
+
+  bool HasUsable() const
+  {
+    return mUsable != nullptr;
+  }
+
+  const cImpl& GetUsable() const
+  {
+    return *mUsable;
+  }
+
+  bpHistogram GetHistogram() const
+  {
+    bpSize vSize = GetNumberOfBins();
+    bpSize vMin = 0;
+    bpSize vMax = vSize - 1;
+    for (; vMin + 256 < vMax && GetCount(vMax) == 0; --vMax);
+    for (; vMin + 256 < vMax && GetCount(vMin) == 0; ++vMin);
+    std::vector<bpUInt64> vBins(vMax - vMin + 1);
+    for (bpSize vBinId = vMin; vBinId <= vMax; ++vBinId) {
+      vBins[vBinId - vMin] = GetCount(vBinId);
+    }
+    vBins.front() += GetCountBelow();
+    vBins.back() += GetCountAbove();
+    bpFloat vBinValueMin = GetBinValueMin();
+    bpFloat vBinValueMax = GetBinValueMax();
+    bpFloat vValueMin = vBinValueMin + (vBinValueMax - vBinValueMin) * vMin / (vSize - 1);
+    bpFloat vValueMax = vBinValueMin + (vBinValueMax - vBinValueMin) * vMax / (vSize - 1);
+    return bpHistogram(vValueMin, vValueMax, std::move(vBins));
+  }
+
+  void Reset()
+  {
+    mCountTotal = 0;
+    std::fill(mBinCounts.begin(), mBinCounts.end(), 0);
+    mValueMin = bpFloat();
+    mValueMax = bpFloat();
+    mBinValueMin = bpFloat();
+    mBinValueMax = bpFloat();
+    mIsClosed = false;
+    mCountBelow = 0;
+    mCountAbove = 0;
+    mUsable.reset();
+    mIsClosedOrHasUsable = false;
+  }
+
+private:
+  // ---- the bins for a histogram with finite limits ----
+  // For an infinity (where MoveBins ends), NaN as the first value and huge values the limits of upstream's bins are
+  // infinite or NaN, or so far apart that those of the histogram are. The bins stay as they are, for they may still
+  // become part of a histogram with finite limits, which must be upstream's. But from the first value on that takes a
+  // limit beyond +-MaxLimit(), mUsable gets every value too: closed bins, which start as the bins before that value.
+  // GetHistogram returns theirs if the limits are not finite in the end; and where upstream would never return, they
+  // are what remains (GiveUp). Without such a value there is no mUsable. Closed bins have none.
+
+  bool HasUsableLimits() const
+  {
+    return std::abs(mBinValueMin) <= MaxLimit() && std::abs(mBinValueMax) <= MaxLimit();
+  }
+
+  // mUsable from bins that hold mCountTotal values
+  void StartUsable(const std::vector<bpUInt64>& aBinCounts, bpFloat aBinValueMin, bpFloat aBinValueMax)
+  {
+    mIsClosedOrHasUsable = true;
+    mUsable = std::make_unique<cImpl>(aBinCounts.size());
+    mUsable->mCountTotal = mCountTotal;
+    mUsable->mBinCounts = aBinCounts;
+    mUsable->mBinValueMin = aBinValueMin;
+    mUsable->mBinValueMax = aBinValueMax;
+    mUsable->Close();
+  }
+
+  // Upstream would not return for a value that mUsable has already. If the current call fed mUsable, it may still give
+  // values to this builder, which mUsable has too: they are ignored until EndFeed.
+  void GiveUp()
+  {
+    if (mUsableIsFed) {
+      mIsGivenUp = true;
+      return;
+    }
+    mIsClosed = true;
+    mCountTotal = mUsable->mCountTotal;
+    mCountBelow = mUsable->mCountBelow;
+    mCountAbove = mUsable->mCountAbove;
+    mBinValueMin = mUsable->mBinValueMin;
+    mBinValueMax = mUsable->mBinValueMax;
+    mBinCounts.swap(mUsable->mBinCounts);
+    mUsable.reset();
+  }
+
+  void EndFeed()
+  {
+    mUsableIsFed = false;
+    if (mIsGivenUp) {
+      mIsGivenUp = false;
+      GiveUp();
+    }
+  }
+
+  void MergeBins(const cImpl& aOther)
   {
     if (aOther.mIsClosed) {
       Close();
@@ -205,20 +362,6 @@ public:
     mValueMax = std::max(vValueMax, aOther.mValueMax);
   }
 
-  void Reset()
-  {
-    mCountTotal = 0;
-    std::fill(mBinCounts.begin(), mBinCounts.end(), 0);
-    mValueMin = bpFloat();
-    mValueMax = bpFloat();
-    mBinValueMin = bpFloat();
-    mBinValueMax = bpFloat();
-    mIsClosed = false;
-    mCountBelow = 0;
-    mCountAbove = 0;
-  }
-
-private:
   // ---- moving the bins to a value ----
 
   bool IsRightOfBins(const bpFloat& aValue) const
@@ -248,6 +391,9 @@ private:
       ExpandRight(aValue);
     }
     if (mResetCount < 2) {
+      if (!mUsable && !HasUsableLimits()) {
+        StartUsable(vBinCounts, vBinValueMin, vBinValueMax);
+      }
       return true;
     }
     mBinCounts = vBinCounts;
@@ -267,33 +413,11 @@ private:
     return 1e33f;
   }
 
+  // (the limits are not beyond MaxLimit(): from there on there is mUsable)
   void Close()
   {
-    if (mIsClosed) {
-      return;
-    }
     mIsClosed = true;
-    if (std::abs(mBinValueMin) <= MaxLimit() && std::abs(mBinValueMax) <= MaxLimit()) {
-      return;
-    }
-    // The limits are infinite, NaN or too large: count the values again, those of the first bin at the lower
-    // limit, those of the last bin at the upper one, and those of any other bin at its middle or, where that is
-    // not finite, at the limit that is.
-    const bpSize vSize = GetNumberOfBins();
-    const bpFloat vFinite = std::isfinite(mBinValueMin) ? mBinValueMin : mBinValueMax;
-    std::vector<bpFloat> vValues(vSize);
-    for (bpSize vBinId = 0; vBinId < vSize; ++vBinId) {
-      const bpFloat vValue = vBinId == 0 ? mBinValueMin : vBinId == vSize - 1 ? mBinValueMax : GetValue(vBinId);
-      vValues[vBinId] = vBinId == 0 || vBinId == vSize - 1 || std::isfinite(vValue) ? vValue : vFinite;
-    }
-    std::vector<bpUInt64> vBinCounts(vSize);
-    vBinCounts.swap(mBinCounts);
-    mCountTotal = 0;
-    mBinValueMin = bpFloat();
-    mBinValueMax = bpFloat();
-    for (bpSize vBinId = 0; vBinId < vSize; ++vBinId) {
-      AddValueClosed(vValues[vBinId], vBinCounts[vBinId]);
-    }
+    mIsClosedOrHasUsable = true;
   }
 
   void AddValueClosed(const bpFloat& aValue, bpUInt64 aCount)
@@ -705,6 +829,10 @@ private:
   bool mIsClosed = false;
   bpUInt64 mCountBelow = 0;    // closed bins: values below any limit, and NaN
   bpUInt64 mCountAbove = 0;    // closed bins: values above any limit
+  std::unique_ptr<cImpl> mUsable;
+  bool mIsClosedOrHasUsable = false;   // one test for AddValue
+  bool mUsableIsFed = false;   // the current call gave mUsable its values already
+  bool mIsGivenUp = false;     // see GiveUp
 };
 
 
@@ -719,22 +847,12 @@ bpHistogramBuilderAdaptive::~bpHistogramBuilderAdaptive()
 
 bpHistogram bpHistogramBuilderAdaptive::GetHistogram() const
 {
-  bpSize vSize = mImpl->GetNumberOfBins();
-  bpSize vMin = 0;
-  bpSize vMax = vSize - 1;
-  for (; vMin + 256 < vMax && mImpl->GetCount(vMax) == 0; --vMax);
-  for (; vMin + 256 < vMax && mImpl->GetCount(vMin) == 0; ++vMin);
-  std::vector<bpUInt64> vBins(vMax - vMin + 1);
-  for (bpSize vBinId = vMin; vBinId <= vMax; ++vBinId) {
-    vBins[vBinId - vMin] = mImpl->GetCount(vBinId);
+  // limits that are not finite: the histogram of the bins kept for that (mUsable)
+  bpHistogram vHistogram = mImpl->GetHistogram();
+  if (mImpl->HasUsable() && !(std::isfinite(vHistogram.GetMin()) && std::isfinite(vHistogram.GetMax()))) {
+    return mImpl->GetUsable().GetHistogram();
   }
-  vBins.front() += mImpl->GetCountBelow();
-  vBins.back() += mImpl->GetCountAbove();
-  bpFloat vBinValueMin = mImpl->GetBinValueMin();
-  bpFloat vBinValueMax = mImpl->GetBinValueMax();
-  bpFloat vValueMin = vBinValueMin + (vBinValueMax - vBinValueMin) * vMin / (vSize - 1);
-  bpFloat vValueMax = vBinValueMin + (vBinValueMax - vBinValueMin) * vMax / (vSize - 1);
-  return bpHistogram(vValueMin, vValueMax, std::move(vBins));
+  return vHistogram;
 }
 
 void bpHistogramBuilderAdaptive::AddValue(bpFloat aValue)

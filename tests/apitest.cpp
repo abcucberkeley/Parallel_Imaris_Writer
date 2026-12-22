@@ -72,7 +72,9 @@
 //   - values that ImarisWriter's adaptive histogram never took in (third_party/imariswriter/README.md, "A histogram that
 //     never ended"): a float32 Zarr with one +inf, a uint32 one of 16777216 with one 16777215, a float32 one of 1 with
 //     one 0.99999994 convert with piw::convert; the voxels are the source's, and at every level the histogram counts
-//     every voxel and its limits are finite (with +inf not on arm64, where the limits have always been nan)
+//     every voxel, its limits are finite, and so is the ColorRange; the same for a -inf, a NaN as the first voxel, one
+//     3e35, the no-data values -3.4e38 and 3.4e38, and only NaN, whose limits were nan or inf; and the ColorRange of
+//     constant images: a whole upper limit, on both sides of int32's limits and far beyond them
 //   usage: apiTest <path-to-parallelimariswriter> [workdir]
 //          apiTest --tiff <file.tif> <workdir> [bx,by,bz]   (timing: writeVolumes of a TIFF from
 //          its (y, x, z) buffer and from a (z, y, x) C-contiguous copy; the files are left there)
@@ -2128,9 +2130,9 @@ static void imageJTests(const std::string& exe, const fs::path& work){
 #endif
 }
 
-// --- Values for which ImarisWriter's adaptive histogram never returned ---
+// --- Values for which ImarisWriter's adaptive histogram never returned, or gave limits of nan; ColorRanges ---
 template<typename T> static void histogramEndCase(const fs::path& work, const std::string& name, const std::vector<T>& v,
-                                                  const Dims& d, const char* dtype, bool finiteLimits){
+                                                  const Dims& d, const char* dtype, const std::string& colorRange = ""){
     const fs::path dir = work/("hist_" + name), out = work/("hist_" + name + ".ims");
     fs::create_directories(dir);
     writeZarrBuffer(dir/"V_t0000.zarr", v, d.x, d.y, d.z, dtype);
@@ -2139,7 +2141,7 @@ template<typename T> static void histogramEndCase(const fs::path& work, const st
     check(s.ok(), name + ": piw::convert (" + s.message + ")");
     if(!s.ok()) return;
     std::vector<T> back;
-    check(readWhole(out, 0, d, back) && back == v, name + ": the voxels equal the source's");
+    check(readWhole(out, 0, d, back) && back.size() == v.size() && std::memcmp(back.data(), v.data(), v.size()*sizeof(T)) == 0, name + ": the voxels equal the source's");
     for(const piw::ImsDataset& l : infoOf(out).datasets){
         const std::string where = name + ", level " + std::to_string(l.level);
         uint64_t n = 0; for(uint64_t c : imsReadHistogram(out, (int)l.level, 0, 0)) n += c;
@@ -2148,27 +2150,56 @@ template<typename T> static void histogramEndCase(const fs::path& work, const st
         const std::string lo = imsReadAttribute(out, group, "HistogramMin").value_or(""), hi = imsReadAttribute(out, group, "HistogramMax").value_or("");
         char *endLo = nullptr, *endHi = nullptr;
         const double a = std::strtod(lo.c_str(), &endLo), b = std::strtod(hi.c_str(), &endHi);
-        check(endLo != lo.c_str() && endHi != hi.c_str() && (!finiteLimits || (std::isfinite(a) && std::isfinite(b) && a <= b)),
+        check(endLo != lo.c_str() && endHi != hi.c_str() && std::isfinite(a) && std::isfinite(b) && a <= b,
               where + ": histogram limits " + lo + " to " + hi);
     }
+    const std::string range = imsReadAttribute(out, "/DataSetInfo/Channel 0", "ColorRange").value_or("");
+    double a = 0, b = 0; char tail = 0;
+    check(std::sscanf(range.c_str(), "%lf %lf%c", &a, &b, &tail) == 2 && std::isfinite(a) && std::isfinite(b) &&
+          (colorRange.empty() || range == colorRange), name + ": ColorRange \"" + range + "\"" + (colorRange.empty() ? "" : ", not \"" + colorRange + "\""));
 }
 static void histogramEndTests(const fs::path& work){
     std::printf("[values the histogram never took in]\n");
     const Dims d = {70, 50, 40};
-#if defined(__aarch64__)
-    const bool infFinite = false;
-#else
-    const bool infFinite = true;
-#endif
-    std::vector<float> f = makeTyped<float>(d, 3);
-    f[f.size()/2] = std::numeric_limits<float>::infinity();
-    histogramEndCase(work, "plus_inf", f, d, "<f4", infFinite);
+    const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<float> data = makeTyped<float>(d, 3);
+    std::vector<float> f = data;
+    f[f.size()/2] = inf;
+    histogramEndCase(work, "plus_inf", f, d, "<f4");
     std::vector<uint32_t> u(d.n(), 16777216u);
     u[0] = 16777215u;
-    histogramEndCase(work, "uint32_2p24", u, d, "<u4", true);
+    histogramEndCase(work, "uint32_2p24", u, d, "<u4");
     std::fill(f.begin(), f.end(), 1.0f);
     f[0] = std::nextafter(1.0f, 0.0f);
-    histogramEndCase(work, "below_one", f, d, "<f4", true);
+    histogramEndCase(work, "below_one", f, d, "<f4");
+
+    // Limits of nan or an infinite one through 1.4.0
+    f = data; f[f.size()/2] = -inf;
+    histogramEndCase(work, "minus_inf", f, d, "<f4");
+    f = data; f[0] = nan;
+    histogramEndCase(work, "nan_first", f, d, "<f4");
+    f = data; f[f.size()/2] = 3e35f;
+    histogramEndCase(work, "one_3e35", f, d, "<f4");
+    for(float noData : {std::numeric_limits<float>::lowest(), std::numeric_limits<float>::max()}){
+        const std::string name = noData < 0 ? "no_data_lowest" : "no_data_max";
+        f = data; f[f.size()/2] = noData;
+        histogramEndCase(work, name, f, d, "<f4");
+        for(size_t i = 0; i < f.size(); i += 7) f[i] = noData;   // the first voxel too
+        histogramEndCase(work, name + "_many", f, d, "<f4");
+    }
+    histogramEndCase(work, "all_nan", std::vector<float>(d.n(), nan), d, "<f4", "0.000 0.000");
+
+    // The upper limit of the ColorRange is a whole number, and not cut to int32 (constant images: both limits are the
+    // value's)
+    const struct { const char* name; float value; const char* range; } ranges[] = {
+        {"minus_half", -0.5f, "-0.500 0.000"}, {"fraction", 7.75f, "7.750 7.000"},
+        {"below_2p31", 2147483520.f, "2147483520.000 2147483520.000"}, {"at_2p31", 2147483648.f, "2147483648.000 2147483648.000"},
+        {"at_minus_2p31", -2147483648.f, "-2147483648.000 -2147483648.000"}, {"below_minus_2p31", -2147483904.f, "-2147483904.000 -2147483904.000"},
+        {"at_1e12", 999999995904.f, "999999995904.000 999999995904.000"},
+        {"at_2p100", 1267650600228229401496703205376.f, "1267650600228229401496703205376.000 1267650600228229401496703205376.000"}};
+    for(const auto& r : ranges) histogramEndCase(work, r.name, std::vector<float>(d.n(), r.value), d, "<f4", r.range);
+    histogramEndCase(work, "uint32_3e9", std::vector<uint32_t>(d.n(), 3000000000u), d, "<u4", "3000000000.000 3000000000.000");
+    histogramEndCase(work, "uint32_max", std::vector<uint32_t>(d.n(), 4294967295u), d, "<u4", "4294967296.000 4294967296.000");
 }
 
 int main(int argc, char** argv){

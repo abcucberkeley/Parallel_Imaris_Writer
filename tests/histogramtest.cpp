@@ -20,6 +20,12 @@
 //    exactly that value (upstream returned for all before it, which is checked), and from there on count every
 //    value, keep finite limits around all finite values, and give the infinities to the first and last bin.
 //
+// 3. Limits that are infinite or NaN where upstream returns (NaN as the first value, -inf after ordinary values, all
+//    infinities where the cast lets it return, huge finite values): the changed builder's state stays upstream's, but
+//    its histogram comes from closed bins it keeps from that value on, checked as in 2. Builders are also merged as
+//    the converter merges those of a volume: if the merged histogram's limits are finite, it is upstream's bit for
+//    bit, also with a builder in it whose own limits are not.
+//
 // Upstream's builder never gets a value at which the changed one closed its bins, so this test cannot hang on it.
 //
 // Built twice on x86-64: as it is (SSE2) and with -U__SSE2__, the plain loop other processors use.
@@ -60,31 +66,73 @@ static int gFail=0, gCompared=0;
 static bool sameBits(float a,float b){ return std::memcmp(&a,&b,sizeof(a))==0; }
 static bool sameValue(float a,float b){ return a==b || (a!=a && b!=b); }   // +0 == -0: no result depends on a zero's sign
 // What differs in the second builder, which got the same values as the first (closed bins do not use mValueMin and mValueMax).
-template<class A,class B> static std::string difference(const A& first,const B& second){
-    const auto& a=*first.mImpl; const auto& b=*second.mImpl; char s[200];
+template<class A,class B> static std::string stateDifference(const A& a,const B& b){
+    char s[200];
     if(a.mCountTotal!=b.mCountTotal){ std::snprintf(s,sizeof(s),"total %llu, not %llu",(unsigned long long)b.mCountTotal,(unsigned long long)a.mCountTotal); return s; }
     if(!sameBits(a.mBinValueMin,b.mBinValueMin) || !sameBits(a.mBinValueMax,b.mBinValueMax)){
         std::snprintf(s,sizeof(s),"bins from %.9g to %.9g, not %.9g to %.9g",b.mBinValueMin,b.mBinValueMax,a.mBinValueMin,a.mBinValueMax); return s; }
-    if(!second.mImpl->mIsClosed && (!sameValue(a.mValueMin,b.mValueMin) || !sameValue(a.mValueMax,b.mValueMax))){
+    if(!b.mIsClosed && (!sameValue(a.mValueMin,b.mValueMin) || !sameValue(a.mValueMax,b.mValueMax))){
         std::snprintf(s,sizeof(s),"values from %.9g to %.9g, not %.9g to %.9g",b.mValueMin,b.mValueMax,a.mValueMin,a.mValueMax); return s; }
     for(size_t i=0;i<a.mBinCounts.size();i++) if(a.mBinCounts[i]!=b.mBinCounts[i]){
         std::snprintf(s,sizeof(s),"bin %zu holds %llu, not %llu",i,(unsigned long long)b.mBinCounts[i],(unsigned long long)a.mBinCounts[i]); return s; }
     return "";
 }
 
-static std::string closedDifference(const Builder& one,const Builder& block){
-    const auto &a=*one.mImpl, &b=*block.mImpl;
-    return a.mIsClosed!=b.mIsClosed ? "closed bins in one only" : a.mCountBelow!=b.mCountBelow || a.mCountAbove!=b.mCountAbove ? "other counts beyond the bins" : "";
+template<class A,class B> static std::string difference(const A& first,const B& second){ return stateDifference(*first.mImpl,*second.mImpl); }
+
+static std::string closedDifference(const Builder::cImpl& a,const Builder::cImpl& b){
+    if(a.mIsClosed!=b.mIsClosed) return "closed bins in one only";
+    if(a.mCountBelow!=b.mCountBelow || a.mCountAbove!=b.mCountAbove) return "other counts beyond the bins";
+    if(!a.mUsable!=!b.mUsable) return "bins for finite limits in one only";
+    if(!a.mUsable) return "";
+    std::string d=stateDifference(*a.mUsable,*b.mUsable); if(d.empty()) d=closedDifference(*a.mUsable,*b.mUsable);
+    return d.empty() ? d : "bins for finite limits: "+d;
 }
-// The histogram a file gets: its limits (every bit: a file has them as text, "-nan" too) and bins.
+static std::string closedDifference(const Builder& one,const Builder& block){ return closedDifference(*one.mImpl,*block.mImpl); }
+static bool isFinite(const upstream::bpHistogram& h){ return std::isfinite(h.GetMin()) && std::isfinite(h.GetMax()); }
+// The histogram a file gets, where upstream's has finite limits: its limits (every bit) and bins.
 static std::string histogramDifference(const Upstream& up,const Builder& b){
-    const auto x=up.GetHistogram(); const auto y=b.GetHistogram();
+    const auto x=up.GetHistogram(); const auto y=b.GetHistogram(); if(!isFinite(x)) return "";   // see finiteOk
     if(!sameBits(x.GetMin(),y.GetMin()) || !sameBits(x.GetMax(),y.GetMax()) || x.GetNumberOfBins()!=y.GetNumberOfBins()) return "GetHistogram: other limits or number of bins";
     for(size_t i=0;i<x.GetNumberOfBins();i++) if(x.GetCount(i)!=y.GetCount(i)) return "GetHistogram: other counts";
     return "";
 }
 static bool failed(const std::string& name,const std::string& what){ gFail++; std::printf("  FAIL %s: %s\n",name.c_str(),what.c_str()); return false; }
 
+static const float kMaxLimit=1e33f;   // closed bins count values beyond it apart
+
+// Closed bins and the file's histogram of them: every value counted, finite limits around the finite values lo to hi,
+// and the infinities (and NaN, below) in the file's end bins.
+static bool closedStateOk(const std::string& name,const Builder::cImpl& s,const bpHistogram& h,uint64_t total,float lo,float hi,uint64_t below,uint64_t above){
+    char t[260];
+    uint64_t bins=s.mCountBelow+s.mCountAbove, file=0; for(auto c:s.mBinCounts) bins+=c;
+    for(size_t i=0;i<h.GetNumberOfBins();i++) file+=h.GetCount(i);
+    if(!s.mIsClosed) return failed(name,"the bins are not closed");
+    if(s.mCountTotal!=total || bins!=total || file!=total){
+        std::snprintf(t,sizeof(t),"%llu values, %llu in the bins, %llu in the histogram, not %llu",(unsigned long long)s.mCountTotal,(unsigned long long)bins,(unsigned long long)file,(unsigned long long)total); return failed(name,t); }
+    if(!(std::fabs(s.mBinValueMin)<=kMaxLimit) || !(std::fabs(s.mBinValueMax)<=kMaxLimit) || !std::isfinite(h.GetMin()) || !std::isfinite(h.GetMax()) || !(h.GetMin()<=h.GetMax())){
+        std::snprintf(t,sizeof(t),"bins from %g to %g, histogram from %g to %g",s.mBinValueMin,s.mBinValueMax,h.GetMin(),h.GetMax()); return failed(name,t); }
+    if(lo<=hi && (lo<s.mBinValueMin || hi>s.mBinValueMax)){
+        std::snprintf(t,sizeof(t),"values from %.9g to %.9g, bins from %.9g to %.9g",lo,hi,s.mBinValueMin,s.mBinValueMax); return failed(name,t); }
+    if(s.mCountBelow!=below || s.mCountAbove!=above || h.GetCount(0)<below || h.GetCount(h.GetNumberOfBins()-1)<above){
+        std::snprintf(t,sizeof(t),"%llu below and %llu above the bins, not %llu and %llu",(unsigned long long)s.mCountBelow,(unsigned long long)s.mCountAbove,(unsigned long long)below,(unsigned long long)above); return failed(name,t); }
+    return true;
+}
+static bool closedStateOk(const std::string& name,const Builder& b,uint64_t total,float lo,float hi,uint64_t below,uint64_t above){
+    return closedStateOk(name,*b.mImpl,b.GetHistogram(),total,lo,hi,below,above);
+}
+struct Seen { float lo=std::numeric_limits<float>::infinity(), hi=-lo; uint64_t n=0, below=0, above=0;
+    void add(float x){ n++; if(x>kMaxLimit) above++; else if(!(x>=-kMaxLimit)) below++; else { lo=std::min(lo,x); hi=std::max(hi,x); } } };
+static int gUnusable=0;
+// Where the limits of upstream's histogram are not finite: b's histogram is the one of its bins for that, and they are
+// right. (Merged builders: a merge adds each bin's values at its middle, so the limits may not hold seen's ends.)
+static std::string finiteDifference(const std::string& name,const Upstream& up,const Builder& b,const Seen& seen,bool merged){
+    if(isFinite(up.GetHistogram())) return "";
+    gUnusable++; const auto h=b.GetHistogram(); char t[120];
+    if(!b.mImpl->mUsable){ std::snprintf(t,sizeof(t),"histogram from %g to %g",h.GetMin(),h.GetMax()); return t; }
+    const float none=std::numeric_limits<float>::infinity();
+    return closedStateOk(name,*b.mImpl->mUsable,h,seen.n,merged?none:seen.lo,merged?-none:seen.hi,seen.below,seen.above) ? "" : "bins for finite limits";
+}
 // ---- 1. upstream's AddValue returns ----
 
 struct Nothing { template<class B> void operator()(B&) const {} };
@@ -94,13 +142,13 @@ template<typename T,class Start>
 static bool feed(const std::string& name,const std::vector<T>& v,const std::function<size_t()>& next,const Start& start){
     Upstream up; Builder one, block; start(one); start(block);
     if(one.mImpl->mIsClosed) return failed(name,"the bins are closed at the start");
-    start(up);
+    start(up); Seen seen; seen.n=up.mImpl->mCountTotal;
     for(size_t i=0;i<v.size();){
         const size_t n=std::min(next(),v.size()-i);
         for(size_t k=0;k<n;k++){
             const bpFloat x=static_cast<bpFloat>(v[i+k]); one.AddValue(x);
             if(one.mImpl->mIsClosed) return failed(name,"value "+std::to_string(i+k)+" closed the bins");   // and does not go to upstream's
-            up.AddValue(x);
+            up.AddValue(x); seen.add(x);
         }
         block.AddValues(v.data()+i,n);
         std::string d=difference(up,one); if(!d.empty()) d="AddValue: "+d;
@@ -109,7 +157,7 @@ static bool feed(const std::string& name,const std::vector<T>& v,const std::func
         if(!d.empty()) return failed(name,"after values "+std::to_string(i)+" to "+std::to_string(i+n)+": "+d);
         i+=n;
     }
-    const std::string d=histogramDifference(up,block);
+    std::string d=histogramDifference(up,block); if(d.empty()) d=finiteDifference(name,up,block,seen,false);
     return d.empty() || failed(name,d);
 }
 template<typename T,class Start=Nothing>
@@ -124,34 +172,16 @@ static void check(const std::string& name,const std::vector<T>& v,const Start& s
 
 // ---- 2. upstream's AddValue does not return ----
 
-static const float kMaxLimit=1e33f;   // closed bins count values beyond it apart
-
-// Every value counted, finite limits around the finite values lo to hi, and the infinities in the file's end bins.
-static bool closedStateOk(const std::string& name,const Builder& b,uint64_t total,float lo,float hi,uint64_t below,uint64_t above){
-    const auto& s=*b.mImpl; const auto h=b.GetHistogram(); char t[260];
-    uint64_t bins=s.mCountBelow+s.mCountAbove, file=0; for(auto c:s.mBinCounts) bins+=c;
-    for(size_t i=0;i<h.GetNumberOfBins();i++) file+=h.GetCount(i);
-    if(!s.mIsClosed) return failed(name,"the bins are not closed");
-    if(s.mCountTotal!=total || bins!=total || file!=total){
-        std::snprintf(t,sizeof(t),"%llu values, %llu in the bins, %llu in the histogram, not %llu",(unsigned long long)s.mCountTotal,(unsigned long long)bins,(unsigned long long)file,(unsigned long long)total); return failed(name,t); }
-    if(!(std::fabs(s.mBinValueMin)<=kMaxLimit) || !(std::fabs(s.mBinValueMax)<=kMaxLimit) || !std::isfinite(h.GetMin()) || !std::isfinite(h.GetMax()) || !(h.GetMin()<=h.GetMax())){
-        std::snprintf(t,sizeof(t),"bins from %g to %g, histogram from %g to %g",s.mBinValueMin,s.mBinValueMax,h.GetMin(),h.GetMax()); return failed(name,t); }
-    if(lo<=hi && (lo<s.mBinValueMin || hi>s.mBinValueMax)){
-        std::snprintf(t,sizeof(t),"values from %.9g to %.9g, bins from %.9g to %.9g",lo,hi,s.mBinValueMin,s.mBinValueMax); return failed(name,t); }
-    if(s.mCountBelow!=below || s.mCountAbove!=above || h.GetCount(0)<below || h.GetCount(h.GetNumberOfBins()-1)<above){
-        std::snprintf(t,sizeof(t),"%llu below and %llu above the bins, not %llu and %llu",(unsigned long long)s.mCountBelow,(unsigned long long)s.mCountAbove,(unsigned long long)below,(unsigned long long)above); return failed(name,t); }
-    return true;
-}
-
-// The state of a builder, to see what the value that closes it does.
-struct State { std::vector<bpUInt64> bins; float lo, hi; uint64_t total;
-    explicit State(const Builder& b): bins(b.mImpl->mBinCounts), lo(b.mImpl->mBinValueMin), hi(b.mImpl->mBinValueMax), total(b.mImpl->mCountTotal) {} };
-// b, which x closed, is what its bins before x give when they are closed and then get x: no count moved or lost.
+// The bins of a builder that a value which closes it goes on with: those for finite limits, if it has them.
+struct State { std::vector<bpUInt64> bins; float lo, hi; uint64_t total, below, above;
+    explicit State(const Builder& b){ const auto& s=b.mImpl->mUsable?*b.mImpl->mUsable:*b.mImpl;
+        bins=s.mBinCounts; lo=s.mBinValueMin; hi=s.mBinValueMax; total=s.mCountTotal; below=s.mCountBelow; above=s.mCountAbove; } };
+// b, which x closed, is what these bins give when they are closed and then get x: no count moved or lost.
 static bool closedFrom(const std::string& name,const State& before,float x,const Builder& b){
-    Builder want; auto& w=*want.mImpl; w.mBinCounts=before.bins; w.mBinValueMin=before.lo; w.mBinValueMax=before.hi; w.mCountTotal=before.total;
-    w.Close();
-    if(std::fabs(before.lo)<=kMaxLimit && std::fabs(before.hi)<=kMaxLimit && w.mBinCounts!=before.bins) return failed(name,"closing the bins changed their counts");
-    w.AddValueClosed(x,1);
+    if(!(std::fabs(before.lo)<=kMaxLimit) || !(std::fabs(before.hi)<=kMaxLimit)) return failed(name,"no bins with usable limits before the closing value");
+    Builder want; auto& w=*want.mImpl; w.mBinCounts=before.bins; w.mBinValueMin=before.lo; w.mBinValueMax=before.hi;
+    w.mCountTotal=before.total; w.mCountBelow=before.below; w.mCountAbove=before.above;
+    w.Close(); w.AddValueClosed(x,1);
     std::string d=difference(want,b); if(d.empty()) d=closedDifference(want,b);
     return d.empty() || failed(name,"at the closing value: "+d);
 }
@@ -258,6 +288,46 @@ static void closedMerges(const std::vector<float>& ordinary,const std::vector<fl
 }
 #endif
 
+// ---- 3. a volume's builders, merged into an empty one as the converter does ----
+
+// Whether the merged histogram is upstream's (0), one with finite limits instead of upstream's (1), or one for which
+// upstream does not return (2); 3: a failure.
+static int volume(const std::string& name,const std::vector<std::vector<float> >& v){
+    Upstream uboth; Builder both; Seen seen; bool returns=true; gCompared++;
+    for(const auto& values:v){
+        Upstream u; Builder p, block;
+        for(float x:values){ p.AddValue(x); seen.add(x); returns=returns && !p.mImpl->mIsClosed; if(returns) u.AddValue(x); }
+        block.AddValues(values.data(),values.size()); both.Merge(block); returns=returns && !both.mImpl->mIsClosed; if(returns) uboth.Merge(u);
+    }
+    const float none=std::numeric_limits<float>::infinity(); const auto h=both.GetHistogram();
+    if(returns){
+        std::string d=difference(uboth,both); if(d.empty()) d=histogramDifference(uboth,both); if(d.empty()) d=finiteDifference(name,uboth,both,seen,true);
+        if(!d.empty()){ failed(name,d); return 3; }
+        if(isFinite(uboth.GetHistogram())) return 0;
+    }
+    else if(!closedStateOk(name,both,seen.n,none,-none,seen.below,seen.above)) return 3;
+    // the limits are about those of the ordinary values
+    const float span=seen.hi-seen.lo;
+    if(seen.lo<=seen.hi && (h.GetMin()<seen.lo-2*span || h.GetMax()>seen.hi+2*span || h.GetMax()-h.GetMin()<span/2)){
+        char t[160]; std::snprintf(t,sizeof(t),"limits %g and %g for values from %g to %g",h.GetMin(),h.GetMax(),seen.lo,seen.hi); failed(name,t); return 3; }
+    return returns?1:2;
+}
+enum Where { kFirst, kLater, kAll };
+// Volumes of 3 to 16 builders of noise with special values in the first builder, a later one or all of them. expected: the
+// result of volume, or -1 (it depends on the processor or the volume).
+static void volumes(const std::string& name,Where where,const std::function<void(std::vector<float>&)>& change,int expected){
+    std::mt19937 g(11); std::normal_distribution<float> normal(0.f,1.f); int count[4]={0,0,0,0};
+    for(int k=0;k<150;k++){
+        std::vector<std::vector<float> > v(3+g()%14);
+        for(auto& b:v){ const float middle=200.f+float(g()%400), width=1.f+float(g()%30); b.resize(300); for(float& x:b) x=middle+width*normal(g); }
+        const size_t later=1+g()%(v.size()-1);
+        for(size_t i=0;i<v.size();i++) if(where==kAll || i==(where==kFirst?0:later)) change(v[i]);
+        count[volume(name,v)]++;
+    }
+    const bool ok=!count[3] && (expected<0 || count[expected]==150); if(!ok) failed(name,"not all volumes give the expected histogram");
+    std::printf("%-44s 150 volumes: %d upstream's, %d finite instead, %d upstream never ends: %s\n",name.c_str(),count[0],count[1],count[2],ok?"ok":"WRONG");
+}
+
 int main(){
 #if defined(__SSE2__)
     std::printf("block loop: SSE2\n");
@@ -308,6 +378,11 @@ int main(){
     // the largest float, then the lowest: the bins' limits are then not finite, and nothing moves them any more
     check("the largest floats",make([&](size_t i){ return i<9000?normal(g):i==9000?big:i==9001?-big:huge(big); }));
     check("-1e34, then small values",make([&](size_t i){ return i==0?-1e34f:normal(g); }));   // a bin size of 1e31 in one step
+    check("one 3e35",make([&](size_t i){ return i==10007?3e35f:normal(g); }));   // finite bins, an infinite limit of the histogram
+    check("one 3e36",make([&](size_t i){ return i==10007?3e36f:std::fabs(normal(g)); }));   // only the upper limit is infinite
+    check("one -3.4e38",make([&](size_t i){ return i==10007?-big:normal(g); }));
+    check("one 3.4e38",make([&](size_t i){ return i==10007?big:normal(g); }));
+    check("-3.4e38 in 10%",make([&](size_t i){ return i%10==5?-big:normal(g); }));
     check("few NaN",make([&](size_t i){ return g()%997==0?nan:camera[i]; }));
     check("many NaN",make([&](size_t i){ return g()%2?nan:camera[i]; }));
     check("NaN beside values that move the bins",make([&](size_t i){ return g()%5==0?nan:float(i)*0.9f; }));
@@ -352,6 +427,8 @@ int main(){
     closes("5, then 1e19",with(std::vector<float>(N,1e19f),0,5.f),1);
     closes("the largest float first",with(noise,0,big),1);
     closes("1e30, then 1.1e30, then noise",with(with(noise,0,1e30f),1,1.1e30f),1,false);
+    // the second set of bins has the whole call already when the value comes that closes them
+    closes("1e34, then 1.1e34 and noise",make([&](size_t i){ return i<200?1e34f:i==200?1.1e34f:noise[i]; }),200,false);
     { // the limit of what closed bins hold, 1e33: itself inside, the next float and larger ones counted apart
       const float most[]={kMaxLimit,-kMaxLimit,std::nextafter(kMaxLimit,big),-std::nextafter(kMaxLimit,big),5e33f,-5e33f,9e32f};
       closes("1e30, then 1.1e30, then up to 1e33",make([&](size_t i){ return i==0?1e30f:i==1?1.1e30f:i%50==7?most[(i/50)%7]:noise[i]; }),1,false); }
@@ -365,6 +442,27 @@ int main(){
 #if !defined(__aarch64__)
     closedMerges(camera,make([&](size_t i){ return i==200||i==900?inf:i==300?-inf:noise[i]; }),1,2);
 #endif
+
+    // --- volumes of several builders ---
+    auto fill=[](float x){ return [x](std::vector<float>& b){ std::fill(b.begin(),b.end(),x); }; };
+    auto put=[](size_t at,float x){ return [at,x](std::vector<float>& b){ b[at]=x; }; };
+    volumes("first builder: NaN first",kFirst,put(0,nan),1);
+    volumes("first builder: all NaN",kFirst,fill(nan),1);
+    volumes("first builder: -inf in it",kFirst,put(100,-inf),1);
+    volumes("later builder: NaN in it",kLater,put(100,nan),0);
+    volumes("later builder: NaN first",kLater,put(0,nan),0);
+    volumes("later builder: all NaN",kLater,fill(nan),0);
+    volumes("later builder: NaN, then a constant",kLater,[&](std::vector<float>& b){ std::fill(b.begin(),b.end(),100.f); b[0]=nan; },0);
+    volumes("later builder: -inf in it",kLater,put(100,-inf),0);
+    for(float x:{-big,big}){ const std::string value=x<0?"-3.4e38":"3.4e38";   // common no-data values
+        volumes("all builders: one "+value,kAll,put(100,x),-1);
+        volumes("all builders: "+value+" first",kAll,put(0,x),-1);
+        volumes("all builders: many "+value,kAll,[&](std::vector<float>& b){ for(float& v:b) if(g()%5==0) v=x; },-1);
+        volumes("first builder: one "+value,kFirst,put(100,x),-1);
+        volumes("later builder: one "+value,kLater,put(100,x),-1); }
+    volumes("all builders: one 3e33",kAll,put(100,3e33f),-1);   // just beyond the limit from which on there are two sets
+    volumes("all builders: NaN first or one +inf",kAll,[&](std::vector<float>& b){ if(g()%2) b[0]=nan; else b[100]=inf; },-1);
+    if(!gUnusable) failed("limits","no case had infinite or NaN limits");
 
     // --- the block loop is what counts the values inside the bins ---
     { Builder b; b.AddValue(0.f); b.AddValue(1.f); std::vector<bpUInt32> counts; std::vector<float> v(1003,0.25f);
