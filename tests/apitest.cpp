@@ -1598,14 +1598,15 @@ static int onFillPoll(void* user){
 
 // No fill thread left once the call has returned (join() returns a moment before the thread leaves
 // /proc/self/task, as for the writeback helper above).
-static int fillThreadsLeft(){
-    int n = fillThreads();
+static int leftOf(int (*threads)()){
+    int n = threads();
     for(int i = 0; i < 100 && n; ++i){
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        n = fillThreads();
+        n = threads();
     }
     return n;
 }
+static int fillThreadsLeft(){ return leftOf(fillThreads); }
 
 // The process's threads (Linux: /proc/self/task; elsewhere 0, so that the checks with it hold by themselves), and
 // their names with how many have each (for a failure's message).
@@ -2362,7 +2363,7 @@ int main(int argc, char** argv){
                       s.message.find("CamA_t0000.zarr") != std::string::npos,
                       tag + "ReadFailed, naming the Zarr (" + s.message + ")");
                 check(!fs::exists(out) && !fs::exists(out.string() + ".partial"), tag + "no output and no partial file");
-                check(helperThreads() == 0 && fillThreads() == 0 && (round == 1 || after <= before),
+                check(leftOf(helperThreads) == 0 && fillThreadsLeft() == 0 && (round == 1 || after <= before),
                       tag + "no thread left (" + std::to_string(before) + " threads before the call, " +
                       std::to_string(after) + " after" + (after > before ? ": " + namesBefore + " -> " + threadNames() : "") + ")");
                 Recorder rec2;

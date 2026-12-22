@@ -693,7 +693,8 @@ static void onFault(int signalNumber, siginfo_t* info, void*){
         before = now;
     }
     gWaitedMeanwhile = before;
-    if(gFailAfter > 0) gFailAllocation = gFailAfter.load();
+    const long after = gFailAfter.exchange(0);   // one failure, also where the page lies in two chunks (16 KB pages)
+    if(after > 0) gFailAllocation = after;
     mprotect(gPage, gPageBytes, PROT_READ | PROT_WRITE);
 }
 
@@ -727,6 +728,8 @@ static void handOverTests(const fs::path& work){
     sigaction(SIGBUS, &set, &bus);
     gPageBytes = (size_t)sysconf(_SC_PAGESIZE);
     auto holdUp = [&](size_t chunk){   // chunk: in the order they are taken, z then y
+        // a conversion that failed or was cancelled may have ended before it read the last page
+        if(gPage) mprotect(gPage, gPageBytes, PROT_READ | PROT_WRITE);
         const size_t y = chunk % (size_t)level.nch[1]*(size_t)level.block[1], z = chunk/(size_t)level.nch[1]*(size_t)level.block[2];
         gPage = (char*)v + (((z*(size_t)d[1] + y)*(size_t)d[0]*2 + gPageBytes - 1)/gPageBytes)*gPageBytes;
         gHeldUp = 0;
@@ -761,7 +764,8 @@ static void handOverTests(const fs::path& work){
     probe.workers = 16;
     for(const std::string mode : {"buffered", "direct"}){
         setenv("PIW_ENGINE_IO", mode.c_str(), 1);
-        {   // the chunks before the one held up fill segments, whose write fails
+        bool held = false;   // the write may fail before a thread reads the page: then again
+        for(int attempt = 0; attempt < 20 && !held; ++attempt){   // the chunks before the one held up fill segments, whose write fails
             holdUp(9);
             struct rlimit before;
             getrlimit(RLIMIT_FSIZE, &before);
@@ -773,9 +777,11 @@ static void handOverTests(const fs::path& work){
             s = writeSame<uint16_t>(out.string(), d, 1, 1, block, v);
             setrlimit(RLIMIT_FSIZE, &before);
             signal(SIGXFSZ, handler);
-            check(s.code == piw::Code::WriteFailed && s.message.find(std::strerror(EFBIG)) != std::string::npos && gHeldUp > 0 && gone(),
+            held = gHeldUp > 0;
+            check(s.code == piw::Code::WriteFailed && s.message.find(std::strerror(EFBIG)) != std::string::npos && gone(),
                   mode + ", a failed write with a thread held up (" + std::to_string(gHeldUp) + "): " + s.message);
         }
+        check(held, mode + ": no thread was ever held up while a write failed");
         bool cancelled = false;   // the thread held up may be the one that asks: then there is no cancel
         for(int attempt = 0; attempt < 20 && !cancelled; ++attempt){
             holdUp(5 + (size_t)attempt);
