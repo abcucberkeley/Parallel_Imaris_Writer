@@ -115,9 +115,25 @@ inline uint64_t rbe(const uint8_t* d,int nb){ uint64_t v=0; for(int i=0;i<nb;i++
 // bytes (at least CHUNK_HEADER + LZ4_compressBound(nb)); returns the bytes written, 0 if LZ4 failed (or nb is beyond
 // what one LZ4 block takes).
 const size_t CHUNK_HEADER=16;
+// n bytes as one LZ4 block without a match: longer than n (by 1 + 1 for every 255), within LZ4_compressBound(n).
+inline int lz4Literals(const char* src,char* dst,int n){
+    char* d=dst+1; int rest=n-15;
+    if(rest<0) *dst=(char)(n<<4);
+    else{ *dst=(char)0xf0; for(;rest>=255;rest-=255) *d++=(char)0xff; *d++=(char)rest; }
+    memcpy(d,src,(size_t)n);
+    return (int)(d-dst)+n;
+}
+// LZ4_compress_default, but never exactly n bytes: readers of the filter take a block as long as its data as stored
+// raw. LZ4 is tried again with less effort, then the bytes are stored as literals. cap: at least LZ4_compressBound(n).
+// third_party/imariswriter/overrides/writer/bpLZ4.cxx is a copy: both writers must give the same bytes.
+inline int lz4Block(const char* src,char* dst,int n,int cap){
+    int c=LZ4_compress_default(src,dst,n,cap);
+    for(int effort=2;c==n&&effort<=1024;effort*=2) c=LZ4_compress_fast(src,dst,n,cap,effort);
+    return c==n?lz4Literals(src,dst,n):c;
+}
 inline size_t encodeChunkTo(const uint8_t* sh,size_t nb,uint8_t* out,size_t cap){
     if(nb>(size_t)LZ4_MAX_INPUT_SIZE) return 0;
-    const int c=LZ4_compress_default((const char*)sh,(char*)out+CHUNK_HEADER,(int)nb,(int)(cap-CHUNK_HEADER));
+    const int c=lz4Block((const char*)sh,(char*)out+CHUNK_HEADER,(int)nb,(int)(cap-CHUNK_HEADER));
     if(c<=0) return 0;
     wbe(out,nb,8); wbe(out+8,nb,4); wbe(out+12,(uint64_t)c,4);
     return CHUNK_HEADER+(size_t)c;

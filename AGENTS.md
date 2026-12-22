@@ -127,6 +127,7 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
 - float32: NaN, infinities and no-data values such as -3.4e38 stay in the voxels; the display limits (`HistogramMin`,
   `HistogramMax`, `ColorRange`) are finite. Through 1.4.0 these could be `nan` or `inf`, and +inf and a few other
   values hung the conversion.
+- Files up to 1.4.0 can hold a chunk stored at its raw size: h5py and Imaris misread it, not `read_ims`.
 - 3-D only; `uint8`, `uint16`, `uint32` and `float32`; no RGB TIFFs; `-C` splits a TIFF along Z only. The
   single-file cluster steps need a shared POSIX file system and are not on Windows, where paths are written with `/`.
 - Exit status: 0 done; 1 any error (one `ERROR:` line on stderr); 2 a subcommand's usage error (a `usage:`

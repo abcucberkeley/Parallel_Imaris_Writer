@@ -230,6 +230,21 @@ more, such as the no-data values -3.4e38 and 3.4e38 among ordinary ones. `Histog
     they were on x86-64.
   - `layoutBin` in `src/imscore.h` holds the same rule for the cluster steps.
 
+### No block is exactly as long as its data
+
+In the format of HDF5's LZ4 filter (32004) a block whose stored size is its raw size is not compressed,
+and readers copy it. ImarisWriter stores LZ4's output always, so a chunk that LZ4 happened to give
+exactly its raw size (random bytes behind a run of zeros of about 1/255 of the chunk, for instance) was
+read as wrong voxels by h5py with HDF5's own plugin, by Imaris's reader (checked with ImarisConvert) and,
+up to 1.4.0, by `read_ims`.
+
+- `writer/bpLZ4.cxx`
+  - Such a block, and no other, is compressed again with `LZ4_compress_fast` and a growing
+    acceleration until its size differs, and else stored as literals, which is always longer.
+    `src/imscore.h` (`lz4Block`) does the same for the engine and the cluster steps, and the
+    `chunkSize` test compares them.
+  - The capacity passed to LZ4 leaves out the 16 bytes of the header, which are in the same buffer.
+
 ### The file format does not depend on the HDF5 library's defaults
 
 - `writer/bpWriterHDF5.cxx`

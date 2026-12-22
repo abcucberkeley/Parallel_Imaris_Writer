@@ -829,6 +829,13 @@ if(PIW_BUILD_TESTS)
     target_include_directories(engineTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
     set_tests_properties(engine PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
+    # No chunk is stored with exactly its raw size, which HDF5's LZ4 filter reads as not compressed: the
+    # engine, ImarisWriter and a tile plan's tasks (not on Windows); and readIms of files that have one.
+    piw_add_test(chunkSize tests/chunksizetest.cpp LIBS ${PIW_LINK_LIBRARIES})
+    target_sources(chunkSizeTest PRIVATE $<TARGET_OBJECTS:piw_core>)
+    target_include_directories(chunkSizeTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
+    set_tests_properties(chunkSize PROPERTIES TIMEOUT 300)
+
     # imscompare: compares two .ims files chunk by chunk (--all: also the metadata),
     # --map (t,c) pairs between files, or checks one (--deep). A test and validation
     # tool (HDF5 + lz4 only): staged next to the test binaries, never released.
