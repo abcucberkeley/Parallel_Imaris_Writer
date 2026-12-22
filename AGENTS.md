@@ -106,7 +106,7 @@ cluster steps) and `src/mono.h`: all `noexcept`, all return a `piw::Status` but 
 | `SLURM_MEM_PER_NODE`, `SLURM_MEM_PER_CPU`, `SLURM_CPUS_PER_TASK` | read by `task` to size its `/dev/shm` staging |
 | `PIW_BUILD_JOBS` | parallel jobs of `python/setup.py`'s CMake build (default: the CPUs it may use) |
 
-Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`buffered`, `direct`, `einval`), `PIW_VERIFY_READERS`, `PIW_VERIFY_QUEUE`, `PIW_VERIFY_STAGE`, `PIW_VERIFY_SEGMENT`, `PIW_VERIFY_READFAIL`, `PIW_FAILTEST_TIMEOUT`.
+Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`buffered`, `direct`, `einval`), `PIW_ENGINETEST_LONG`, `PIW_VERIFY_READERS`, `PIW_VERIFY_QUEUE`, `PIW_VERIFY_STAGE`, `PIW_VERIFY_SEGMENT`, `PIW_VERIFY_READFAIL`, `PIW_FAILTEST_TIMEOUT`.
 
 ### Threads and memory
 
@@ -168,7 +168,7 @@ libuuid step calls make). Without the two `PIW_` options it builds only the prog
 ```sh
 ctest --test-dir build -N                                          # lists the tests; -R <name> runs one
 ctest --test-dir build -R roundtrip --output-on-failure            # quick: seconds
-ctest --test-dir build --output-on-failure                         # the suite: 2 to 7 min on 8 cores
+ctest --test-dir build --output-on-failure                         # the suite: about 2 min on 8 cores
 ctest --test-dir build -R runtimeIsolation -V --no-tests=error     # what each binary binds to the readers
 ```
 
@@ -188,6 +188,7 @@ PYTHONPATH=python python python/tests/test_python.py
 
 | Tests | Need | Run |
 |---|---|---|
+| the engine's long matrix | 1 to 3 min | `PIW_ENGINETEST_LONG=1` and `ctest -R engine`: after changes to `src/engine.cpp` |
 | sanitizers | a fresh build folder, `-DPIW_SANITIZE=address` or `thread`, `-DCMAKE_BUILD_TYPE=RelWithDebInfo` | the suite: after changes to threads, buffers or error paths |
 | the finisher at scale | disk for a sparse file of the raw size | `monoScaleTest` with a size (`tests/monoscaletest.cpp`): after changes to `src/mono.cpp` |
 | many machines | a shared POSIX file system, a job system | the README's cluster examples: after changes to claims, staging or the finish |

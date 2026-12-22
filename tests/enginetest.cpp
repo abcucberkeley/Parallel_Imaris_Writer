@@ -7,7 +7,7 @@
 //     and small images, 1 to 3 channels and time points, blocks that do and do not fit the chunks, 1 to 24 threads,
 //     random, constant, all-zero and mostly-zero voxels, X-fastest and Z-fastest sources, and Zarr inputs in -C slabs
 //     that cut the chunks. The cancel polls are ImarisWriter's in number; the progress never decreases and ends at 1;
-//   - the same bytes (with a fixed clock: HDF5 stores times) for 1, 3, 7, 16 and 24 threads;
+//   - the same bytes (with a fixed clock: HDF5 stores times) for 1, 3 and 24 threads (long: 7 and 16 too);
 //   - the places: every group, attribute, histogram and the thumbnail in front of the chunks and nothing but the chunk
 //     indexes behind them, for up to 100 time points and 9 channels; and equal files when the room in front is too small;
 //   - the chunks' hand-over in order, with a thread that is held up in one chunk (a source page that faults) while the
@@ -15,6 +15,8 @@
 //     allocation while chunks wait end the call; and every allocation of the engine's threads failing once;
 //   - the ways of writing (PIW_ENGINE_IO: through the page cache, past it, and with the first direct write refused)
 //     give equal files; a cancel at any poll and a failed write in each end at once, with no file and no thread left.
+// PIW_ENGINETEST_LONG=1 runs the long matrix (several times the time): uint8 through every image too, larger Zarr
+// inputs, more thread counts, more chunks held up, more failed allocations.
 // Reports "skipped" (exit status 77) on Windows, where the engine is not built.
 //   usage: engineTest <path-to-parallelimariswriter (not used)> [workdir]
 #include <cstdio>
@@ -291,6 +293,8 @@ static void compareFiles(const fs::path& iw, const fs::path& engine, const std::
     if(!same) imsPrintReport(report, stdout, 10);
 }
 
+static bool gLong = false;   // PIW_ENGINETEST_LONG=1
+
 typedef std::array<uint64_t, 3> Dims;
 static std::string text(const Dims& d){ return std::to_string(d[0]) + "x" + std::to_string(d[1]) + "x" + std::to_string(d[2]); }
 
@@ -387,7 +391,7 @@ template<class T> static void sizeTests(const fs::path& work){
         {{{700, 500, 33}}, 1, 25, {{256, 256, 256}}, 24, Data::Noise, false},
         {{{513, 257, 129}}, 1, 5, {{128, 128, 128}}, 1, Data::Constant, false},
     };
-    for(const Case& c : special) fileTest<T>(work, c);
+    if(sizeof(T) == 2 || gLong) for(const Case& c : special) fileTest<T>(work, c);
 }
 
 static bool equalBytes(const fs::path& a, const fs::path& b){
@@ -402,11 +406,12 @@ static bool equalBytes(const fs::path& a, const fs::path& b){
     }
     return fa.eof() && fb.eof();
 }
-// Writes the file with 1, 3, 7, 16 and 24 of the engine's threads, whatever the CPUs: always the same bytes.
+// Writes the file with 1, 3 and 24 (long: also 7 and 16) of the engine's threads, whatever the CPUs: always the same bytes.
 template<class F> static void sameBytes(const fs::path& work, const std::string& what, const F& write){
     gClockStands = true;
     const fs::path first = work/"threads1.ims", other = work/"threads.ims";
     for(const int threads : {1, 3, 7, 16, 24}){
+        if(!gLong && (threads == 7 || threads == 16)) continue;
         piw::detail::engineProbe().workers = threads;
         const piw::Status s = write((threads == 1 ? first : other).string());
         check(s.ok(), what + ", " + std::to_string(threads) + " of the engine's threads: " + s.message);
@@ -445,7 +450,7 @@ template<class T> static void sameBytesTests(const fs::path& work){
 
 static void slabTests(const fs::path& work){
     std::printf("[Zarr inputs in slabs]\n");
-    const Dims d = {{410, 333, 150}};
+    const Dims d = gLong ? Dims{{410, 333, 150}} : Dims{{210, 173, 70}};
     std::vector<std::vector<std::string>> files(2);
     for(int c = 0; c < 2; ++c) for(int t = 0; t < 2; ++t){
         const std::vector<uint16_t> v = makeVolume<uint16_t>(d, t ? Data::Corner : Data::Camera, (unsigned)(10*c + t));
@@ -484,7 +489,7 @@ static void slabTests(const fs::path& work){
         o.hasBlockSize = true;
         o.hasProcessBlock = s.process[0] > 0;
         o.hasBoundingBox = s.box;
-        const uint64_t box[6] = {13, 20, 5, 400, 331, 140};
+        const uint64_t box[6] = {13, 20, 5, d[0] - 10, d[1] - 2, d[2] - 10};
         for(int a = 0; a < 3; ++a){ o.blockSize[a] = s.block[a]; o.processBlock[a] = s.process[a]; }
         for(int a = 0; a < 6; ++a) o.boundingBox[a] = box[a];
         o.numThreads = s.threads;
@@ -730,6 +735,7 @@ static void handOverTests(const fs::path& work){
     piw::Status s = writeSame<uint16_t>(plain.string(), d, 1, 1, block, v);
     check(s.ok(), "not held up: " + s.message);
     for(const int workers : {8, 64}) for(const size_t chunk : {(size_t)0, (size_t)1, (size_t)9}){
+        if(!gLong && chunk == 1) continue;
         probe.workers = workers;
         holdUp(chunk);
         s = writeSame<uint16_t>(out.string(), d, 1, 1, block, v);
@@ -777,7 +783,8 @@ static void handOverTests(const fs::path& work){
         check(cancelled, mode + ": never cancelled while 20 chunks waited");
         gQuietMs = 100;
         int failed = 0;
-        for(long n = 1; n <= 12; ++n){   // the thread that goes on hands its chunk in: the map, the copies, the segments ...
+        const int step = gLong ? 1 : 2;
+        for(long n = 1; n <= 12; n += step){   // the thread that goes on hands its chunk in: the map, the copies, the segments ...
             holdUp(5);
             gFailAfter = n;
             tMayFail = true;
@@ -791,7 +798,7 @@ static void handOverTests(const fs::path& work){
             fs::remove(out);
         }
         gQuietMs = 300;
-        check(failed >= 6, mode + ": only " + std::to_string(failed) + " failed allocations while chunks waited");
+        check(failed >= 6/step, mode + ": only " + std::to_string(failed) + " failed allocations while chunks waited");
     }
     unsetenv("PIW_ENGINE_IO");
     probe.workers = 0;
@@ -817,7 +824,7 @@ static void allocationTests(const fs::path& work){
         setenv("PIW_ENGINE_IO", mode.c_str(), 1);
         piw::detail::engineProbe().workers = 6;
         int failed = 0, survived = 0;
-        for(long n = 1; survived < 3 && n < 5000; n += 1 + n/40){
+        for(long n = 1; survived < 3 && n < 5000; n += 1 + n/(gLong ? 40 : 10)){
             Watch w;
             w.cancelAt = 1 + 8*7*2;   // the polls: one before the volume, one a block
             piw::Callbacks cb = callbacksFor(w);
@@ -845,6 +852,8 @@ int main(int argc, char** argv){
     const fs::path work = argc > 2 ? fs::path(argv[2]) : fs::temp_directory_path()/"piw_enginetest";
     fs::remove_all(work); fs::create_directories(work);
     unsetenv("PIW_ENGINE"); unsetenv("PIW_ENGINE_IO");
+    const char* const longRun = std::getenv("PIW_ENGINETEST_LONG");
+    gLong = longRun && std::strcmp(longRun, "1") == 0;
     kernelTests<uint8_t>();
     kernelTests<uint16_t>();
     shuffleTest();
@@ -853,7 +862,7 @@ int main(int argc, char** argv){
 #if defined(__linux__)
     // not every one: a small image's threads may start after its only polls
     std::printf("  the engine's threads were seen in %d files\n", gEngineFiles);
-    check(gEngineFiles >= 16, "the files compared were not written by the engine");
+    check(gEngineFiles >= (gLong ? 16 : 11), "the files compared were not written by the engine");
 #endif
     slabTests(work);
     writeTests(work);

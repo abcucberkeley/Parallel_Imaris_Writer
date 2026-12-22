@@ -763,12 +763,6 @@ Status readThumbnailVolumes(const std::string& partial,const std::vector<MonoIdx
         if(!s.ok()) return Status(s.code,"thumbnail of timepoint 0, channel "+std::to_string(c)+": "+s.message); }
     return Status();
 }
-// The volumes' bytes as samples of type T
-template<class T> std::vector<std::vector<T> > typedVolumes(const std::vector<std::vector<uint8_t> >& vol){
-    std::vector<std::vector<T> > v(vol.size());
-    for(size_t c=0;c<vol.size();c++){ v[c].resize(vol[c].size()/sizeof(T)); if(!vol[c].empty()) memcpy(v[c].data(),vol[c].data(),v[c].size()*sizeof(T)); }
-    return v;
-}
 // /Thumbnail, where ImarisWriter writes it: after /DataSetInfo, coloured as its channels.
 Status writeThumbnail(hid_t f,const std::vector<MonoIdxLevel>& geo,const imscore::Manifest& im,
                       const std::vector<std::vector<uint8_t> >& vol,const std::vector<imscore::ChannelDisplay>& display){
@@ -776,9 +770,8 @@ Status writeThumbnail(hid_t f,const std::vector<MonoIdxLevel>& geo,const imscore
     for(const MonoIdxLevel& g:geo){ imscore::Vec3 v={{g.size[0],g.size[1],g.size[2]}}; sizes.push_back(v); }
     float ext[3]; imscore::imsExtentMax(im.X,im.Y,im.Z,im.vox,ext);
     const unsigned dt=geo[0].dtype;
-    imscore::Status s=dt==MONO_U8?imsthumb::writeThumbnail(f,sizes,vol,display,ext)
-                     :dt==MONO_F32?imsthumb::writeThumbnail(f,sizes,typedVolumes<float>(vol),display,ext)
-                     :imsthumb::writeThumbnail(f,sizes,typedVolumes<uint16_t>(vol),display,ext);
+    const imsthumb::Sample type=dt==MONO_U8?imsthumb::Sample::UInt8:dt==MONO_F32?imsthumb::Sample::Float32:imsthumb::Sample::UInt16;
+    imscore::Status s=imsthumb::writeThumbnailOfBytes(f,sizes,vol,type,display,ext);
     return s.ok()?Status():Status(Code::WriteFailed,s.message);
 }
 // Every writer's sidecar must name a range that the claims journal gives its owner.

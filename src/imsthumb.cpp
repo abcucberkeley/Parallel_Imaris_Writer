@@ -8,6 +8,8 @@
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop
 #endif
+#include <algorithm>
+#include <cstddef>
 #include <string>
 
 namespace imsthumb {
@@ -26,23 +28,50 @@ bpConverterTypes::cColorInfo colorInfo(const imscore::ChannelDisplay& d){
     c.mOpacity = d.opacity; c.mRangeMin = d.rangeMin; c.mRangeMax = d.rangeMax; c.mGammaCorrection = d.gamma;
     return c;
 }
+// All the builder takes from a volume, as a volume of two slices: the maximum along Z (from 0 up, as the builder
+// starts, so that a NaN or a negative value counts as 0) and the middle slice, which is slice 2/2 of the two.
 template<class T>
-imscore::Status build(const std::vector<imscore::Vec3>& levelSizes, const std::vector<std::vector<T> >& volumes,
+std::vector<T> twoSlices(const T* voxels, const bpVec3& size){
+    const size_t n = (size_t)(size[0] * size[1]);
+    std::vector<T> slices(2 * n);
+    T* const maximum = slices.data();
+    for(bpSize z = 0; z < size[2]; z++){
+        const T* const slice = voxels + (size_t)z * n;
+        for(size_t i = 0; i < n; i++) maximum[i] = slice[i] > maximum[i] ? slice[i] : maximum[i];
+    }
+    std::copy(voxels + (size_t)(size[2] / 2) * n, voxels + (size_t)(size[2] / 2 + 1) * n, slices.begin() + (std::ptrdiff_t)n);
+    return slices;
+}
+template<class T>
+struct Volume { const T* voxels; size_t count; };
+template<class T>
+imscore::Status build(const std::vector<imscore::Vec3>& levelSizes, const std::vector<Volume<T> >& volumes,
                       const std::vector<imscore::ChannelDisplay>& display, const float extentMax[3], Thumbnail& out){
     out = Thumbnail();
     if(levelSizes.empty() || volumes.empty()) return imscore::Status::fail("thumbnail: no levels or no channels");
     if(display.size() != volumes.size()) return imscore::Status::fail("thumbnail: " + std::to_string(volumes.size()) + " channels but "
                                                                      + std::to_string(display.size()) + " channel colours");
-    const std::vector<bpVec3> sizes = sizesOf(levelSizes);
+    std::vector<bpVec3> sizes = sizesOf(levelSizes);
     const bpSize r = bpComputeThumbnailIndexR(THUMBNAIL_SIZE, sizes);
     const bpSize n = sizes[r][0] * sizes[r][1] * sizes[r][2];
     for(size_t c = 0; c < volumes.size(); c++)
-        if(volumes[c].size() != n) return imscore::Status::fail("thumbnail: channel " + std::to_string(c) + " has " + std::to_string(volumes[c].size())
+        if(volumes[c].count != n) return imscore::Status::fail("thumbnail: channel " + std::to_string(c) + " has " + std::to_string(volumes[c].count)
                                                                + " voxels, level " + std::to_string(r) + " has " + std::to_string(n));
-    // one block per channel: the whole level (only level r's block size is used)
+    // The builder visits every slice for each of its pixels, on one thread: with two slices in place of the level's
+    // it takes milliseconds, not tenths of a second. Z counts for nothing else in it.
+    std::vector<std::vector<T> > slices;
+    std::vector<Volume<T> > blocks = volumes;
+    if(sizes[r][2] > 2){
+        for(size_t c = 0; c < volumes.size(); c++){
+            slices.push_back(twoSlices(volumes[c].voxels, sizes[r]));
+            blocks[c] = Volume<T>{ slices.back().data(), slices.back().size() };
+        }
+        sizes[r][2] = 2;
+    }
+    // one block per channel (only level r's block size is used)
     bpThumbnailBuilder<T> builder(THUMBNAIL_SIZE, sizes, sizes, volumes.size());
     for(size_t c = 0; c < volumes.size(); c++)
-        builder.StartCopyDataBlock(bpConstMemoryBlock<T>(volumes[c].data(), n, []{}), 0, 0, 0, 0, c, r);
+        builder.StartCopyDataBlock(bpConstMemoryBlock<T>(blocks[c].voxels, blocks[c].count, []{}), 0, 0, 0, 0, c, r);
     std::vector<bpConverterTypes::cColorInfo> colors;
     for(const imscore::ChannelDisplay& d : display) colors.push_back(colorInfo(d));
     const bpConverterTypes::cImageExtent extent = { 0, 0, 0, extentMax[0], extentMax[1], extentMax[2] };
@@ -59,7 +88,7 @@ size_t thumbnailLevel(const std::vector<imscore::Vec3>& levelSizes){
 
 namespace {
 template<class T>
-imscore::Status buildCaught(const std::vector<imscore::Vec3>& levelSizes, const std::vector<std::vector<T> >& volumes,
+imscore::Status buildCaught(const std::vector<imscore::Vec3>& levelSizes, const std::vector<Volume<T> >& volumes,
                             const std::vector<imscore::ChannelDisplay>& display, const float extentMax[3], Thumbnail& out){
     try{ return build(levelSizes, volumes, display, extentMax, out); }
     catch(const std::exception& e){ return imscore::Status::fail(std::string("thumbnail: ") + e.what()); }
@@ -67,7 +96,19 @@ imscore::Status buildCaught(const std::vector<imscore::Vec3>& levelSizes, const 
     catch(...){ return imscore::Status::fail("thumbnail: unexpected error"); }
 }
 template<class T>
-imscore::Status buildAndWrite(hid_t file, const std::vector<imscore::Vec3>& levelSizes, const std::vector<std::vector<T> >& volumes,
+std::vector<Volume<T> > asVolumes(const std::vector<std::vector<T> >& volumes){
+    std::vector<Volume<T> > v;
+    for(const std::vector<T>& volume : volumes) v.push_back(Volume<T>{ volume.data(), volume.size() });
+    return v;
+}
+template<class T>
+std::vector<Volume<T> > volumesInBytes(const std::vector<std::vector<uint8_t> >& volumes){
+    std::vector<Volume<T> > v;
+    for(const std::vector<uint8_t>& volume : volumes) v.push_back(Volume<T>{ reinterpret_cast<const T*>(volume.data()), volume.size() / sizeof(T) });
+    return v;
+}
+template<class T>
+imscore::Status buildAndWrite(hid_t file, const std::vector<imscore::Vec3>& levelSizes, const std::vector<Volume<T> >& volumes,
                               const std::vector<imscore::ChannelDisplay>& display, const float extentMax[3]){
     Thumbnail t; imscore::Status s = buildCaught(levelSizes, volumes, display, extentMax, t);
     return s.ok() ? writeThumbnail(file, t) : s;
@@ -76,15 +117,15 @@ imscore::Status buildAndWrite(hid_t file, const std::vector<imscore::Vec3>& leve
 
 imscore::Status buildThumbnail(const std::vector<imscore::Vec3>& levelSizes, const std::vector<std::vector<uint16_t> >& volumes,
                                const std::vector<imscore::ChannelDisplay>& display, const float extentMax[3], Thumbnail& out){
-    return buildCaught(levelSizes, volumes, display, extentMax, out);
+    return buildCaught(levelSizes, asVolumes(volumes), display, extentMax, out);
 }
 imscore::Status buildThumbnail(const std::vector<imscore::Vec3>& levelSizes, const std::vector<std::vector<uint8_t> >& volumes,
                                const std::vector<imscore::ChannelDisplay>& display, const float extentMax[3], Thumbnail& out){
-    return buildCaught(levelSizes, volumes, display, extentMax, out);
+    return buildCaught(levelSizes, asVolumes(volumes), display, extentMax, out);
 }
 imscore::Status buildThumbnail(const std::vector<imscore::Vec3>& levelSizes, const std::vector<std::vector<float> >& volumes,
                                const std::vector<imscore::ChannelDisplay>& display, const float extentMax[3], Thumbnail& out){
-    return buildCaught(levelSizes, volumes, display, extentMax, out);
+    return buildCaught(levelSizes, asVolumes(volumes), display, extentMax, out);
 }
 
 imscore::Status writeThumbnail(hid_t file, const Thumbnail& t){
@@ -105,15 +146,21 @@ imscore::Status writeThumbnail(hid_t file, const Thumbnail& t){
 
 imscore::Status writeThumbnail(hid_t file, const std::vector<imscore::Vec3>& levelSizes, const std::vector<std::vector<uint16_t> >& volumes,
                                const std::vector<imscore::ChannelDisplay>& display, const float extentMax[3]){
-    return buildAndWrite(file, levelSizes, volumes, display, extentMax);
+    return buildAndWrite(file, levelSizes, asVolumes(volumes), display, extentMax);
 }
 imscore::Status writeThumbnail(hid_t file, const std::vector<imscore::Vec3>& levelSizes, const std::vector<std::vector<uint8_t> >& volumes,
                                const std::vector<imscore::ChannelDisplay>& display, const float extentMax[3]){
-    return buildAndWrite(file, levelSizes, volumes, display, extentMax);
+    return buildAndWrite(file, levelSizes, asVolumes(volumes), display, extentMax);
 }
 imscore::Status writeThumbnail(hid_t file, const std::vector<imscore::Vec3>& levelSizes, const std::vector<std::vector<float> >& volumes,
                                const std::vector<imscore::ChannelDisplay>& display, const float extentMax[3]){
-    return buildAndWrite(file, levelSizes, volumes, display, extentMax);
+    return buildAndWrite(file, levelSizes, asVolumes(volumes), display, extentMax);
+}
+imscore::Status writeThumbnailOfBytes(hid_t file, const std::vector<imscore::Vec3>& levelSizes, const std::vector<std::vector<uint8_t> >& volumes, Sample type,
+                                      const std::vector<imscore::ChannelDisplay>& display, const float extentMax[3]){
+    if(type == Sample::UInt8) return buildAndWrite(file, levelSizes, asVolumes(volumes), display, extentMax);
+    if(type == Sample::UInt16) return buildAndWrite(file, levelSizes, volumesInBytes<uint16_t>(volumes), display, extentMax);
+    return buildAndWrite(file, levelSizes, volumesInBytes<float>(volumes), display, extentMax);
 }
 
 }  // namespace imsthumb
