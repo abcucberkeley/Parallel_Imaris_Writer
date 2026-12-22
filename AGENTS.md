@@ -137,7 +137,7 @@ Tests only: `PIW_VERIFY_READERS`, `PIW_VERIFY_QUEUE`, `PIW_VERIFY_STAGE`, `PIW_V
 ```text
 src/                       the converter, the command line (cli.cpp), the cluster steps, the API headers
 python/                    the Python package, its bindings, setup.py, tests/ and tools/
-tests/                     the C++ tests: each makes its own data and runs the release folder's program
+tests/                     the C++ tests: each makes its own data; most run the release folder's program
 third_party/imariswriter/  modified ImarisWriter files used in place of upstream's (its README lists the changes)
 licenses/                  third-party license files; python/ holds copies of these and of LICENSE and THIRD_PARTY_NOTICES.md
 ```

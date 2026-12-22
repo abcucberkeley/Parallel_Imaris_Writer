@@ -8,7 +8,10 @@
 //      whose value differs along every axis: exit code 0; level 0 equals the input
 //      byte for byte; ImageSizeX/Y/Z, DataSetInfo/Image X/Y/Z and ExtMax0/1/2 match
 //      the shape and -v; level 1 is the 2x2x2 box average of level 0 over the axes
-//      that halved; the level-0 Histogram counts every voxel; /Thumbnail/Data exists. The
+//      that halved; the level-0 Histogram counts every voxel, and for uint32 and float32 (whose
+//      bins ImarisWriter adapts to the values) each bin of the level-0 Histogram1024 holds the
+//      number of voxels in its range, the padding of the partial chunks not counted;
+//      /Thumbnail/Data exists. The
 //      dataset's type is the input's (uint32 stays an unsigned 32-bit integer, not float).
 //   1b. -B 10,5,20,74,37,84 on that uint16 volume, TIFF and Zarr, alone and with -C (Zarr
 //      32,32,32; TIFF 1000,1000,16, Z-slabs): level 0 is the sub-volume, byte for byte.
@@ -177,6 +180,35 @@ static double attrNumber(const fs::path& ims, const std::string& obj, const std:
     return std::strtod(s->c_str(), nullptr);
 }
 
+// The bins of ImarisWriter's adaptive histogram (uint32, float32) of level 0 against the voxels. Its 1000 bins have a
+// width that is a power of two and lie on multiples of it, whatever the order the voxels came in (for values such as
+// value()'s, whose bin limits a float holds exactly), so for a volume of up to 64 blocks (one histogram, nothing
+// merged) every bin's count is exact. The file has the bins without the empty ones at the ends (at least 257), and
+// HistogramMin1024 and HistogramMax1024, which GetHistogram scales by 1000/999: n bins span
+// (max - min) * 0.999 * n / (n - 1), and min lies inside the first bin.
+template<typename T> static void adaptiveHistogramCheck(const fs::path& ims, const std::vector<T>& in){
+    const std::string group = imsutil::datasetGroup(0, 0, 0);
+    const std::vector<uint64_t> h = imsReadHistogram(ims, 0, 0, 0, "Histogram1024");
+    const double mn = attrNumber(ims, group, "HistogramMin1024"), mx = attrNumber(ims, group, "HistogramMax1024");
+    check(h.size() >= 257 && h.size() <= 1000 && mx > mn, "level 0 Histogram1024 has " + std::to_string(h.size()) + " bins from " +
+          std::to_string(mn) + " to " + std::to_string(mx));
+    if(h.size() < 2 || !(mx > mn)) return;
+    const double stored = (mx - mn) * 0.999 / (double)(h.size() - 1), width = std::exp2(std::round(std::log2(stored)));
+    check(std::fabs(stored / width - 1) < 1e-3, "level 0 Histogram1024: bin width " + std::to_string(stored) + " is not a power of two");
+    const double first = std::floor(mn / width + 0.01) * width;   // 0.01: the attributes have 3 decimals
+    std::vector<uint64_t> want(h.size(), 0);
+    uint64_t outside = 0;
+    for(T v : in){
+        const double k = std::floor(((double)v - first) / width);
+        if(k >= 0 && k < (double)want.size()) ++want[(size_t)k]; else ++outside;
+    }
+    check(outside == 0, "level 0 Histogram1024: " + std::to_string(outside) + " voxels lie outside its bins");
+    size_t differ = 0, at = 0;
+    for(size_t k = 0; k < h.size(); k++) if(h[k] != want[k] && differ++ == 0) at = k;
+    check(differ == 0, "level 0 Histogram1024: " + std::to_string(differ) + " of " + std::to_string(h.size()) + " bins differ from the voxels', first bin " +
+          std::to_string(at) + ": " + std::to_string(h[at]) + ", expected " + std::to_string(want[at]));
+}
+
 // Case 1: one volume of type T through one reader.
 template<typename T> static void volumeCase(const std::string& exe, const std::string& reader, const fs::path& work){
     const Shape s = {149, 129, 101};
@@ -236,6 +268,7 @@ template<typename T> static void volumeCase(const std::string& exe, const std::s
     uint64_t total = 0;
     for(uint64_t c : h) total += c;
     check(!h.empty() && total == s.n(), "level 0 Histogram sums to " + std::to_string(total) + ", expected " + std::to_string(s.n()));
+    if constexpr(sizeof(T) == 4) adaptiveHistogramCheck(ims, in);
     check(imsExists(ims, "/Thumbnail/Data"), "/Thumbnail/Data missing");
 }
 

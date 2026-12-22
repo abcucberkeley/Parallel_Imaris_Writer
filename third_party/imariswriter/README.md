@@ -132,6 +132,26 @@ heap-use-after-free in `bpMemoryManager::ReturnMemory`, from `bpThreadPool::Trea
     while blocks wait for the writer (and kept for reuse until the converter is destroyed). The
     data written is unchanged.
 
+### Faster histograms of float32 and uint32 data
+
+The histogram of a float32 or uint32 block was filled one voxel a call, which was more than half of
+the CPU time of converting an array. The bins are adaptive (their limits move when a value falls
+outside them), so the values must be added in order; but while the bins cover the values, adding one
+moves nothing. The histograms written are the same.
+
+- `writer/bpHistogram.h`, `.cxx`
+  - `bpHistogramBuilderAdaptive::AddValues`, for `bpFloat` and `bpUInt32` values: the same result as
+    `AddValue` on each value in order. Values inside the bins are counted four at a time with the
+    arithmetic of `GetBinId` (SSE2 where the compiler has it, as on every x86-64, else a plain
+    loop); the values that move the bins, NaN, calls of a few values, and every value while the
+    builder has no finite range (empty, a single value so far, infinite or NaN limits) go to
+    `AddValue`. The rest of both files is upstream's. The `histogram` test compares the two
+    (`tests/histogramtest.cpp`), and `histogramScalar` does with the plain loop on x86-64.
+- `writer/bpMultiresolutionImsImage.cxx`
+  - `AddHistogramValues` hands float32 and uint32 blocks to `AddValues`: a whole block in one call,
+    the rows of a padded one gathered 4,096 values at a time. uint8 and uint16 blocks are counted as
+    before.
+
 ### The file format does not depend on the HDF5 library's defaults
 
 - `writer/bpWriterHDF5.cxx`

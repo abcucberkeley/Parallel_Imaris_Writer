@@ -16,7 +16,8 @@
 // Modified for Parallel_Imaris_Writer (see third_party/imariswriter/README.md): an error in any of the
 // pipeline's threads ends the conversion with that error instead of being lost (which left
 // FinishWriteDataBlocks waiting forever), the file is closed by WriteMetadata, and the destructor waits
-// until no thread uses the image any more.
+// until no thread uses the image any more. The histograms of float32 and uint32 blocks are filled with
+// many values a call (AddValues).
 
 #include "bpMultiresolutionImsImage.h"
 #include "bpWriterFactoryHDF5.h"
@@ -834,6 +835,50 @@ void bpMultiresolutionImsImage<TDataType>::ResampleBlockT(const bpVec3& aHigherR
 }
 
 
+// Adds the voxels of a block that are inside the image to a histogram, in memory order: a whole block in one call,
+// and the rows of a block padded in X or Y through a buffer, since AddValues gains little on calls as short as a row.
+// Only for the types of the adaptive histogram (float32, uint32); false for uint8 and uint16, whose caller adds the
+// voxels one by one.
+template<typename TDataType>
+static bool AddHistogramRows(bpHistogramBuilderAdaptive& aHistogram, const TDataType* aData, const bpVec3& aBlockSize, bpSize aSizeX, bpSize aSizeY, bpSize aSizeZ)
+{
+  if (aSizeX == aBlockSize[0] && aSizeY == aBlockSize[1]) {
+    aHistogram.AddValues(aData, aSizeX * aSizeY * aSizeZ);
+    return true;
+  }
+  const bpSize vBufferSize = 4096;
+  TDataType vBuffer[vBufferSize];
+  bpSize vBuffered = 0;
+  for (bpSize vIndexZ = 0; vIndexZ < aSizeZ; ++vIndexZ) {
+    for (bpSize vIndexY = 0; vIndexY < aSizeY; ++vIndexY) {
+      const TDataType* vRow = aData + (vIndexZ * aBlockSize[1] + vIndexY) * aBlockSize[0];
+      for (bpSize vIndexX = 0; vIndexX < aSizeX;) {
+        const bpSize vCount = std::min(aSizeX - vIndexX, vBufferSize - vBuffered);
+        std::copy(vRow + vIndexX, vRow + vIndexX + vCount, vBuffer + vBuffered);
+        vIndexX += vCount;
+        vBuffered += vCount;
+        if (vBuffered == vBufferSize) {
+          aHistogram.AddValues(vBuffer, vBuffered);
+          vBuffered = 0;
+        }
+      }
+    }
+  }
+  aHistogram.AddValues(vBuffer, vBuffered);
+  return true;
+}
+
+static bool AddHistogramRows(bpHistogramBuilder<bpUInt8>&, const bpUInt8*, const bpVec3&, bpSize, bpSize, bpSize)
+{
+  return false;
+}
+
+static bool AddHistogramRows(bpHistogramBuilder<bpUInt16>&, const bpUInt16*, const bpVec3&, bpSize, bpSize, bpSize)
+{
+  return false;
+}
+
+
 template<typename TDataType>
 void bpMultiresolutionImsImage<TDataType>::AddHistogramValues(bpImsImage3D<TDataType>& aImage, const bpVec3& aHigherResBlockIndex, const bpConstMemoryBlock<TDataType>& aBlockData)
 {
@@ -860,6 +905,9 @@ void bpMultiresolutionImsImage<TDataType>::AddHistogramValues(bpImsImage3D<TData
   bpSize vExtendedLargeRegionX = aLargeIndexMax[0] - aLargeIndexMin[0];
   bpSize vExtendedLargeRegionY = aLargeIndexMax[1] - aLargeIndexMin[1];
   bpSize vExtendedLargeRegionZ = aLargeIndexMax[2] - aLargeIndexMin[2];
+  if (AddHistogramRows(vHistogram, vData, vMemoryBlockSize, vExtendedLargeRegionX, vExtendedLargeRegionY, vExtendedLargeRegionZ)) {
+    return;
+  }
   for (bpSize vLargeIndexZ = 0; vLargeIndexZ < vExtendedLargeRegionZ; ++vLargeIndexZ) {
     for (bpSize vLargeIndexY = 0; vLargeIndexY < vExtendedLargeRegionY; ++vLargeIndexY) {
       bpSize vLargeOffset = vLargeIndexZ * vLargeBlockSizeXY + vLargeIndexY * vLargeBlockSizeX;
