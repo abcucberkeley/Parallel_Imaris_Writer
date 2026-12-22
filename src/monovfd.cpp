@@ -5,6 +5,7 @@
 #include "h5handle.h"
 #include <algorithm>
 #include <cerrno>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,7 +24,16 @@ namespace {
 enum { ARM_IDLE=0, ARM_ARMED=1, ARM_ALLOCATED=2, ARM_CONSUMED=3 };
 bool armed(const MonoVfd& s){ return s.armState==ARM_ARMED||s.armState==ARM_ALLOCATED; }
 std::string u64s(uint64_t v){ char b[32]; snprintf(b,sizeof b,"%llu",(unsigned long long)v); return b; }
-void fail(MonoVfd& s,const std::string& msg){ s.st.failures++; if(s.err.empty()) s.err=msg; }
+// Records the first error, without memory of its own: the driver's functions below are called by HDF5, whose C code no
+// exception may cross.
+#if defined(__GNUC__) && !defined(_WIN32)
+__attribute__((format(printf,2,3)))
+#endif
+void fail(MonoVfd& s,const char* format,...) noexcept {
+    if(s.st.failures++) return;
+    va_list a; va_start(a,format); vsnprintf(s.err,sizeof s.err,format,a); va_end(a);
+}
+typedef unsigned long long ull;
 template<class T> T withErr(std::string* err,const std::string& msg,T rv){ if(err) *err=msg; return rv; }
 
 // LZ4 filter (id 32004) as the .ims files declare it. The finisher never runs it (H5Dwrite_chunk bypasses
@@ -66,15 +76,15 @@ H5FD_t* pvOpen(const char* name,unsigned flags,hid_t fapl,haddr_t){
     // would be written over the file).
     if(!(flags&H5F_ACC_RDWR)||!(flags&H5F_ACC_TRUNC)) return NULL;
     if(s.inUse){ fail(s,"the placement session is already bound to an open file"); return NULL; }
-    if(s.rawEnd<s.rawBegin){ fail(s,"raw region end "+u64s(s.rawEnd)+" is below its start"); return NULL; }
+    if(s.rawEnd<s.rawBegin){ fail(s,"raw region end %llu is below its start",(ull)s.rawEnd); return NULL; }
     // never O_TRUNC: the raw region is already there. With an owner's descriptor the file must exist and be that one.
     int fd=open(name,s.owned<0?O_RDWR|O_CREAT|O_CLOEXEC:O_RDWR|O_CLOEXEC,0666);
-    if(fd<0){ fail(s,std::string("cannot open ")+name+": "+strerror(errno)); return NULL; }
+    if(fd<0){ fail(s,"cannot open %s: %s",name,strerror(errno)); return NULL; }
     struct stat sb;
-    if(fstat(fd,&sb)<0){ fail(s,std::string("cannot stat ")+name+": "+strerror(errno)); close(fd); return NULL; }
+    if(fstat(fd,&sb)<0){ const int e=errno; close(fd); fail(s,"cannot stat %s: %s",name,strerror(e)); return NULL; }
     struct stat own;
     if(s.owned>=0&&(fstat(s.owned,&own)<0||own.st_dev!=sb.st_dev||own.st_ino!=sb.st_ino)){
-        fail(s,std::string(name)+" is not the file the chunks were written to"); close(fd); return NULL; }
+        close(fd); fail(s,"%s is not the file the chunks were written to",name); return NULL; }
     // A new HDF5 structure over the placed chunks: zero the header region and drop the tail of an earlier
     // finish, so nothing stale is left in the file.
     // calloc, not a vector: nothing may throw here, with fd open and HDF5's own code above this function.
@@ -84,7 +94,7 @@ H5FD_t* pvOpen(const char* name,unsigned flags,hid_t fapl,haddr_t){
     const bool reset=pwriteAll(fd,zeros,(size_t)s.rawBegin,0)&&((uint64_t)sb.st_size<=s.rawEnd||ftruncate(fd,(off_t)s.rawEnd)==0);
     const int why=errno;
     free(zeros);
-    if(!reset){ free(f); close(fd); fail(s,std::string("cannot reset the header/tail of ")+name+": "+strerror(why)); return NULL; }
+    if(!reset){ free(f); close(fd); fail(s,"cannot reset the header/tail of %s: %s",name,strerror(why)); return NULL; }
     f->fd=fd; f->eoa=0; f->eof=0; f->first=false; f->dev=sb.st_dev; f->ino=sb.st_ino; f->s=&s;
     // eof stays 0: HDF5 treats the file as new (max(eof,eoa)==0) and writes a superblock.
     s.inUse=true; s.armState=ARM_IDLE;
@@ -92,8 +102,8 @@ H5FD_t* pvOpen(const char* name,unsigned flags,hid_t fapl,haddr_t){
 }
 herr_t pvClose(H5FD_t* _f){
     PFile* f=(PFile*)_f; MonoVfd& s=*f->s;   // errors are recorded only, as in a write
-    if(s.sync&&fsync(f->fd)<0){ fail(s,std::string("fsync failed: ")+strerror(errno)); }
-    if(close(f->fd)<0){ fail(s,std::string("close failed: ")+strerror(errno)); }
+    if(s.sync&&fsync(f->fd)<0){ fail(s,"fsync failed: %s",strerror(errno)); }
+    if(close(f->fd)<0){ fail(s,"close failed: %s",strerror(errno)); }
     s.st.eoa=f->eoa; s.inUse=false; free(f); return 0;
 }
 int pvCmp(const H5FD_t* a,const H5FD_t* b){
@@ -115,15 +125,15 @@ haddr_t pvAlloc(H5FD_t* _f,H5FD_mem_t type,hid_t,hsize_t size){
     PFile* f=(PFile*)_f; MonoVfd& s=*f->s;
     if(type==H5FD_MEM_DRAW&&armed(s)){                      // the armed chunk: it is already at armAddr
         if(s.armState==ARM_ALLOCATED){ fail(s,"second raw allocation while a chunk is armed"); return HADDR_UNDEF; }
-        if(size!=s.armSize){ fail(s,"chunk armed at "+u64s(s.armAddr)+": HDF5 allocates "+u64s(size)+" bytes, armed "+u64s(s.armSize)); return HADDR_UNDEF; }
-        if(!f->first||s.armAddr>f->eoa||size>f->eoa-s.armAddr){ fail(s,"chunk armed at "+u64s(s.armAddr)+" lies beyond the end of allocation"); return HADDR_UNDEF; }
+        if(size!=s.armSize){ fail(s,"chunk armed at %llu: HDF5 allocates %llu bytes, armed %llu",(ull)s.armAddr,(ull)size,(ull)s.armSize); return HADDR_UNDEF; }
+        if(!f->first||s.armAddr>f->eoa||size>f->eoa-s.armAddr){ fail(s,"chunk armed at %llu lies beyond the end of allocation",(ull)s.armAddr); return HADDR_UNDEF; }
         s.armState=ARM_ALLOCATED; s.st.placed++; return s.armAddr;
     }
     s.st.allocs++;
     haddr_t a=f->eoa;
     if(!f->first){                                         // superblock block at the start; then skip the raw region
         f->first=true;
-        if(a+size>s.rawBegin){ fail(s,"first metadata block ("+u64s(size)+" bytes at "+u64s(a)+") does not fit the header region"); return HADDR_UNDEF; }
+        if(a+size>s.rawBegin){ fail(s,"first metadata block (%llu bytes at %llu) does not fit the header region",(ull)size,(ull)a); return HADDR_UNDEF; }
         f->eoa=std::max<haddr_t>(a+size,s.rawEnd); f->front=a+size; s.st.frontUsed=f->front; return a;
     }
     if(s.packFront&&!(type!=H5FD_MEM_DRAW&&size==INDEX_NODE)&&size<=s.rawBegin-f->front){ a=f->front; f->front+=size; s.st.frontUsed=f->front; return a; }
@@ -132,7 +142,7 @@ haddr_t pvAlloc(H5FD_t* _f,H5FD_mem_t type,hid_t,hsize_t size){
 haddr_t pvGetEoa(const H5FD_t* f,H5FD_mem_t){ return ((const PFile*)f)->eoa; }
 herr_t pvSetEoa(H5FD_t* _f,H5FD_mem_t,haddr_t a){
     PFile* f=(PFile*)_f;
-    if(f->first&&a<f->s->rawEnd){ fail(*f->s,"HDF5 moved the end of allocation to "+u64s(a)+", inside the raw region"); return -1; }
+    if(f->first&&a<f->s->rawEnd){ fail(*f->s,"HDF5 moved the end of allocation to %llu, inside the raw region",(ull)a); return -1; }
     f->eoa=a; return 0;
 }
 haddr_t pvGetEof(const H5FD_t* _f,H5FD_mem_t){ const PFile* f=(const PFile*)_f; return std::max(f->eof,f->eoa); }
@@ -141,7 +151,7 @@ herr_t pvRead(H5FD_t* _f,H5FD_mem_t,hid_t,haddr_t addr,size_t size,void* buf){
     while(got<size){
         ssize_t k=pread(f->fd,p+got,size-got,(off_t)(addr+got));
         if(k<0&&errno==EINTR) continue;
-        if(k<0){ fail(s,"read of "+u64s(size)+" bytes at "+u64s(addr)+" failed: "+strerror(errno)); return -1; }
+        if(k<0){ fail(s,"read of %llu bytes at %llu failed: %s",(ull)size,(ull)addr,strerror(errno)); return -1; }
         if(k==0) break;
         got+=(size_t)k;
     }
@@ -151,16 +161,16 @@ herr_t pvRead(H5FD_t* _f,H5FD_mem_t,hid_t,haddr_t addr,size_t size,void* buf){
 herr_t pvWrite(H5FD_t* _f,H5FD_mem_t type,hid_t,haddr_t addr,size_t size,const void* buf){
     PFile* f=(PFile*)_f; MonoVfd& s=*f->s;
     if(type==H5FD_MEM_DRAW&&armed(s)){                      // the armed chunk's payload: already on disk
-        if(s.armState!=ARM_ALLOCATED){ fail(s,"armed chunk written at "+u64s(addr)+" without being allocated at its address"); return -1; }
-        if(addr!=s.armAddr||size!=s.armSize){ fail(s,"armed chunk written as "+u64s(size)+" bytes at "+u64s(addr)+", armed "+u64s(s.armSize)+" at "+u64s(s.armAddr)); return -1; }
+        if(s.armState!=ARM_ALLOCATED){ fail(s,"armed chunk written at %llu without being allocated at its address",(ull)addr); return -1; }
+        if(addr!=s.armAddr||size!=s.armSize){ fail(s,"armed chunk written as %llu bytes at %llu, armed %llu at %llu",(ull)size,(ull)addr,(ull)s.armSize,(ull)s.armAddr); return -1; }
         s.armState=ARM_CONSUMED; s.st.discarded++;
         if(addr+size>f->eof) f->eof=addr+size;
         return 0;
     }
     if(size==0) return 0;
-    if(addr<s.rawEnd&&addr+size>s.rawBegin){ fail(s,"HDF5 write of "+u64s(size)+" bytes at "+u64s(addr)+" overlaps the raw region"); return -1; }
+    if(addr<s.rawEnd&&addr+size>s.rawBegin){ fail(s,"HDF5 write of %llu bytes at %llu overlaps the raw region",(ull)size,(ull)addr); return -1; }
     // Recorded only (monovfd.h): HDF5 cannot close a file whose last writes fail.
-    if(!pwriteAll(f->fd,buf,size,addr)) fail(s,"write of "+u64s(size)+" bytes at "+u64s(addr)+" failed: "+strerror(errno));
+    if(!pwriteAll(f->fd,buf,size,addr)) fail(s,"write of %llu bytes at %llu failed: %s",(ull)size,(ull)addr,strerror(errno));
     s.st.writes++; s.st.writeBytes+=size;
     if(type==H5FD_MEM_DRAW){ s.st.rawWrites++; s.st.rawWriteBytes+=size; }   // small contiguous datasets
     if(addr+size>f->eof) f->eof=addr+size;
@@ -168,8 +178,8 @@ herr_t pvWrite(H5FD_t* _f,H5FD_mem_t type,hid_t,haddr_t addr,size_t size,const v
 }
 herr_t pvTruncate(H5FD_t* _f,hid_t,hbool_t){
     PFile* f=(PFile*)_f; MonoVfd& s=*f->s;
-    if(f->eoa<s.rawEnd){ fail(s,"truncate to "+u64s(f->eoa)+" would cut the raw region (ends at "+u64s(s.rawEnd)+")"); return -1; }
-    if(ftruncate(f->fd,(off_t)f->eoa)<0) fail(s,std::string("ftruncate failed: ")+strerror(errno));   // recorded only, as a write
+    if(f->eoa<s.rawEnd){ fail(s,"truncate to %llu would cut the raw region (ends at %llu)",(ull)f->eoa,(ull)s.rawEnd); return -1; }
+    if(ftruncate(f->fd,(off_t)f->eoa)<0) fail(s,"ftruncate failed: %s",strerror(errno));   // recorded only, as a write
     f->eof=f->eoa; return 0;
 }
 herr_t pvLock(H5FD_t*,hbool_t){ return 0; }
@@ -209,7 +219,7 @@ hid_t mono_vfd_fapl(MonoVfd& s,std::string* err){
 #endif
 }
 void mono_vfd_arm(MonoVfd& s,uint64_t addr,uint64_t size){
-    if(armed(s)) fail(s,"chunk armed at "+u64s(s.armAddr)+" was never written");
+    if(armed(s)) fail(s,"chunk armed at %llu was never written",(ull)s.armAddr);
     s.armState=ARM_ARMED; s.armAddr=addr; s.armSize=size; s.st.armed++;
 }
 bool mono_vfd_consumed(const MonoVfd& s){ return s.armState==ARM_CONSUMED; }
@@ -256,7 +266,7 @@ bool mono_index_dataset(MonoVfd& s,hid_t loc,const char* name,const MonoGeom& g,
         bool used=mono_vfd_consumed(s);
         mono_vfd_disarm(s);
         if(rc<0||!used){
-            if(rc>=0) fail(s,"a chunk write of "+std::string(name)+" did not reach the placement driver");
+            if(rc>=0) fail(s,"a chunk write of %s did not reach the placement driver",name);
             std::string why; mono_vfd_ok(s,&why);
             e="indexing chunk ("+u64s(c.cx)+","+u64s(c.cy)+","+u64s(c.cz)+") failed"+(why.empty()?std::string():": "+why); break; }
         prev=c;
@@ -273,7 +283,7 @@ bool mono_index_dataset(MonoVfd& s,hid_t loc,const char* name,const MonoGeom& g,
 
 namespace {
 struct VState { const MonoGeom* g; size_t n; const MonoChunkAt* at; size_t next, found; uint64_t bad; std::string first; };
-int verifyCb(const hsize_t* off,unsigned mask,haddr_t addr,hsize_t size,void* op){
+int verifyChunk(const hsize_t* off,unsigned mask,haddr_t addr,hsize_t size,void* op){
     VState& v=*(VState*)op;
     MonoChunk key; memset(&key,0,sizeof key);
     key.cz=(uint32_t)(off[0]/v.g->chunk[2]); key.cy=(uint32_t)(off[1]/v.g->chunk[1]); key.cx=(uint32_t)(off[2]/v.g->chunk[0]);
@@ -291,6 +301,9 @@ int verifyCb(const hsize_t* off,unsigned mask,haddr_t addr,hsize_t size,void* op
             +" bytes"+(hit?", expected "+u64s(e.size)+" bytes at "+u64s(e.offset):std::string(", not expected"));
     }
     return 0;
+}
+int verifyCb(const hsize_t* off,unsigned mask,haddr_t addr,hsize_t size,void* op){
+    try{ return verifyChunk(off,mask,addr,size,op); }catch(...){ return -1; }   // called by HDF5: nothing may throw
 }
 }  // namespace
 

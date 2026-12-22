@@ -150,7 +150,7 @@ static bool finishFile(const std::string& path,uint64_t rawEnd,const std::vector
     hid_t fapl=mono_vfd_fapl(vfd,err);
     if(fapl<0) return false;
     hid_t f=H5Fcreate(path.c_str(),H5F_ACC_TRUNC,H5P_DEFAULT,fapl); H5Pclose(fapl);
-    if(f<0){ *err="H5Fcreate through the placement driver failed: "+vfd.err; return false; }
+    if(f<0){ *err=std::string("H5Fcreate through the placement driver failed: ")+vfd.err; return false; }
     bool ok=true;
     hid_t lcpl=H5Pcreate(H5P_LINK_CREATE); H5Pset_create_intermediate_group(lcpl,1);
     for(size_t i=0;i<vols.size()&&ok;i++){ const Vol& v=vols[i];
@@ -168,7 +168,7 @@ static bool finishFile(const std::string& path,uint64_t rawEnd,const std::vector
         if(ok) ok=mono_index_dataset(vfd,g,"Data",v.g,chunks[i],err);
         H5Gclose(g); }
     H5Pclose(lcpl);
-    if(H5Fclose(f)<0&&ok){ ok=false; *err="H5Fclose failed: "+vfd.err; }
+    if(H5Fclose(f)<0&&ok){ ok=false; *err=std::string("H5Fclose failed: ")+vfd.err; }
     std::string e;
     if(ok&&!mono_vfd_ok(vfd,&e)){ ok=false; *err=e; }
     if(st) *st=mono_vfd_stats(vfd);
@@ -485,7 +485,7 @@ static int bench(int argc,char** argv){
     MonoVfd vfd(rawEnd); std::string e; hid_t fapl=mono_vfd_fapl(vfd,&e);
     if(fapl<0){ std::printf("fapl: %s\n",e.c_str()); return 1; }
     double t0=secs(); hid_t f=H5Fcreate(path.c_str(),H5F_ACC_TRUNC,H5P_DEFAULT,fapl); H5Pclose(fapl);
-    if(f<0){ std::printf("H5Fcreate failed: %s\n",vfd.err.c_str()); return 1; }
+    if(f<0){ std::printf("H5Fcreate failed: %s\n",vfd.err); return 1; }
     std::printf("H5Fcreate took %.2f s\n",secs()-t0); std::fflush(stdout);
     std::vector<uint64_t> off; std::vector<uint32_t> sz; uint64_t gi=0,cum=0; int level=0; bool ok=true;
     // same generator in both passes: chunk k of a dataset -> (z,y,x) in sorted order, address = running sum

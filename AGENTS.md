@@ -120,8 +120,8 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
 
 ### Limits and pitfalls
 
-- The command line writes `<name>.ims.partial`, then renames it (a second run to the same output meanwhile: an
-  error); Python writes `<stem>_<8 hex>.ims` first.
+- The command line writes `<name>.ims.partial`, then renames it; Python writes `<stem>_<8 hex>.ims` first. Do
+  not run two to one output at once: only uint8 and uint16 runs refuse it, where file locks work.
 - A TIFF's Z is its pages, or an ImageJ stack's `images=` count when it is one uncompressed, untiled page followed
   by its slices (through 1.3.1: its first slice only).
 - float32: NaN, infinities and no-data values such as -3.4e38 stay in the voxels; the display limits (`HistogramMin`,

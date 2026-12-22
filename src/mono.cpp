@@ -208,7 +208,7 @@ bool lessZYX(const PartChunk& a,const PartChunk& b){
     return a.cx<b.cx;
 }
 struct IterState { const MonoIdxLevel* g; std::vector<PartChunk>* out; std::string err; };
-int partChunkCb(const hsize_t* off,unsigned mask,haddr_t addr,hsize_t size,void* op){
+int partChunk(const hsize_t* off,unsigned mask,haddr_t addr,hsize_t size,void* op){
     IterState& s=*(IterState*)op; const MonoIdxLevel& g=*s.g;
     if(off[0]%g.chunk[2]||off[1]%g.chunk[1]||off[2]%g.chunk[0]){ s.err="a chunk at a non-chunk offset"; return -1; }
     PartChunk c; c.cz=(uint32_t)(off[0]/g.chunk[2]); c.cy=(uint32_t)(off[1]/g.chunk[1]); c.cx=(uint32_t)(off[2]/g.chunk[0]);
@@ -217,6 +217,9 @@ int partChunkCb(const hsize_t* off,unsigned mask,haddr_t addr,hsize_t size,void*
     if(size==0||size>0xffffffffull||addr==HADDR_UNDEF){ s.err="a chunk with no data or of "+u64s(size)+" bytes"; return -1; }
     c.addr=(uint64_t)addr; c.size=(uint32_t)size; s.out->push_back(c);
     return 0;
+}
+int partChunkCb(const hsize_t* off,unsigned mask,haddr_t addr,hsize_t size,void* op){
+    try{ return partChunk(off,mask,addr,size,op); }catch(...){ return -1; }   // called by HDF5: nothing may throw
 }
 bool parseSize(const std::string& s,uint64_t& v){
     if(s.empty()) return false;

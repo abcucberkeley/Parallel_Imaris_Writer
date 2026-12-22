@@ -348,6 +348,7 @@ template<class T> static void fileTest(const fs::path& work, const Case& c){
     o.channels = c.channels; o.timepoints = c.timepoints; o.numThreads = c.threads;
     const fs::path iw = work/"iw.ims", engine = work/"engine.ims";
     Watch wi, we;
+    noThreadLeft();   // of the conversion before, which the count of the engine's threads would take for this one's
     setenv("PIW_ENGINE", "iw", 1);
     o.outputFile = iw.string();
     piw::Status s = piw::writeVolumes(o, volumes, callbacksFor(wi));
@@ -529,6 +530,7 @@ static void writeTests(const fs::path& work){
     for(int a = 0; a < 3; ++a) o.size[a] = d[a];
     o.numThreads = 8;
     Watch w;
+    noThreadLeft();
     setenv("PIW_ENGINE", "iw", 1);
     o.outputFile = (work/"iw.ims").string();
     piw::Status s = piw::writeVolumes(o, {volume}, callbacksFor(w));
@@ -972,12 +974,20 @@ static void partialFileTests(const fs::path& work){
     if(s.ok()) compareFiles(first, out, "the output with a second conversion meanwhile");
     fs::remove(out);
 
-    piw::detail::engineProbe().noLocks = true;
-    s = write(out, [&]{ status = second(out, 4); });
-    check(s.code == piw::Code::WriteFailed && status == 0 && fs::exists(out) && !fs::exists(partial), "the same without locks: " + s.message + " (" + std::to_string(status) + ")");
-    if(fs::exists(out)) compareFiles(other, out, "without locks, the output of the second conversion");
-    piw::detail::engineProbe().noLocks = false;
-    fs::remove(out);
+    for(const bool refuses : {false, true}){   // no locks, or one that is given back since it refuses the writes
+        const std::string what = refuses ? "with a lock that refuses writes" : "without locks";
+        bool& probe = refuses ? piw::detail::engineProbe().lockRefusesWrites : piw::detail::engineProbe().noLocks;
+        probe = true;
+        s = write(out, []{});
+        check(s.ok() && !fs::exists(partial), "a conversion " + what + ": " + s.message);
+        if(s.ok()) compareFiles(first, out, "a conversion " + what);
+        fs::remove(out);
+        s = write(out, [&]{ status = second(out, 4); });
+        check(s.code == piw::Code::WriteFailed && status == 0 && fs::exists(out) && !fs::exists(partial), "a second one meanwhile, " + what + ": " + s.message + " (" + std::to_string(status) + ")");
+        if(fs::exists(out)) compareFiles(other, out, what + ", the output of the second conversion");
+        probe = false;
+        fs::remove(out);
+    }
 
     // two that start together: one may still end before the other begins, and then both are done
     int done = 0;
@@ -1006,6 +1016,12 @@ static void partialFileTests(const fs::path& work){
         fs::remove(partial);
     }
     unsetenv("PIW_ENGINE_IO");
+
+    fs::create_symlink(work/"nowhere", partial);
+    s = writeSame<uint16_t>(out.string(), kShared, 1, 1, {{64, 64, 64}}, v.data());
+    check(s.code == piw::Code::WriteFailed && s.message.find("a link to a file that does not exist") != std::string::npos && !fs::exists(out) &&
+          fs::is_symlink(partial) && !fs::exists(work/"nowhere"), "over a link to nowhere: " + s.message);
+    fs::remove(partial);
 
     check(second(out, 4, 60) == 128 && fs::exists(partial) && !fs::exists(out), "a killed conversion leaves its partial file only");
     s = write(out, []{});

@@ -94,7 +94,7 @@ struct MonoVfd {
     uint64_t armAddr, armSize;
     bool inUse;
     MonoVfdStats st;
-    std::string err;
+    char err[4600] = {0};    // the first error: a path and a reason
     std::vector<char> zeros;
 };
 

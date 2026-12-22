@@ -237,7 +237,7 @@ void prefetchWorker(Prefetcher* aState){
 
 H5FD_t* prefetchOpen(const char* aName, unsigned aFlags, hid_t, haddr_t){
     if(aFlags & (H5F_ACC_RDWR | H5F_ACC_TRUNC | H5F_ACC_CREAT | H5F_ACC_EXCL)) return NULL;   // read-only
-    const int vFd = open(aName, O_RDONLY);
+    const int vFd = open(aName, O_RDONLY | O_CLOEXEC);
     if(vFd < 0) return NULL;
     #if defined(__linux__)
     struct statfs vFs;
@@ -701,7 +701,8 @@ int collectChunk(const hsize_t* aOffset, unsigned, haddr_t aAddress, hsize_t aSi
     vChunk.address = aAddress;
     vChunk.size = aSize;
     vChunk.crc = 0;
-    ((std::vector<StoredChunk>*)aUser)->push_back(vChunk);
+    try{ ((std::vector<StoredChunk>*)aUser)->push_back(vChunk); }
+    catch(...){ return -1; }   // called by HDF5: nothing may throw
     return 0;
 }
 

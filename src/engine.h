@@ -56,8 +56,10 @@ public:
 
 // The file under its temporary name while a conversion writes it. It is new, never one that another conversion may
 // have open, and stays this conversion's until the rename: a descriptor and a shared lock (flock) are held, and the
-// lock tells the next conversion to the same output that this one runs. Where the file system has no locks, check
-// finds out that another one took the name. (A shared lock: HDF5 takes one too when it reads a file.)
+// lock tells the next conversion to the same output that this one runs. Where the file system has no locks (or, as SMB
+// mounts of Linux, ones that refuse the holder's own writes), check finds out that another one took the name, unless
+// that happens between the check and the rename. (A shared lock: HDF5 takes one too when it reads a file.) ImarisWriter
+// knows nothing of all this: a float32 or uint32 conversion to the same output is not kept apart.
 class OwnFile {
 public:
     OwnFile() : mFd(-1) {}
@@ -80,6 +82,7 @@ struct EngineProbe {
     uint64_t structureBytes = 0;            // the room in front of the chunks (a multiple of 4096)
     int workers = 0;                        // the threads that make chunks, whatever the call's threads and the CPUs
     bool noLocks = false;                   // as on a file system without locks
+    bool lockRefusesWrites = false;         // as on an SMB mount of Linux
     std::atomic<size_t> waiting{0};         // compressed chunks that wait for their turn: now,
     std::atomic<size_t> mostWaiting{0};     // and at most since the file was opened
 };

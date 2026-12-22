@@ -1166,12 +1166,23 @@ OwnFile::~OwnFile(){
 
 namespace {
 // Whether another program has the file locked against kind (LOCK_SH, LOCK_EX); if not, it is locked now, where the
-// file system can (else the conversion goes on without: ENOLCK, ENOSYS, EOPNOTSUPP ...).
+// file system can (else the conversion goes on without: ENOLCK, ENOSYS, EOPNOTSUPP ...). EACCES: another SMB client.
 bool lockedByOther(int fd, int kind){
     if(engineProbe().noLocks) return false;
     int result;
     do result = flock(fd, kind | LOCK_NB); while(result != 0 && errno == EINTR);
-    return result != 0 && errno == EWOULDBLOCK;
+    return result != 0 && (errno == EWOULDBLOCK || errno == EACCES);
+}
+// On an SMB mount of Linux a shared lock is one on the bytes, which refuses this program's own writes too: at once, or
+// (cache=none, cache=loose) only when another client opens the file or the data reaches the server. Elsewhere a byte is
+// tried (the finish writes over it).
+bool lockRefusesWrites(int fd){
+    if(engineProbe().lockRefusesWrites) return true;
+#if defined(__linux__)
+    struct statfs fs;
+    if(fstatfs(fd, &fs) == 0 && ((uint32_t)fs.f_type == 0xff534d42 || (uint32_t)fs.f_type == 0xfe534d42)) return true;
+#endif
+    return pwrite(fd, "", 1, 0) != 1 && errno == EACCES;
 }
 bool sameFile(int a, int b){
     struct stat x, y;
@@ -1185,6 +1196,8 @@ Status OwnFile::create(const std::string& file){
     mFile = file;
     const int old = ::open(file.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
     if(old < 0 && errno != ENOENT) return failed(strerror(errno));
+    struct stat link;   // not removed: there is no file to lock meanwhile, and another conversion's may take its place
+    if(old < 0 && lstat(file.c_str(), &link) == 0 && S_ISLNK(link.st_mode)) return failed("it is a link to a file that does not exist; delete it.");
     if(old >= 0){
         // locked while it is removed: its owner would hold a lock, and of several that find it one goes on
         const bool busy = lockedByOther(old, LOCK_EX);
@@ -1205,7 +1218,10 @@ Status OwnFile::create(const std::string& file){
     if(mFd < 0) return failed(errno == EEXIST ? running : strerror(errno));
     // Another one may have found the new file before this lock, and be removing it.
     int error = 0;
-    if(!lockedByOther(mFd, LOCK_SH) && ours(error)) return Status();
+    if(!lockedByOther(mFd, LOCK_SH) && ours(error)){
+        if(lockRefusesWrites(mFd)) flock(mFd, LOCK_UN);
+        return Status();
+    }
     ::close(mFd);
     mFd = -1;
     return failed(error && error != ENOENT ? strerror(error) : running);
