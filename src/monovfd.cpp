@@ -77,11 +77,14 @@ H5FD_t* pvOpen(const char* name,unsigned flags,hid_t fapl,haddr_t){
         fail(s,std::string(name)+" is not the file the chunks were written to"); close(fd); return NULL; }
     // A new HDF5 structure over the placed chunks: zero the header region and drop the tail of an earlier
     // finish, so nothing stale is left in the file.
-    std::vector<char> zeros((size_t)s.rawBegin,0);
-    if(!pwriteAll(fd,zeros.data(),zeros.size(),0)||((uint64_t)sb.st_size>s.rawEnd&&ftruncate(fd,(off_t)s.rawEnd)<0)){
-        fail(s,std::string("cannot reset the header/tail of ")+name+": "+strerror(errno)); close(fd); return NULL; }
+    // calloc, not a vector: nothing may throw here, with fd open and HDF5's own code above this function.
+    char* zeros=(char*)calloc((size_t)s.rawBegin+1,1);
     PFile* f=(PFile*)calloc(1,sizeof(PFile));
-    if(!f){ fail(s,"out of memory"); close(fd); return NULL; }
+    if(!zeros||!f){ free(zeros); free(f); close(fd); fail(s,"out of memory"); return NULL; }
+    const bool reset=pwriteAll(fd,zeros,(size_t)s.rawBegin,0)&&((uint64_t)sb.st_size<=s.rawEnd||ftruncate(fd,(off_t)s.rawEnd)==0);
+    const int why=errno;
+    free(zeros);
+    if(!reset){ free(f); close(fd); fail(s,std::string("cannot reset the header/tail of ")+name+": "+strerror(why)); return NULL; }
     f->fd=fd; f->eoa=0; f->eof=0; f->first=false; f->dev=sb.st_dev; f->ino=sb.st_ino; f->s=&s;
     // eof stays 0: HDF5 treats the file as new (max(eof,eoa)==0) and writes a superblock.
     s.inUse=true; s.armState=ARM_IDLE;

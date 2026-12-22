@@ -835,6 +835,11 @@ static int volumeEnds(void* user){   // the last poll follows all the volume's c
     return 0;
 }
 static ssize_t openHandles(){ return H5Fget_obj_count((hid_t)H5F_OBJ_ALL, H5F_OBJ_ALL); }
+static int openDescriptors(){
+    int n = 0;
+    for(int fd = 0; fd < 1024; ++fd) n += fcntl(fd, F_GETFD) != -1;
+    return n;
+}
 // bad_alloc by name, or, where it came in a callback of HDF5, which must not throw, the check that cannot read the file.
 static bool outOfMemory(const piw::Status& s){
     return s.message.find("bad_alloc") != std::string::npos || s.message.find("The written file is not complete: ") == 0;
@@ -847,6 +852,7 @@ static void allocationTests(const fs::path& work){
     for(const std::string mode : {"buffered", "direct"}){
         setenv("PIW_ENGINE_IO", mode.c_str(), 1);
         piw::detail::engineProbe().workers = 6;
+        const int descriptors = openDescriptors();
         int failed = 0, survived = 0;
         for(long n = 1; survived < 3 && n < 5000; n += 1 + n/(gLong ? 40 : 10)){
             Watch w;
@@ -862,6 +868,7 @@ static void allocationTests(const fs::path& work){
             // one the standard library or the engine can do without (a thread's) may pass unseen
             check(s.ok() || (threw && outOfMemory(s) && !fs::exists(out) &&
                              !fs::exists(partial) && noThreadLeft()), mode + ", allocation " + std::to_string(n) + ": " + s.message);
+            check(openDescriptors() == descriptors, mode + ", allocation " + std::to_string(n) + ": " + std::to_string(openDescriptors() - descriptors) + " files left open");
             fs::remove(out);
         }
         std::printf("  %s: %d conversions ended by a failed allocation\n", mode.c_str(), failed);
@@ -880,6 +887,7 @@ static void allocationTests(const fs::path& work){
     check(whole.ok() && dry.polls > 1, "the empty image: " + whole.message);
     fs::remove(out);
     const ssize_t before = openHandles();
+    int descriptors = openDescriptors();
     int failed = 0, survived = 0;
     bool closed = true;
     for(long n = 1; survived < 3 && n < 20000; n += gLong ? 1 : 1 + n/50){
@@ -897,6 +905,9 @@ static void allocationTests(const fs::path& work){
         if(s.ok()) ++survived; else { ++failed; survived = 0; }
         closed = closed && openHandles() == before;
         check(s.ok() ? fs::exists(out) : threw && outOfMemory(s) && !fs::exists(out) && !fs::exists(partial) && noThreadLeft(), "allocation " + std::to_string(n) + " of the end: " + s.message);
+        const int left = openDescriptors() - descriptors;
+        check(left == 0, "allocation " + std::to_string(n) + " of the end: " + std::to_string(left) + " files left open");
+        descriptors += left;
         fs::remove(out);
     }
     std::printf("  the end: %d conversions ended by a failed allocation\n", failed);
