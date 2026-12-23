@@ -19,7 +19,8 @@
 //   voxel sizes : 0, inf and NaN are refused by convert, writeVolumes and plans
 //   stale parts : a task removes from /dev/shm the parts of killed processes, under the names of 1.4.0 too, and
 //                 leaves those of running ones and of another container's processes (Linux, when it stages there)
-//   setup       : no thread can be started: the calling thread reads the inputs (Linux and macOS)
+//   setup       : no thread can be started: the calling thread reads the inputs; an allocation fails, one after the
+//                 other: an error, or it goes on (Linux and macOS)
 //   forkomp     : setup in a child of a process that has used OpenMP (a region of its own, a conversion, setup, a worker)
 //                 ends (Linux and macOS)
 //   usage: processTest <parallelimariswriter> [workdir [setup|forkomp|plans|stale|fork|command|signals|locale|voxels]]
@@ -33,6 +34,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -57,6 +59,28 @@
 #include "parallelwritezarr.h"
 
 namespace fs = std::filesystem;
+
+#ifndef _WIN32
+// The allocation after gNewLeft more ones fails, once (< 0: none).
+static std::atomic<long> gNewLeft(-1);
+// In a sanitizer build the readers' libraries share the C++ runtime: their allocations are left alone (as in memorytest.cpp).
+#if defined(__linux__) && (defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__))
+extern "C" char __executable_start, etext;
+static bool counted(const void* caller){ return caller >= (const void*)&__executable_start && caller < (const void*)&etext; }
+#else
+static bool counted(const void*){ return true; }
+#endif
+static void* allocate(std::size_t n, const void* caller){
+    return gNewLeft >= 0 && counted(caller) && gNewLeft-- == 0 ? nullptr : std::malloc(n ? n : 1);
+}
+__attribute__((noinline)) void* operator new(std::size_t n){
+    if(void* p = allocate(n, __builtin_return_address(0))) return p;
+    throw std::bad_alloc();
+}
+__attribute__((noinline)) void* operator new(std::size_t n, const std::nothrow_t&) noexcept { return allocate(n, __builtin_return_address(0)); }
+__attribute__((noinline)) void operator delete(void* p) noexcept { std::free(p); }
+__attribute__((noinline)) void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+#endif
 
 static int gFailures = 0;
 static bool check(bool ok, const std::string& what){
@@ -152,6 +176,28 @@ static void setupThreadTests(const fs::path& work){
         return run({"setup", in.string(), "CamA", (work/"setupthreads_wd").string(), "64,64,64", "1,1,1", "--store", "packs"});
     }), 60);
     check(code == 0 && fs::exists(work/"setupthreads_wd"/"manifest.json"), "it reads alone (" + std::to_string(code) + ")");
+
+    std::printf("[setup that runs out of memory]\n");
+    int without = 0, errors = 0, bad = 0;
+    for(int k = 0; k < 5000 && without < 5; ++k){     // until 5 runs in a row had no allocation number k
+        const std::vector<std::string> args = {"setup", in.string(), "CamA", (work/"setupmemory_wd").string(), "64,64,64", "1,1,1", "--store", "packs"};
+        const int end = waitChild(forkFresh([&]{
+            if(!std::freopen("/dev/null", "w", stdout) || !std::freopen("/dev/null", "w", stderr)) return 9;
+            omp_set_num_threads(4);
+            std::vector<std::string> all = args;
+            all.insert(all.begin(), "parallelimariswriter");
+            std::vector<char*> argv;
+            for(std::string& a : all) argv.push_back(&a[0]);
+            argv.push_back(nullptr);
+            gNewLeft = k;
+            const int rc = piw::runCli((int)all.size(), argv.data());
+            return gNewLeft >= 0 ? 10 + rc : rc;
+        }), 60);
+        without = end == 10 ? without + 1 : 0;
+        errors += end == 1;
+        if(end != 0 && end != 1 && end != 10 && bad++ < 5) std::printf("  allocation %d: %d\n", k, end);
+    }
+    check(without == 5 && errors > 0 && !bad, "each allocation that fails: " + std::to_string(errors) + " errors, " + std::to_string(bad) + " other ends");
 }
 
 // libgomp keeps a thread's team for its next parallel region, and a child has the team's memory without its threads: a
