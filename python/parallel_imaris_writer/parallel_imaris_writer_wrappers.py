@@ -999,7 +999,8 @@ def run_cli(args):
     # The parallelimariswriter command line in this process: args are its arguments without the
     # program name (str, bytes or path-like), e.g. ['-P', 'CamA,CamB', '-F', folder, '-o', out,
     # '-r', 'zarr']. Returns its exit code; its output goes to the process's stdout and stderr, as
-    # the executable's. Runs on a worker thread with the GIL released; it cannot be interrupted.
+    # the executable's. Runs on a worker thread with the GIL released; it cannot be interrupted, but
+    # Ctrl-C stops the task of a time series (exit code 1).
     if isinstance(args, (str, bytes)):
         raise TypeError('args must be a list of arguments, not one string')
     args = [_path(a, 'every argument') for a in args]

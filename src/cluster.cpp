@@ -472,6 +472,39 @@ Status planValidated(const piw::ClusterPlanOptions& o,piw::ClusterPlan* plan){
 volatile sig_atomic_t gStop=0;
 void onSignal(int){ gStop=1; }
 int stopRequested(void*){ return gStop?1:0; }
+// While one lives, SIGTERM and SIGINT set gStop. The last of them (runCli can run tasks in several threads) puts back
+// what was there: a host program's own handlers, as Python's for Ctrl-C.
+class StopSignals {
+public:
+    StopSignals(){ std::lock_guard<std::mutex> g(mutex()); if(count()++) return;
+        gStop=0;
+        for(int i=0;i<2;i++){
+#ifdef _WIN32
+            old()[i]=signal(SIGNALS[i],onSignal);
+#else
+            sigaction(SIGNALS[i],NULL,&old()[i]); signal(SIGNALS[i],onSignal);
+#endif
+        } }
+    ~StopSignals(){ std::lock_guard<std::mutex> g(mutex()); if(--count()) return;
+        for(int i=0;i<2;i++){
+#ifdef _WIN32
+            if(old()[i]!=SIG_ERR) signal(SIGNALS[i],old()[i]);
+#else
+            sigaction(SIGNALS[i],&old()[i],NULL);
+#endif
+        } }
+    StopSignals(const StopSignals&)=delete; StopSignals& operator=(const StopSignals&)=delete;
+private:
+#ifdef _WIN32
+    typedef void (*Handler)(int);
+#else
+    typedef struct sigaction Handler;
+#endif
+    static constexpr int SIGNALS[2]={SIGTERM,SIGINT};
+    static std::mutex& mutex(){ static std::mutex m; return m; }
+    static int& count(){ static int n=0; return n; }
+    static Handler* old(){ static Handler h[2]; return h; }
+};
 void printMessage(const char* text,void*){ fputs(text,stdout); fflush(stdout); }
 }  // namespace
 
@@ -616,9 +649,9 @@ int runCluster(int argc,char** argv){
         // it between blocks, so the staged part is removed (tile tasks keep the default: they stage nothing)
         piw::ClusterPlan p; const bool series=piw::clusterReadPlan(pos[0],p).ok()&&p.kind=="series";
         to.callbacks.message=printMessage;
-        if(series){ to.callbacks.cancel=stopRequested; signal(SIGTERM,onSignal); signal(SIGINT,onSignal); }
-        piw::ClusterTaskResult r; piw::Status s=piw::clusterTask(pos[0],pos[1],index,to,&r);
-        if(series){ signal(SIGTERM,SIG_DFL); signal(SIGINT,SIG_DFL); }
+        piw::ClusterTaskResult r; piw::Status s;
+        { std::unique_ptr<StopSignals> signals; if(series){ to.callbacks.cancel=stopRequested; signals.reset(new StopSignals); }
+          s=piw::clusterTask(pos[0],pos[1],index,to,&r); }
         for(const std::string& l:r.lines) printf("%s\n",l.c_str());
         std::string what="task "+(r.stage.empty()?pos[1]:r.stage)+" "+std::to_string(index);
         if(!s.ok()) return fail(piw::Status(s.code,what+": "+s.message));

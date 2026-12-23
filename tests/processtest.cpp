@@ -7,6 +7,9 @@
 //   command     : runCli in 4 threads at once, each with its own options: every plan and file is its own command line's
 //   fork        : a child forked while another thread converts gets errors, in place of waiting for ever; one forked
 //                 while nothing runs converts (Linux and macOS)
+//   signals     : a time-series task through runCli stops at SIGTERM and SIGINT, and puts the process's own handlers
+//                 back when it ends, fails or is stopped, and after two at once; monoplace and finish leave them alone;
+//                 a stopped task runs when it is started again (Linux and macOS)
 //   locale      : with a comma as the decimal point (LC_NUMERIC) the files, read_ims's numbers and the command line's
 //                 are the C locale's: a conversion with wavelengths, a float32 series plan, setup's and monoinit's
 //                 voxel sizes. Skipped when no such locale is installed
@@ -16,7 +19,7 @@
 //   setup       : no thread can be started: the calling thread reads the inputs (Linux and macOS)
 //   forkomp     : setup in a child of a process that has used OpenMP (a region of its own, a conversion, setup, a worker)
 //                 ends (Linux and macOS)
-//   usage: processTest <parallelimariswriter> [workdir [setup|forkomp|plans|stale|fork|command|locale|voxels]]
+//   usage: processTest <parallelimariswriter> [workdir [setup|forkomp|plans|stale|fork|command|signals|locale|voxels]]
 #include <atomic>
 #include <clocale>
 #include <cmath>
@@ -330,6 +333,59 @@ static void commandTests(const fs::path& work){
           std::to_string(bad) + " refused, " + std::to_string(wrong) + " with another thread's options");
 }
 
+#ifndef _WIN32
+// ---- signal handlers ----
+static volatile sig_atomic_t gOwn = 0;
+static void ownHandler(int, siginfo_t*, void*){ gOwn = gOwn + 1; }
+static bool ownHandlers(){
+    for(const int s : {SIGTERM, SIGINT}){
+        struct sigaction a;
+        if(sigaction(s, nullptr, &a) != 0 || !(a.sa_flags & SA_SIGINFO) || a.sa_sigaction != ownHandler) return false;
+    }
+    const int before = gOwn;
+    raise(SIGINT); raise(SIGTERM);
+    return gOwn == before + 2;
+}
+static void signalTests(const fs::path& work){
+    std::printf("[signal handlers of the process]\n");
+    struct sigaction a, old[2];
+    std::memset(&a, 0, sizeof a); a.sa_sigaction = ownHandler; a.sa_flags = SA_SIGINFO; sigemptyset(&a.sa_mask);
+    sigaction(SIGTERM, &a, &old[0]); sigaction(SIGINT, &a, &old[1]);
+    const uint64_t n = 300;
+    const std::vector<uint16_t> data = volume(20, n, n, n/2);
+    writeZarr(work/"sig.zarr", data, n, n, n/2);
+    std::string wd[3];
+    for(int i = 0; i < 3; ++i){
+        wd[i] = (work/("sig" + std::to_string(i))).string();
+        check(piw::clusterPlan(planOptions(wd[i], work/"sig.zarr")).ok(), "a plan");
+    }
+    check(run({"task", wd[0], "convert", "0", "--threads", "2"}) == 0 && ownHandlers(), "the handlers after a task");
+    check(run({"task", wd[0], "convert", "7"}) == 1 && ownHandlers(), "... after one that fails");
+    check(run({"finish", wd[0]}) == 0 && ownHandlers(), "... after finish");
+    const std::string mono = (work/"sigmono").string(), part = (work/"sig0"/"output.ims").string();
+    check(run({"monoinit", mono, "1", "1", "1,1,1"}) == 0 && run({"monoplace", mono, "0", "0", part}) == 0 && ownHandlers(), "... after monoplace");
+    for(const int sig : {SIGTERM, SIGINT}){
+        // the signal, as soon as the task has set its handler
+        std::atomic<bool> done(false);
+        const int before = gOwn;
+        std::thread t([&]{
+            struct sigaction now;
+            while(!done && sigaction(sig, nullptr, &now) == 0 && (now.sa_flags & SA_SIGINFO)) std::this_thread::yield();
+            if(!done) kill(getpid(), sig);
+        });
+        const int rc = run({"task", wd[1], "convert", "0", "--threads", "1"});
+        done = true; t.join();
+        check(rc == 1 && gOwn == before && ownHandlers(), "a signal stops a task, and the handlers are back (exit " + std::to_string(rc) + ")");
+    }
+    int rc[2] = {-1, -1};
+    together([&]{ rc[0] = run({"task", wd[1], "convert", "0", "--threads", "1"}); }, [&]{ rc[1] = run({"task", wd[2], "convert", "0", "--threads", "1"}); });
+    check(!rc[0] && !rc[1] && ownHandlers(), "... after two tasks at once, one of them the stopped one, run again");
+    check(run({"finish", wd[1]}) == 0 && [&]{ ImsVolumeInfo i; const std::vector<uint8_t> b = imsReadVolume(work/"sig1"/"output.ims", 0, 0, 0, i);
+              return b.size() == data.size()*2 && !std::memcmp(b.data(), data.data(), b.size()); }(), "the stopped task's file holds its voxels");
+    sigaction(SIGTERM, &old[0], nullptr); sigaction(SIGINT, &old[1], nullptr);
+}
+#endif
+
 // ---- LC_NUMERIC with a comma ----
 static bool commaLocale(){
     for(const char* n : {"de_DE.UTF-8", "de_DE.utf8", "de_DE", "fr_FR.UTF-8", "fr_FR.utf8", "es_ES.UTF-8", "it_IT.UTF-8", "nl_NL.UTF-8", "German_Germany.1252"}){
@@ -426,6 +482,9 @@ int main(int argc, char** argv){
     if(wanted("fork")) forkTests(work);
 #endif
     if(wanted("command")) commandTests(work);
+#ifndef _WIN32
+    if(wanted("signals")) signalTests(work);
+#endif
     if(wanted("locale")) localeTests(work);
     if(wanted("voxels")) voxelSizeTests(work);
 #ifndef _WIN32

@@ -1779,6 +1779,20 @@ print('TASK %s %d %s' % (r['stage'], r['index'], 'skipped' if r['skipped'] else 
 '''
 
 
+CLI_TASK_SIGINT = r'''
+import os, signal, sys, time
+import parallel_imaris_writer as piw
+signal.signal(signal.SIGINT, signal.default_int_handler)   # Python's own; not there in a background job of a shell
+piw.cluster_plan(sys.argv[2], folders=sys.argv[1], channel_patterns='CamA')
+assert piw.run_cli(['task', sys.argv[2], 'convert', '0']) == 0
+try:
+    os.kill(os.getpid(), signal.SIGINT)
+    time.sleep(5)
+except KeyboardInterrupt:
+    print('KEYBOARDINTERRUPT', flush=True)
+'''
+
+
 def cluster_task_process(workdir, stage, index):
     # One task in a Python process of its own: (exit code, stdout, stderr)
     r = subprocess.run([sys.executable, '-c', CLUSTER_TASK, workdir, str(stage), str(index)], stdout=subprocess.PIPE,
@@ -2052,6 +2066,12 @@ def test_cluster(tmp):
     raises(FileNotFoundError, lambda: piw.cluster_plan(e, folders=inputs, channel_patterns='CamC'),
            'a pattern without a match')
     check(not os.path.exists(e), 'no workdir made by the refused plans')
+
+    # run_cli(['task', ...]) puts Python's Ctrl-C handler back (it once left the default, which ends the process)
+    r = subprocess.run([sys.executable, '-c', CLI_TASK_SIGINT, inputs, os.path.join(tmp, 'sig')], stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, universal_newlines=True)
+    check(r.returncode == 0 and 'KEYBOARDINTERRUPT' in r.stdout,
+          f'KeyboardInterrupt after run_cli of a task (exit {r.returncode}): {r.stdout.strip()[-300:]}')
 
     # Tasks of two plans of one shape at once in two threads (each file once held the other's voxels in half the runs)
     vols = [sample((16, 60, 50), np.uint16, seed=70 + i) for i in range(2)]
