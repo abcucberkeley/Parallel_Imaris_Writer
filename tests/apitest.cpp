@@ -77,7 +77,8 @@
 //     constant images: their value, on both sides of int32's limits and far beyond them; and 2 time points
 //     with a 3e35 each, whose limits are too far apart for a bin's position to be finite
 //   - uint32 values up to 4294967295, whose averages round to 2^32 (tests/uint32max.h): every level's voxels and
-//     histogram, and the ColorRange, for a Zarr converted whole and in blocks
+//     histogram, and the ColorRange, for a Zarr converted whole and in blocks; and float32 values of 1e10, 3e30, +inf,
+//     -inf and NaN, whose averages no such limit touches: every level's voxels
 //   - float32 images with small values (a bead of 0..1, 0..1e-4, a PSF of sum 1, -0.5..0.5, a mask, 2 time points, ...):
 //     the ColorRange is, within 1 % of the values' range, the one the same image times a power of two of 16384 or more
 //     gets (the bins are then the same, and the cut to a whole number does not count), it and the histogram limits have
@@ -121,7 +122,7 @@
 #include "parallel.h"             // src/: the cluster steps (imageJTests)
 #include "imsmeta.h"             // src/: the metadata helpers both conversion paths use
 #include "piwfile.h"             // src/: the Windows moves and removes that wait for other programs' handles
-#include "uint32max.h"           // uint32 volumes up to 4294967295 and their pyramid
+#include "uint32max.h"           // uint32 volumes up to 4294967295, float32 ones past them, and their pyramids
 #include "imsutil.h"             // independent .ims decoder (imsReadVolume), imsCheckDataSetInfo, imsCompare
 #include "helperfunctions.h"     // cpp-tiff's (getTiffInfo): its folder comes first
 #include "parallelreadtiff.h"    // cpp-tiff
@@ -2274,6 +2275,27 @@ static void uint32MaxTests(const fs::path& work){
     }
 }
 
+// float32 has no such limit: averages past uint32's values, infinite and NaN are stored as they are.
+static void floatLargeTests(const fs::path& work){
+    std::printf("[float32 values past uint32's, infinities and NaN]\n");
+    const Dims d = {171, 150, 121};   // 3 levels
+    const std::vector<float> v = floatLargeVolume(d.x, d.y, d.z);
+    const fs::path dir = work/"f32large";
+    fs::create_directories(dir);
+    writeZarrBuffer(dir/"V_t0000.zarr", v, d.x, d.y, d.z, "<f4");
+    for(const std::string blocks : {"", "64,64,32"}){
+        const fs::path out = work/("f32large" + std::to_string(blocks.size()) + ".ims");
+        const std::string name = blocks.empty() ? "whole" : "in blocks";
+        Recorder rec;
+        const piw::Status s = piw::convert(optionsFor("zarr", findFiles(dir, {"V_"}), out, blocks), callbacksFor(rec));
+        check(s.ok(), name + ": piw::convert (" + s.message + ")");
+        if(!s.ok()) continue;
+        const std::vector<std::string> bad = floatLargeProblems(out, v, d.x, d.y, d.z);
+        for(const std::string& b : bad) std::printf("  %s\n", b.c_str());
+        check(bad.empty(), name + ": every level's voxels");
+    }
+}
+
 // --- The display settings of float32 images, small values above all ---
 static int decimalsOf(const std::string& s){ const size_t p = s.find('.'); return p == std::string::npos ? 0 : (int)(s.size() - p - 1); }
 // The limits "lo" and "hi": plain decimals, in order, at least 4 significant digits of their range, 3 decimals if that
@@ -2687,6 +2709,7 @@ int main(int argc, char** argv){
     imageJTests(exe, work);
     histogramEndTests(work);
     uint32MaxTests(work);
+    floatLargeTests(work);
     smallRangeTests(work);
 
     if(gFailures == 0){ std::printf("apitest PASSED\n"); return 0; }
