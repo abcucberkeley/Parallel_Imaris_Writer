@@ -21,7 +21,10 @@ Sections:
   dataset     convert_dataset as PetaKit5D's MATLAB dataset wrapper: the file and path of its command
               line (on Windows written with '/'), overwrite, result_dir_name, TIFF datasets, a missing match (None, a warning), a
               list of datasets and one in two folders, inputs of different sizes refused before any
-              output unless input_bbox lies inside all of them
+              output unless input_bbox lies inside all of them, two datasets with one output refused
+  axes        a (z, y, x) Zarr given as '~/...' keeps its axes; metadata that cannot be read, or an
+              order that is neither C nor F, is an error in convert_to_ims, cluster_plan and
+              convert_dataset, not a guess; arrays the library refuses give its error
   roundtrip   write_ims then read_ims and ims_info: uint8, uint16, uint32 and float32, order 'C' and
               'F', 2-D to 5-D arrays and lists, odd sizes, every resolution level, regions, out=
   layout      the memory layout never changes the file: F-contiguous, strided, reversed, other byte
@@ -860,6 +863,77 @@ def test_dataset(tmp):
                   for c in range(2) for t in range(3)), f'TIFFs of different sizes and a box{what}: the crops')
     raises(FileNotFoundError, lambda: piw.convert_dataset(os.path.join(tmp, 'none'), zarr_file=True),
            'a dataset folder that does not exist')
+
+    # Two datasets with one output: refused before anything is written
+    run1, run2 = (dataset(os.path.join(tmp, 'runs', n)) for n in ('run1', 'run2'))
+    for given, name, out in (([run1, run2], '../ims', os.path.join(tmp, 'runs', 'ims')),
+                             ([run1, run1 + '/'], 'twice', os.path.join(run1, 'twice'))):
+        try:
+            r = piw.convert_dataset(given, channel_patterns=('CamA', 'CamB'), zarr_file=True, result_dir_name=name)
+            check(False, f'two datasets with one output ({name}): no exception, {r}')
+        except ValueError as e:
+            check(all(g in str(e) for g in given) and not os.path.exists(out),
+                  f'two datasets with one output: ValueError naming both, nothing written ({e})')
+
+
+# ---- axes
+
+def test_axes(tmp):
+    # The axes of a Zarr whose metadata Python does not read where cpp-zarr does
+    a = sample((21, 40, 33), np.uint16, seed=8)         # (z, y, x)
+    home = os.path.join(tmp, 'home')
+    os.makedirs(home)
+    write_zarr(os.path.join(home, 'c.zarr'), a, chunks=(8, 16, 16), order='C')
+    out = os.path.join(tmp, 'out.ims')
+
+    def converted():
+        ok = os.path.isfile(out) and np.array_equal(piw.read_ims(out), a)
+        if os.path.exists(out):
+            os.remove(out)
+        return ok
+    if POSIX:
+        with mock.patch.dict(os.environ, {'HOME': home}):
+            for files in ('~/c.zarr', ['~/c.zarr'], [['~/c.zarr']]):
+                piw.convert_to_ims(out, files=files)
+                check(converted(), f'files={files!r}: a (z, y, x) Zarr in the home folder keeps its axes')
+            plan = piw.cluster_plan(os.path.join(tmp, 'wd'), files='~/c.zarr', file_name=out)
+            check(plan['shape'] == a.shape, f"cluster_plan(files='~/c.zarr'): the shape {plan['shape']}")
+            piw.convert_dataset('~', channel_patterns='c', zarr_file=True)
+            check(np.array_equal(piw.read_ims(os.path.join(home, 'imaris', 'c.ims')), a), "convert_dataset('~')")
+
+    # Metadata that is there but cannot be read, or an order that is neither: an error, not a guess
+    real = open
+
+    def refuse(file, *args, **kw):
+        if str(file).endswith('.zarray'):
+            raise PermissionError(13, 'Permission denied', file)
+        return real(file, *args, **kw)
+    zarr = os.path.join(home, 'c.zarr')
+    calls = (('convert_to_ims', lambda: piw.convert_to_ims(out, files=zarr)),
+             ('cluster_plan', lambda: piw.cluster_plan(os.path.join(tmp, 'wd2'), files=zarr, file_name=out)),
+             ('convert_dataset', lambda: piw.convert_dataset(home, channel_patterns='c', zarr_file=True,
+                                                             result_dir_name='refused')))
+    for name, call in calls:
+        with mock.patch('builtins.open', refuse):
+            raises(RuntimeError, call, f'{name}: metadata that cannot be read')
+    with open(os.path.join(zarr, '.zarray')) as f:
+        text = f.read()
+    with open(os.path.join(zarr, '.zarray'), 'w') as f:
+        json.dump(dict(json.loads(text), order='A'), f)
+    for name, call in calls:
+        raises(ValueError, call, f"{name}: a Zarr of the order 'A'")
+    check(not os.path.exists(out), 'the refused calls left no file')
+
+    # Arrays the library refuses: its error, as before
+    for name, broken in (('no metadata', None), ('damaged metadata', '{"order": '), ('no order', '{"zarr_format": 2}')):
+        os.remove(os.path.join(zarr, '.zarray'))
+        if broken is not None:
+            with open(os.path.join(zarr, '.zarray'), 'w') as f:
+                f.write(broken)
+        else:
+            open(os.path.join(zarr, 'other'), 'w').close()
+        raises(RuntimeError, calls[0][1], f"{name}: the library's error")
+        open(os.path.join(zarr, '.zarray'), 'a').close()
 
 
 # ---- roundtrip
@@ -1853,8 +1927,8 @@ def test_cluster(tmp):
     check(sum(right) == 40, f'tasks of two plans in two threads: {sum(right)} of 40 files hold their own voxels')
 
 
-SECTIONS = [('cli', test_cli), ('convert', test_convert), ('dataset', test_dataset), ('roundtrip', test_roundtrip),
-            ('layout', test_layout), ('golden', test_golden), ('threads', test_threads), ('progress', test_progress),
+SECTIONS = [('cli', test_cli), ('convert', test_convert), ('dataset', test_dataset), ('axes', test_axes),
+            ('roundtrip', test_roundtrip), ('layout', test_layout), ('golden', test_golden), ('threads', test_threads), ('progress', test_progress),
             ('metadata', test_metadata), ('small_float32', test_small_float32), ('errors', test_errors), ('h5py', test_h5py), ('importorder', test_importorder),
             ('fork', test_fork), ('sigint', test_sigint), ('cluster', test_cluster)]
 

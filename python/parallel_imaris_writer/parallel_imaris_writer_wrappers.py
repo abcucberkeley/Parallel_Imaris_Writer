@@ -505,9 +505,10 @@ def _reader_of(files):
 
 def _file_grid(files):
     # files: one path (one channel, one time point), a list of paths (the time points of one
-    # channel), or files[channel][timepoint]
+    # channel), or files[channel][timepoint]; a leading ~ expanded, as in folders (cpp-zarr
+    # expands it too, so the paths read here must be the ones it reads)
     if isinstance(files, (str, bytes, os.PathLike)):
-        return [[_path(files, 'files')]]
+        return [[os.path.expanduser(_path(files, 'files'))]]
     try:
         items = list(files)
     except TypeError:
@@ -515,8 +516,8 @@ def _file_grid(files):
     if not items:
         raise ValueError('files is an empty list')
     if all(isinstance(f, (str, bytes, os.PathLike)) for f in items):
-        return [[_path(f, 'files') for f in items]]
-    return [_paths(channel, 'files[channel]') for channel in items]
+        return [[os.path.expanduser(_path(f, 'files')) for f in items]]
+    return [[os.path.expanduser(f) for f in _paths(channel, 'files[channel]')] for channel in items]
 
 
 def _v3_name(codec):
@@ -546,21 +547,39 @@ def _v3_transpose(codecs, ndim):
     return axes, codecs[i:]
 
 
+def _metadata_file(path):
+    # The bytes of a Zarr's metadata file; None if there is none
+    try:
+        with open(path, 'rb') as f:
+            return f.read()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as e:
+        raise RuntimeError(f'could not read {path}: {e.strerror or e}') from e
+
+
 def _zarr_order(path):
     # 'C' or 'F' of a Zarr's metadata, as cpp-zarr reads it: v2 .zarray "order"; v3 zarr.json F when
     # the transpose codec of its chunks (inside sharding_indexed for a sharded array, where
-    # cpp-zarr writes it) reverses the axes, C without one or for another permutation. None when it
-    # has none that can be read, or a transpose or sharding cpp-zarr refuses (a transpose outside
-    # the shards, shards inside shards): such arrays are left to the library, which refuses them
+    # cpp-zarr writes it) reverses the axes, C without one or for another permutation. None for an
+    # array the library refuses, which is left to it: no metadata file, damaged metadata, no order,
+    # or a transpose or sharding cpp-zarr refuses (a transpose outside the shards, shards inside
+    # shards). Metadata that is there but cannot be read (RuntimeError, as the library's), or an
+    # order that is neither (ValueError), tells nothing of the axes, and the library might go on
+    text = _metadata_file(os.path.join(path, '.zarray'))
+    if text is not None:
+        try:
+            order = json.loads(text)['order']
+        except (ValueError, KeyError, TypeError):
+            return None
+        if order not in ('C', 'F'):
+            raise ValueError(f"{path} has the order {order!r}, neither 'C' nor 'F': give input_axes")
+        return order
+    text = _metadata_file(os.path.join(path, 'zarr.json'))
+    if text is None:
+        return None
     try:
-        with open(os.path.join(path, '.zarray'), 'rb') as f:
-            order = json.load(f).get('order')
-        return order if order in ('C', 'F') else None
-    except (OSError, ValueError, AttributeError):
-        pass
-    try:
-        with open(os.path.join(path, 'zarr.json'), 'rb') as f:
-            meta = json.load(f)
+        meta = json.loads(text)
         ndim = len(meta['shape'])
         axes, rest = _v3_transpose(meta['codecs'], ndim)
         if rest and _v3_name(rest[0]) == 'sharding_indexed':
@@ -570,14 +589,14 @@ def _zarr_order(path):
             if rest and _v3_name(rest[0]) == 'sharding_indexed':
                 return None
         return 'F' if ndim > 1 and axes == list(range(ndim - 1, -1, -1)) else 'C'
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
         return None
 
 
 def _input_axes(input_axes, reader, files):
     # 'yxz' or 'zyx'. None: TIFF 'yxz'; Zarr from the arrays' order: F (MATLAB's layout, [ny, nx,
-    # nz]) 'yxz', C 'zyx', the same for every input (arrays without readable metadata are left to
-    # the library, which refuses them)
+    # nz]) 'yxz', C 'zyx', the same for every input (an array without an order is one the library
+    # refuses: _zarr_order)
     if input_axes is not None:
         if input_axes not in ('yxz', 'zyx'):
             raise ValueError(f"input_axes must be 'yxz', 'zyx' or None (from each Zarr's order), not {input_axes!r}")
@@ -689,7 +708,7 @@ def convert_to_ims(file_name, folders=None, channel_patterns=None, files=None, r
 
     The inputs: folders and channel_patterns (the command line's -F and -P: find_input_files picks
     and orders the files), or files: a path, a list of paths (the time points of one channel), or
-    files[channel][timepoint]. reader: 'tiff' or 'zarr'; by default from the file names. Every
+    files[channel][timepoint] (a leading ~ is the home folder). reader: 'tiff' or 'zarr'; by default from the file names. Every
     input must have the first one's size (unless input_bbox lies inside all of them) and sample
     type (uint8, uint16, uint32 or float32); this is checked before anything is written.
 
@@ -780,7 +799,9 @@ def convert_dataset(data_paths, channel_patterns=('CamA_ch0', 'CamA_ch1', 'CamB_
     overwrite=False leaves an existing output as it is (its path is returned, nothing written);
     True replaces it (the folder's other files stay).
     Inputs of different sizes are refused (ValueError naming two of them) before anything is
-    written, unless input_bbox lies inside all of them.
+    written, unless input_bbox lies inside all of them. Two datasets with the same output (a
+    result_dir_name such as '../ims', or one folder given twice) are refused before any is
+    converted (ValueError naming both).
 
     Returns the .ims paths, one per dataset (on Windows written with '/', as find_input_files
     gives the inputs): None for a dataset without matching files (with a
@@ -810,21 +831,39 @@ def convert_dataset(data_paths, channel_patterns=('CamA_ch0', 'CamA_ch1', 'CamB_
                    channel_names=channel_names, channel_colors=channel_colors,
                    emission_wavelengths=emission_wavelengths, excitation_wavelengths=excitation_wavelengths,
                    time_interval=time_interval, start_time=start_time)
-    results = []
+    # Every output first: two datasets must not share one (a folder that cannot be listed raises at its
+    # turn, after the datasets before it)
+    outputs, owners = [], {}
     for folders in datasets:
-        first = _first_input(folders[0], patterns, reader)
+        try:
+            first = _first_input(folders[0], patterns, reader)
+        except OSError as e:
+            outputs.append(e)
+            continue
         if first is None:
+            outputs.append(None)
+            continue
+        output = _slashes(os.path.join(folders[0], result_dir_name, os.path.splitext(first)[0] + '.ims'))
+        file = os.path.normcase(os.path.realpath(output))
+        if file in owners:
+            raise ValueError(f'the datasets {owners[file]} and {folders[0]} would both be written to {output}: give them another '
+                             'result_dir_name or convert them in separate calls')
+        owners[file] = folders[0]
+        outputs.append(output)
+    results = []
+    for folders, output in zip(datasets, outputs):
+        if isinstance(output, OSError):
+            raise output
+        if output is None:
             kind = 'Zarr' if zarr_file else 'TIFF'
             warnings.warn(f'Folder {folders[0]} does not contain any {kind} input whose name contains one of the '
                           f'channel patterns {patterns}', stacklevel=2)
             results.append(None)
             continue
-        result_dir = _slashes(os.path.join(folders[0], result_dir_name))
-        output = _slashes(os.path.join(result_dir, os.path.splitext(first)[0] + '.ims'))
         if os.path.exists(output) and not overwrite:
             results.append(output)
             continue
-        os.makedirs(result_dir, exist_ok=True)
+        os.makedirs(os.path.dirname(output), exist_ok=True)
         convert_to_ims(output, folders=folders, channel_patterns=patterns, **options)
         results.append(output)
     return results
