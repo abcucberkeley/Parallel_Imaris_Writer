@@ -40,6 +40,9 @@
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 #include <utime.h>
@@ -291,14 +294,34 @@ static void forkTests(const fs::path& work){
     check(s.ok() && holds(work/"fork_busy.ims", data), "that conversion ends right");
 }
 
+#ifdef __linux__
+static bool zombie(pid_t aPid){
+    std::ifstream f("/proc/" + std::to_string((long)aPid) + "/stat");
+    std::string text; std::getline(f, text);
+    const size_t end = text.rfind(')');
+    return end != std::string::npos && text.compare(end, 3, ") Z") == 0;
+}
+#endif
 static void stalePartTests(const fs::path& work){
 #ifdef __linux__
     std::printf("[parts of other processes in /dev/shm]\n");
+    struct stat ns;
+    if(stat("/proc/self/ns/pid", &ns) != 0){ std::printf("  skip: no /proc/self/ns/pid\n"); return; }
     const pid_t child = fork();
     if(child == 0) _exit(0);
     int status = 0; waitpid(child, &status, 0);          // a process id that no longer runs
-    struct stat ns;
-    if(stat("/proc/self/ns/pid", &ns) != 0){ std::printf("  skip: no /proc/self/ns/pid\n"); return; }
+    const pid_t killed = fork();                         // one that was killed and not waited for: a zombie
+    if(killed == 0) for(;;) pause();
+    kill(killed, SIGKILL);
+    siginfo_t info; waitid(P_PID, (id_t)killed, &info, WEXITED | WNOWAIT);
+    const pid_t halfGone = fork();                       // one whose first thread has ended (state Z too) and another runs
+    if(halfGone == 0){
+        std::thread([]{ for(;;) pause(); }).detach();
+        syscall(SYS_exit, 0);
+    }
+    for(int i = 0; i < 1000 && !zombie(halfGone); ++i) usleep(10000);
+    check(zombie(killed) && zombie(halfGone) && kill(halfGone, 0) == 0 && waitpid(halfGone, &status, WNOHANG) == 0, "two processes in state Z, one of them running");
+    const std::string part = "/dev/shm/piw_part_";
     const std::string own = std::to_string((unsigned long long)ns.st_ino), other = std::to_string((unsigned long long)ns.st_ino + 1),
                       dead = "/dev/shm/piw_part_" + std::to_string((long)child), live = "/dev/shm/piw_part_" + std::to_string((long)getpid());
     struct Part { std::string path; bool old, stays; const char* what; };
@@ -307,6 +330,8 @@ static void stalePartTests(const fs::path& work){
         {live + "_t7_c0.ims", false, true, "1.4.0's name, a running process"},
         {dead + "_" + own + "_test_t7_c0.ims.partial", false, false, "a process that ended"},
         {live + "_" + own + "_test_t7_c0.ims", true, true, "a running process, 2 days old"},
+        {part + std::to_string((long)killed) + "_" + own + "_test_t7_c0.ims", false, false, "a killed process that nobody has waited for"},
+        {part + std::to_string((long)halfGone) + "_" + own + "_test_t7_c0.ims", false, true, "a running process whose first thread has ended"},
         {dead + "_" + other + "_test_t7_c0.ims", false, true, "another container's process"},
         {dead + "_" + other + "_old_t7_c0.ims", true, false, "another container's process, 2 days old"}};
     for(const Part& p : parts){
@@ -321,6 +346,7 @@ static void stalePartTests(const fs::path& work){
     if(!res.memoryStage) std::printf("  skip: this machine has no room to stage in memory\n");
     else for(const Part& p : parts) check(fs::exists(p.path) == p.stays, std::string(p.what) + ": the part " + (p.stays ? "stays" : "is removed"));
     for(const Part& p : parts) unlink(p.path.c_str());
+    kill(halfGone, SIGKILL); waitpid(halfGone, &status, 0); waitpid(killed, &status, 0);
 #else
     (void)work;
 #endif

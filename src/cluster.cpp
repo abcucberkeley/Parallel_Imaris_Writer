@@ -273,6 +273,18 @@ unsigned long long pidNamespace(){ struct stat st; return stat("/proc/self/ns/pi
 std::string shmPartName(int t,int c){
     return SHM_PREFIX+std::to_string((long)getpid())+"_"+std::to_string(pidNamespace())+"_"+mono_unique_tag()+"_t"+std::to_string(t)+"_c"+std::to_string(c)+".ims";
 }
+#if defined(__linux__)
+// Whether no process has this pid, or a killed one whose parent has not waited for it yet (a zombie, state Z or X; with
+// other threads counted, only its first thread has ended).
+bool processGone(pid_t pid){
+    if(kill(pid,0)!=0) return errno==ESRCH;
+    std::unique_ptr<FILE,int(*)(FILE*)> f(fopen(("/proc/"+std::to_string((long)pid)+"/stat").c_str(),"r"),fclose);
+    char b[1024]; const size_t n=f?fread(b,1,sizeof b-1,f.get()):0; b[n]=0;
+    const char* s=strrchr(b,')');       // the name before it can hold anything
+    char state=0; long threads=2;       // fields 3 and 20
+    return s&&sscanf(s+1," %c%*s%*s%*s%*s%*s%*s%*s%*s%*s%*s%*s%*s%*s%*s%*s%*s%ld",&state,&threads)==2&&(state=='Z'||state=='X')&&threads<2;
+}
+#endif
 // Removes the parts that killed tasks of this user on this machine left in /dev/shm: those of a pid that no longer
 // runs. A pid of another namespace says nothing here: its part goes once it is a day old (a part is written until it
 // is whole, and placed at once). A task whose part is removed all the same fails, and can be run again.
@@ -286,7 +298,7 @@ void removeStaleShm(){
         char* nsEnd=NULL; const unsigned long long ns=isdigit((unsigned char)end[1])?strtoull(end+1,&nsEnd,10):own;
         std::string p=std::string("/dev/shm/")+n; struct stat st;
         if(stat(p.c_str(),&st)!=0||st.st_uid!=getuid()) continue;
-        if(ns!=own?difftime(time(NULL),st.st_mtime)>86400:kill((pid_t)pid,0)!=0&&errno==ESRCH) stale.push_back(p); }
+        if(ns!=own?difftime(time(NULL),st.st_mtime)>86400:processGone((pid_t)pid)) stale.push_back(p); }
     for(const std::string& p:stale) unlink(p.c_str());
 #endif
 }
