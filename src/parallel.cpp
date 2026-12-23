@@ -730,8 +730,9 @@ static int linkParts(const std::string& wd,const std::string& outPath,const std:
     for(const char* a : {"ImarisDataSet","ImarisVersion","DataSetInfoDirectoryName","ThumbnailDirectoryName","DataSetDirectoryName"}){
         const htri_t there=H5Aexists(ref,a); if(there<0){ ok=false; if(s.ok()) s=Status::fail(p00+": cannot look up the attribute "+a+" of /"); }
         if(there>0){ const H5Handle sa(H5Aopen(ref,a,H5P_DEFAULT),H5Aclose),t(H5Aget_type(sa),H5Tclose),sp(H5Aget_space(sa),H5Sclose);
-            hssize_t n=H5Sget_simple_extent_npoints(sp); std::vector<char> b((size_t)(n>0?n:1)+1,0); ok&=H5Aread(sa,t,b.data())>=0;
-            const H5Handle da(H5Acreate2(out,a,t,sp,H5P_DEFAULT,H5P_DEFAULT),H5Aclose); ok&=da>=0&&H5Awrite(da,t,b.data())>=0; } }
+            const hssize_t n=H5Sget_simple_extent_npoints(sp); std::vector<char> b((size_t)(n>0?n:0)*H5Tget_size(t)+1,0); ok&=n>=0&&H5Aread(sa,t,b.data())>=0;
+            const H5Handle da(H5Acreate2(out,a,t,sp,H5P_DEFAULT,H5P_DEFAULT),H5Aclose); ok&=da>=0&&H5Awrite(da,t,b.data())>=0;
+            if(n>0) H5Treclaim(t,sp,H5P_DEFAULT,b.data()); } }   // (the memory of strings of variable length)
     { uint32_t one=1; hsize_t d=1; hid_t sp=H5Screate_simple(1,&d,NULL); hid_t a=H5Acreate2(out,"NumberOfDataSets",H5T_STD_U32LE,sp,H5P_DEFAULT,H5P_DEFAULT); ok&=a>=0&&H5Awrite(a,H5T_NATIVE_UINT32,&one)>=0; if(a>=0)H5Aclose(a); H5Sclose(sp); }
     ok&=H5Ocopy(ref,"DataSetInfo",out,"DataSetInfo",H5P_DEFAULT,lcpl)>=0;           // Image, Channel 0, TimeInfo, ... verbatim from part_t0_c0
     ref.close();

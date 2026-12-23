@@ -164,6 +164,17 @@ static bool putString(const std::string& path, const char* object, const char* n
         if(o >= 0) H5Oclose(o);
         return ok; });
 }
+// Writes a string as h5py does an np.bytes_: one value of its length, where the converter writes an array of characters.
+static bool putFixedString(const std::string& path, const char* name, const std::string& text){
+    return edit(path, [&](hid_t f){
+        const hid_t type = H5Tcopy(H5T_C_S1), space = H5Screate(H5S_SCALAR);
+        bool ok = H5Tset_size(type, text.size()) >= 0 && H5Adelete(f, name) >= 0;
+        const hid_t a = H5Acreate2(f, name, type, space, H5P_DEFAULT, H5P_DEFAULT);
+        ok = ok && a >= 0 && H5Awrite(a, type, text.data()) >= 0;
+        if(a >= 0) H5Aclose(a);
+        H5Sclose(space); H5Tclose(type);
+        return ok; });
+}
 static bool breakHeap(const std::string& path){
     std::string b;
     const size_t at = readBytes(path, b) ? b.find("GCOL") : std::string::npos;
@@ -357,6 +368,10 @@ static void linkParts(const fs::path& work, const std::string& part0, const std:
     const std::string range = attribute(p1, "/DataSetInfo/Channel 0", "ColorRange");
     check(run() == 0 && !range.empty() && range != attribute(p0, "/DataSetInfo/Channel 0", "ColorRange") &&
           attribute(out, "/DataSetInfo/Channel 1", "ColorRange") == range, "two whole parts: channel 1 has its part's ColorRange " + range);
+    const std::string version(5000, '5');   // (its bytes went past a buffer of 2)
+    check(putFixedString(p0, "ImarisVersion", version) && run() == 0 && attribute(out, "", "ImarisVersion") == version, "a first part whose ImarisVersion is one string of 5000 characters");
+    check(putString(p0, "/", "ImarisVersion", "5.5.0") && run() == 0 && attribute(out, "", "ImarisVersion") == "5.5.0", "and one of variable length");
+    copyOf(part0, p0);
     check(breakAttribute(p1, "ColorRange"), "the second part's ColorRange is damaged");
     fails("linkparts (the channel got the first one's)");
     copyOf(part1, p1);
