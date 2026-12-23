@@ -14,6 +14,9 @@
 //   packs  : finish --verify finds a changed byte of a pack; two runs of one task, one of them killed; a write of the
 //            merge that fails, each in turn: never 0 with a wrong file.
 //   ended  : finish of a finished workdir whose file is gone, or with another output: fails and names the file it wrote.
+//   outputs: every command that writes a file refuses <workdir>/output.ims while that workdir's single file, which is
+//            written under the same name, holds parts, and leaves it as it is; replaces a symbolic link and not what it
+//            points to; and refuses a folder.
 //
 //   usage: finishTest <parallelimariswriter (not used)> <workdir> [part ...]
 // The program runs itself for each step (piw::runCli), on Linux with a hook in the calls that touch files. Exit 0 = pass,
@@ -407,6 +410,48 @@ static void ended(){
             check(rc == 0 && same(q.ref, w / "output.ims", &why), name + ": finish" + (verify ? " --verify" : "") + " with HDF5_USE_FILE_LOCKING=" + e + " returns " + std::to_string(rc) + ": " + o + why); } }
 }
 
+// ---------------- outputs ----------------
+static void outputs(){
+    const Kind single = makeKind("series"), packed = makeKind("packs"); const fs::path wd = gWork / "wd", dir = gWork / "out", pk = gWork / "wd_packs"; std::string o, why;
+    fs::remove_all(dir); fs::create_directories(dir / "parts"); copyTree(packed.done, pk);
+    for(int t = 0; t < 3; t++) must({"combineone", packed.done.string(), std::to_string(t), "0", (dir / "parts" / ("part_t" + std::to_string(t) + "_c0.ims")).string()});
+    struct Command { const char* name; std::function<Args(const fs::path&)> args; };
+    const std::vector<Command> commands = {
+        {"finish of the packs store", [&](const fs::path& f){ return Args{"finish", pk.string(), f.string()}; }},
+        {"monitor of the packs store", [&](const fs::path& f){ return Args{"monitor", pk.string(), f.string()}; }},
+        {"combineone", [&](const fs::path& f){ return Args{"combineone", pk.string(), "0", "0", f.string()}; }},
+        {"link", [&](const fs::path& f){ return Args{"link", pk.string(), f.string(), "parts"}; }},
+        {"linkparts", [&](const fs::path& f){ return Args{"linkparts", pk.string(), f.string(), "parts"}; }},
+        {"the conversion", [&](const fs::path& f){ const std::string p = f.parent_path().string(), s = f.stem().string(); return Args{"-r", "zarr", "-F", gIn.string(), "-P", "A_", "-o", p.empty() ? "." : p, "-n", s}; }},
+        {"finish of the single file", [&](const fs::path& f){ return Args{"finish", (gWork / "wd_single").string(), f.string()}; }},
+    };
+    for(const Command& c : commands){
+        const std::string name = c.name; const bool own = name == "finish of the single file"; const fs::path mine = gWork / "wd_single";
+        // (link and linkparts look for the parts beside the output)
+        const auto withParts = [&]{ if(has(name, "link")){ fs::remove_all(wd / "parts"); copyTree(dir / "parts", wd / "parts"); } };
+        if(!own) for(const std::string& how : {std::string("absolute"), std::string("relative"), std::string("through a link"), std::string("without locks")}){
+            copyTree(single.done, wd); withParts(); const fs::path file = wd / "output.ims.partial"; std::string before, after; readBytes(file, before); struct stat x, y; stat(file.c_str(), &x);
+            const fs::path here = fs::current_path(), alias = gWork / "alias"; fs::remove(alias); fs::create_directory_symlink(wd, alias); if(how == "relative") fs::current_path(wd);
+            const int rc = step(c.args(how == "relative" ? fs::path("output.ims") : (how == "through a link" ? alias : wd) / "output.ims"), &o, "", how != "without locks"); fs::current_path(here);
+            const std::string label = name + " to a workdir's output.ims, " + how;
+            check(rc == 1 && has(o, "holds the parts"), label + ", returns " + std::to_string(rc) + ": " + o);
+            check(fs::exists(file) && readBytes(file, after) && stat(file.c_str(), &y) == 0 && x.st_ino == y.st_ino && before == after && !fs::exists(wd / "output.ims"), label + ": the placed parts are not as they were");
+            if(how != "absolute") continue;
+            check(step(finishArgs(wd, true), &o) == 0 && same(single.ref, wd / "output.ims", &why), label + ", then the workdir's finish: " + o + why);
+            withParts(); check(step(c.args(wd / "output.ims"), &o) == 0, name + " to a finished workdir's output.ims: " + o);   // a file as any other
+        }
+        // a symbolic link: replaced, and the file it points to stays
+        const fs::path out = dir / "x.ims", real = dir / "real.ims"; std::string b;
+        for(const bool there : {true, false}){ copyTree(single.done, mine); fs::remove(out); fs::remove(real); if(there) writeBytes(real, "old"); fs::create_symlink(real, out);
+            const int rc = step(c.args(out), &o); check(rc == 0 && !fs::is_symlink(fs::symlink_status(out)) && fs::is_regular_file(out), name + " to a symbolic link returns " + std::to_string(rc) + ", the link is " + (fs::is_symlink(fs::symlink_status(out)) ? "still there: " : "gone: ") + o);
+            check(there ? readBytes(real, b) && b == "old" : !fs::exists(real), name + " to a symbolic link wrote to the file it points to"); }
+        // a folder
+        copyTree(single.done, mine); fs::remove(out); fs::create_directory(out); const int rc = step(c.args(out), &o);
+        check(rc == 1 && has(o, own ? "irectory" : "folder") && fs::is_directory(out) && fs::is_empty(out) && !fs::exists(dir / "x.ims.partial"), name + " to a folder returns " + std::to_string(rc) + ": " + o); fs::remove(out);
+        if(own) check(step(c.args(out), &o) == 0 && same(single.ref, out, &why), name + " after that, to a file: " + o + why);
+    }
+}
+
 int main(int argc, char** argv){
     if(argc > 1 && !std::strcmp(argv[1], "--step")){
         readHook(); if(getenv("HOOK_NOLOCKS")) piw::detail::engineProbe().noLocks = true;
@@ -421,7 +466,7 @@ int main(int argc, char** argv){
 #ifdef __linux__
         {"races", races}, {"probe", probe},
 #endif
-        {"missing", missing}, {"inputs", inputs}, {"types", types}, {"packs", packs}, {"ended", ended}};
+        {"missing", missing}, {"inputs", inputs}, {"types", types}, {"packs", packs}, {"ended", ended}, {"outputs", outputs}};
     for(const auto& p : parts){
         bool wanted = argc == 3; for(int i = 3; i < argc; i++) wanted = wanted || p.first == argv[i];
         if(!wanted) continue;

@@ -732,7 +732,9 @@ Status ImsWriter::open(DataType aDataType, const bpConverterTypesC_Size5D& aImag
     mVoxelSize[2] = aVoxelSize[2];
     mMetadata = aMetadata;
     mOutputFile = aOutputFile;
-    mPartialFile = partialName(aOutputFile);
+    const std::string vParts = detail::placedPartsIn(aOutputFile);
+    if(!vParts.empty()) return Status(Code::InvalidArgument, vParts);
+    mPartialFile = partialName(aOutputFile);   // (removed after an error from here on)
 
     detail::EngineImage vImage;
     vImage.type = aDataType;

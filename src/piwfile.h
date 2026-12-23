@@ -43,6 +43,11 @@ inline std::string joinPath(const std::string& aFolder, const std::string& aName
 }
 #endif
 
+// Why no file may be written as aOutput, or "": the file it is written under first, <aOutput>.partial, is the single file
+// of a cluster workdir (mono.h), which holds the parts placed so far, and which every writer of an output takes for what
+// a killed run left, and removes. A finished workdir has none any more: its output.ims can be replaced as any other file.
+std::string placedPartsIn(const std::string& aOutput);
+
 #ifdef _WIN32
 // Windows only (src/piwfile.cpp): moving and removing a file that another program's handle is in the way of. A
 // file cannot be moved or removed while a handle on it is open that does not share it for delete, and a file

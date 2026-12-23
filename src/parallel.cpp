@@ -567,6 +567,7 @@ struct Output {
     ~Output(){ if(file>=0) H5Fclose(file); remove(); }
     Status create(){
         if(isDir(name)) return Status::fail("cannot write "+name+": it is a folder");
+        const std::string parts=piw::detail::placedPartsIn(name); if(!parts.empty()) return Status::fail(parts);
 #ifndef _WIN32
         piw::Status s=own.create(partial); if(!s.ok()) return Status::fail(s.message);
         if(hdf5Locks()) own.unlock();   // HDF5 locks the file itself then, against every other lock

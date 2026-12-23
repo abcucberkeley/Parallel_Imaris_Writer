@@ -2,6 +2,7 @@
 // and removes, waited for while another program's handle is in the way. Linux: its lost writes.
 // (Here rather than in the header, so that <windows.h> and its macros stay out of every other source.)
 #include "piwfile.h"
+#include <sys/stat.h>
 
 #if defined(__linux__)
 #include <cerrno>
@@ -19,6 +20,24 @@
 
 namespace piw {
 namespace detail {
+
+std::string placedPartsIn(const std::string& aOutput){
+    #ifdef _WIN32
+    const size_t vEnd = aOutput.find_last_of("/\\");
+    #else
+    const size_t vEnd = aOutput.find_last_of('/');
+    #endif
+    const std::string vFolder = vEnd == std::string::npos ? std::string() : aOutput.substr(0, vEnd + 1);
+    const std::string vSingle = vFolder + "output.ims.partial";
+    struct stat vInfo, vOther;
+    const bool vThere = stat(vSingle.c_str(), &vInfo) == 0;
+    bool vSame = aOutput.compare(vFolder.size(), std::string::npos, "output.ims") == 0;
+    // (Output.ims, where names differ in more than their case)
+    if(!vSame && vThere && vInfo.st_ino) vSame = stat((aOutput + ".partial").c_str(), &vOther) == 0 && vOther.st_dev == vInfo.st_dev && vOther.st_ino == vInfo.st_ino;
+    if(!vSame || stat((vFolder + "mono/claims.mode").c_str(), &vOther) != 0) return std::string();   // written before the first part is placed
+    if(!vThere && stat((vFolder + "mono/finished").c_str(), &vOther) == 0) return std::string();
+    return "cannot write " + aOutput + ": " + vSingle + " holds the parts placed in that workdir, whose own finish makes this file; choose another output";
+}
 
 #if defined(__linux__)
 namespace {
