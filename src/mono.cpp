@@ -816,7 +816,7 @@ Status checkClaimed(const std::vector<MonoClaim>& recs,const std::vector<MonoCla
     return Status();
 }
 // Cheap check that every blob was written: the LZ4 headers of its first and last chunk (raw = their chunks' bytes).
-struct BlobEnds { std::string owner; MonoChunk a, b; uint64_t rawA, rawB; };
+struct BlobEnds { std::string owner, sidecar; MonoChunk a, b; uint64_t rawA, rawB; };
 Status checkBlobEnds(const std::string& partial,const std::vector<BlobEnds>& v,int threads){
     FdGuard fd(open(partial.c_str(),O_RDONLY));
     if(fd.fd<0) return Status(Code::ReadFailed,"cannot open "+partial+": "+strerror(errno));
@@ -825,7 +825,7 @@ Status checkBlobEnds(const std::string& partial,const std::vector<BlobEnds>& v,i
         for(;;){ size_t i=next.fetch_add(1); if(i>=v.size()||fe.set) break; const BlobEnds& e=v[i];
             for(int end=0;end<2;end++){ const MonoChunk& ch=end?e.b:e.a; uint8_t h[16];
                 if(preadAll(fd.fd,h,16,ch.offset)!=0||imscore::rbe(h,8)!=(end?e.rawB:e.rawA)||imscore::rbe(h+12,4)+16!=ch.size){
-                    fe.put("the chunks of "+e.owner+" are not in "+partial+" at "+u64s(ch.offset)+" (its blob was not written: write it again)"); break; } } } });
+                    fe.put("the chunks of "+e.owner+" are not in "+partial+" at "+u64s(ch.offset)+" (its blob was not written, or was damaged: delete "+e.sidecar+" and run its task again)"); break; } } } });
     if(!fe.msg.empty()||!x.empty()) return Status(Code::ReadFailed,!fe.msg.empty()?fe.msg:x);
     return Status();
 }
@@ -1284,23 +1284,23 @@ Status finishParts(const MonoFinishOptions& o,const MonoManifest& m,const std::s
         return Status(Code::NotFound,u64s(res.missing.size())+" of "+u64s(nP)+" parts are not placed yet: "+listOf(res.missing)+" (run monoplace for them)");
 
     detail::OwnFile own; s=holdPartial(own,wd,partial); if(!s.ok()){ res.alreadyFinished=s.code==Code::NotFound||!exists(partial); return s; }
-    // 2. each sidecar's range must be a claim of its owner in the journal; then seal: the raw region ends there
+    // 2. each sidecar's range must be a claim of its owner in the journal, and its blob there; then seal: the raw region ends there
     MonoClaims claims;
     if(!claims.open(monoDir(wd),"",&e)) return Status(Code::ReadFailed,e);
     std::vector<MonoClaim> recs, want; bool sealed=false;
     if(!claims.list(recs,&sealed,&e)) return Status(Code::ReadFailed,e);
     for(int k=0;k<nP;k++){ MonoClaim w; w.owner=idx[(size_t)k].owner; w.offset=idx[(size_t)k].claimOffset; w.size=idx[(size_t)k].claimSize; want.push_back(w); }
     s=checkClaimed(recs,want); if(!s.ok()) return s;
-    MonoClaim seal;
-    if(!claims.seal(seal,&e)) return Status(Code::WriteFailed,e);
-    const uint64_t rawEnd=seal.offset; res.rawEnd=rawEnd;
     for(int k=0;k<nP;k++) res.chunks+=idx[(size_t)k].chunks.size();
     std::vector<std::vector<size_t> > first((size_t)nP);
     for(int k=0;k<nP;k++) first[(size_t)k]=levelRanges(idx[(size_t)k]);
     std::vector<BlobEnds> ends;
-    for(int k=0;k<nP;k++){ const MonoIdx& ix=idx[(size_t)k]; BlobEnds b; b.owner=ix.owner; b.a=ix.chunks.front(); b.b=ix.chunks.back();
+    for(int k=0;k<nP;k++){ const MonoIdx& ix=idx[(size_t)k]; BlobEnds b; b.owner=ix.owner; b.sidecar=idxPath(wd,k/nC,k%nC); b.a=ix.chunks.front(); b.b=ix.chunks.back();
         b.rawA=levelInfo(geo[b.a.level]).raw; b.rawB=levelInfo(geo[b.b.level]).raw; ends.push_back(b); }
-    s=checkBlobEnds(partial,ends,T); if(!s.ok()) return s;
+    s=checkBlobEnds(partial,ends,T); if(!s.ok()) return s;   // before the seal: a missing blob can still be written
+    MonoClaim seal;
+    if(!claims.seal(seal,&e)) return Status(Code::WriteFailed,e);
+    const uint64_t rawEnd=seal.offset; res.rawEnd=rawEnd;
     auto placed=[&](int k,size_t r,size_t& n,MonoChunkAt& at){ const MonoChunk* base=idx[(size_t)k].chunks.data()+first[(size_t)k][r];
         n=first[(size_t)k][r+1]-first[(size_t)k][r]; at=[base](size_t i,MonoChunk& ch){ ch=base[i]; }; };
     std::vector<std::vector<uint8_t> > thumbVol;
@@ -1409,7 +1409,7 @@ Status finishTiles(const MonoFinishOptions& o,const std::string& wd,const std::s
                 D.off[j]=ch.offset; D.size[j]=ch.size; }
             if(!why.empty()){ fe.put(why+again); break; }
             MonoClaim& w=want[i]; w.owner=owner; w.offset=ix.claimOffset; w.size=ix.claimSize;
-            BlobEnds& b=ends[i]; b.owner=owner; b.a=ix.chunks.front(); b.b=ix.chunks.back(); b.rawA=b.rawB=levelInfo(g).raw;
+            BlobEnds& b=ends[i]; b.owner=owner; b.sidecar=p; b.a=ix.chunks.front(); b.b=ix.chunks.back(); b.rawA=b.rawB=levelInfo(g).raw;
             have[i]=1;
         } });
       if(!fe.msg.empty()||!x.empty()) return Status(Code::ReadFailed,!fe.msg.empty()?fe.msg:x); }
@@ -1419,15 +1419,15 @@ Status finishTiles(const MonoFinishOptions& o,const std::string& wd,const std::s
     for(int d=0;d<nD;d++) res.chunks+=dense[(size_t)d].off.size();
 
     detail::OwnFile own; s=holdPartial(own,wd,partial); if(!s.ok()){ res.alreadyFinished=s.code==Code::NotFound||!exists(partial); return s; }
-    // 2. each sidecar's range must be a claim of its owner; seal; then the blob ends and the thumbnail's voxels
+    // 2. each sidecar's range must be a claim of its owner, and its blob there; seal; then the thumbnail's voxels
     MonoClaims claims; std::vector<MonoClaim> recs; bool sealed=false;
     if(!claims.open(monoDir(wd),"",&e)||!claims.list(recs,&sealed,&e)) return Status(Code::ReadFailed,e);
     s=checkClaimed(recs,want); if(!s.ok()) return s;
     std::vector<MonoClaim>().swap(recs); std::vector<MonoClaim>().swap(want);
+    s=checkBlobEnds(partial,ends,std::min(64,std::max(16,T))); if(!s.ok()) return s;   // before the seal: a missing blob can still be written
     MonoClaim seal;
     if(!claims.seal(seal,&e)) return Status(Code::WriteFailed,e);
     const uint64_t rawEnd=seal.offset; res.rawEnd=rawEnd;
-    s=checkBlobEnds(partial,ends,std::min(64,std::max(16,T))); if(!s.ok()) return s;
     std::vector<BlobEnds>().swap(ends);
     auto denseAt=[&](int k,size_t r,size_t& n,MonoChunkAt& at){
         const DenseChunks& D=dense[(size_t)k*nR+r]; const uint64_t* O=D.off.data(); const uint32_t* S=D.size.data();

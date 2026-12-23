@@ -9,6 +9,8 @@
 //            refuse it, naming it; the other tasks run. Plans without the inputs' stamps (1.4.0's) work, also with plan
 //            again. setup keeps a workdir's tiles from another setup's; the same setup again goes on.
 //   types  : a zarr of another sample type or shape than the manifest's: every tile task fails and names both.
+//   probe  : a duplicate of a finished task that is killed right after its first write leaves the file right; a file
+//            system that takes O_DIRECT at open and refuses the writes; a blob that is missing can be written again.
 //
 //   usage: finishTest <parallelimariswriter (not used)> <workdir> [part ...]
 // The program runs itself for each step (piw::runCli), on Linux with a hook in the calls that touch files. Exit 0 = pass,
@@ -46,7 +48,7 @@ namespace fs = std::filesystem;
 
 // ---------------- the hook (Linux) ----------------
 // HOOK=<call>:<part of the path>:<n>:<action>: at the n-th such call: pause (makes the file HOOK_DIR/at, waits for
-// HOOK_DIR/go), kill (before the call), killafter, eio (the call fails), einval (every O_DIRECT write fails). With a hook, an
+// HOOK_DIR/go), kill (before the call), killafter, eio (the call fails; a read with ESTALE), einval (every O_DIRECT write fails). With a hook, an
 // open with O_DIRECT works on a file system that has none (tmpfs) too: without it, but the program does not know.
 #ifdef __linux__
 #include <dlfcn.h>
@@ -110,6 +112,11 @@ ssize_t hookPwrite(int fd, const void* d, size_t n, off_t o){ static const auto 
     const int w = reachedFd("pwrite", fd); if(w == Fail){ errno = hook().action == "einval" ? EINVAL : EIO; return -1; } return after(w, f(fd, d, n, o)); }
 ssize_t hookPwrite64(int fd, const void* d, size_t n, off_t o) __asm__("pwrite64");
 ssize_t hookPwrite64(int fd, const void* d, size_t n, off_t o){ return hookPwrite(fd, d, n, o); }
+ssize_t hookPread(int fd, void* d, size_t n, off_t o) __asm__("pread");
+ssize_t hookPread(int fd, void* d, size_t n, off_t o){ static const auto f = next<ssize_t (*)(int, void*, size_t, off_t)>("pread");
+    const int w = reachedFd("pread", fd); if(w == Fail){ errno = ESTALE; return -1; } return after(w, f(fd, d, n, o)); }
+ssize_t hookPread64(int fd, void* d, size_t n, off_t o) __asm__("pread64");
+ssize_t hookPread64(int fd, void* d, size_t n, off_t o){ return hookPread(fd, d, n, o); }
 }
 static void readHook(){
     const char* s = getenv("HOOK"); if(!s) return;
@@ -258,7 +265,40 @@ static void races(){
             check(step(finishArgs(wd)) == 0 && same(k.ref, wd / "output.ims", &why), name + ": killed at write " + std::to_string(w) + ", then again: " + why); }
     }
 }
+static void probe(){
+    const Kind k = makeKind("tiles"); std::string o, why; const fs::path wd = gWork / "wd";
+    // a duplicate that began before the task was done: it does not see the task's sidecar, which is put aside meanwhile
+    copyTree(k.done, wd);
+    fs::path idx; for(const auto& e : fs::directory_iterator(wd / "chunks")) if(e.path().extension() == ".idx" && (idx.empty() || e.path() < idx)) idx = e.path();
+    const fs::path aside = gWork / "aside.idx"; fs::rename(idx, aside);
+    int killed = 0; for(const Task& x : tasksOf(wd)){ Step d; d.start(taskArgs(wd, x), "pwrite:output.ims.partial:1:killafter"); if(d.end() == 128 + SIGKILL) killed++; }
+    // it reads the task's receipt, which another machine's run replaces at that moment
+    int read = 0;
+    for(const Task& x : tasksOf(wd)){
+        if(step(taskArgs(wd, x), nullptr, "pread:/owners/:1:kill") != 128 + SIGKILL) continue;
+        read++; check(step(taskArgs(wd, x), &o, "pread:/owners/:1:estale") == 0, "a receipt that is replaced while it is read: " + o); fs::remove(idx); }
+    check(read == 1, "one duplicate reads its receipt, not " + std::to_string(read));
+    fs::rename(aside, idx); check(killed == 1, "one duplicate is killed after its first write, not " + std::to_string(killed));
+    int rc = step(finishArgs(wd, true), &o); check(rc == 0 && same(k.ref, wd / "output.ims", &why), "a duplicate killed at its first write: finish returns " + std::to_string(rc) + ": " + o + why);
+    // O_DIRECT refused by the writes
+    fs::remove_all(wd); must(planArgs("tiles", wd, gIn));
+    for(const Task& x : tasksOf(wd)){ rc = step(taskArgs(wd, x), &o, "pwrite:output.ims.partial:1:einval"); check(rc == 0, "a task whose O_DIRECT writes are refused: " + o); }
+    check(step(finishArgs(wd, true), &o) == 0 && same(k.ref, wd / "output.ims", &why), "O_DIRECT writes refused: " + o + why);
+}
 #endif
+static std::string firstBlob(const fs::path& idx, uint64_t& offset, uint64_t& size){
+    std::string b; readBytes(idx, b); std::memcpy(&offset, b.data() + 24, 8); std::memcpy(&size, b.data() + 32, 8); return b; }
+static void missing(){
+    for(const std::string& name : {std::string("series"), std::string("tiles")}){
+        const Kind k = makeKind(name); const fs::path wd = gWork / "wd"; std::string o, why; copyTree(k.done, wd);
+        fs::path idx; for(const auto& e : fs::recursive_directory_iterator(wd)) if(e.path().extension() == ".idx" && (idx.empty() || e.path() < idx)) idx = e.path();
+        uint64_t off = 0, size = 0; firstBlob(idx, off, size); check(size > 0 && off + size <= fs::file_size(wd / "output.ims.partial"), name + ": the first blob's place");
+        FILE* f = std::fopen((wd / "output.ims.partial").string().c_str(), "r+b"); std::fseek(f, (long)off, SEEK_SET); const std::string zero((size_t)size, '\0'); std::fwrite(zero.data(), 1, zero.size(), f); std::fclose(f);
+        int rc = step(finishArgs(wd), &o); check(rc == 1 && has(o, "delete ") && has(o, idx.filename().string()), name + ": a missing blob: finish returns " + std::to_string(rc) + ": " + o);
+        fs::remove(idx); for(const Task& t : tasksOf(wd)){ rc = step(taskArgs(wd, t), &o); check(rc == 0, name + ": the task of a missing blob again: " + o); }
+        rc = step(finishArgs(wd, true), &o); check(rc == 0 && same(k.ref, wd / "output.ims", &why), name + ": a missing blob written again: " + o + why);
+    }
+}
 
 // ---------------- inputs ----------------
 static void rewrite(const fs::path& zarrPath, int seed){   // the same shape and type; its time as one minute later
@@ -331,9 +371,9 @@ int main(int argc, char** argv){
     gSelf = fs::absolute(argv[0]).string(); gWork = fs::absolute(argv[2]); gIn = gWork / "in"; fs::remove_all(gWork); writeInputs(gIn);
     const std::vector<std::pair<std::string, void (*)()>> parts = {
 #ifdef __linux__
-        {"races", races},
+        {"races", races}, {"probe", probe},
 #endif
-        {"inputs", inputs}, {"types", types}};
+        {"missing", missing}, {"inputs", inputs}, {"types", types}};
     for(const auto& p : parts){
         bool wanted = argc == 3; for(int i = 3; i < argc; i++) wanted = wanted || p.first == argv[i];
         if(!wanted) continue;

@@ -85,12 +85,19 @@ bool validOwner(const std::string& o){
 }
 
 // ---------------- small POSIX helpers ----------------
-int readExact(const std::string& p,uint8_t* b,size_t n){   // 0, or an errno (EIO for a short file)
-    int fd=::open(p.c_str(),O_RDONLY);
-    if(fd<0) return errno;
-    size_t got=0; int rc=0;
-    while(got<n){ ssize_t k=pread(fd,b+got,n-got,(off_t)got); if(k<0&&errno==EINTR) continue; if(k<0){ rc=errno; break; } if(k==0){ rc=EIO; break; } got+=(size_t)k; }
-    close(fd); return rc;
+void sleepMs(double ms){ if(ms>0) std::this_thread::sleep_for(std::chrono::microseconds((long long)(ms*1000))); }
+// 0, or an errno (EIO for a short file). ESTALE: another machine replaced the file (a receipt, by a second run of its task)
+// after it was opened: the new one is read.
+int readExact(const std::string& p,uint8_t* b,size_t n){
+    for(int tries=0;;tries++){
+        int fd=::open(p.c_str(),O_RDONLY);
+        if(fd<0) return errno;
+        size_t got=0; int rc=0;
+        while(got<n){ ssize_t k=pread(fd,b+got,n-got,(off_t)got); if(k<0&&errno==EINTR) continue; if(k<0){ rc=errno; break; } if(k==0){ rc=EIO; break; } got+=(size_t)k; }
+        close(fd);
+        if(rc!=ESTALE||tries==20) return rc;
+        sleepMs(10);
+    }
 }
 bool readText(const std::string& p,std::string& out){
     FILE* f=fopen(p.c_str(),"rb"); if(!f) return false;
@@ -131,7 +138,6 @@ uint64_t randomNonce(){
     x+=0x9E3779B97F4A7C15ull; x=(x^(x>>30))*0xBF58476D1CE4E5B9ull; x=(x^(x>>27))*0x94D049BB133111EBull; x^=x>>31;
     return x?x:1;
 }
-void sleepMs(double ms){ if(ms>0) std::this_thread::sleep_for(std::chrono::microseconds((long long)(ms*1000))); }
 // Random back-off after losing a slot: up to 1, 2, 4 ... 64 ms.
 void backoff(std::mt19937_64& rng,unsigned losses){
     double cap=(double)(1u<<std::min(losses,6u));
@@ -534,20 +540,6 @@ bool MonoBlobWriter::open(const std::string& path,uint64_t offset,uint64_t capac
 #ifdef __APPLE__
     if(fcntl(fd,F_NOCACHE,1)==0) direct=true;
 #endif
-#ifdef O_DIRECT
-    if(direct&&capacity>0){              // some filesystems accept O_DIRECT at open but refuse the writes
-        void* z=NULL;
-        if(posix_memalign(&z,MONO_ALIGN,MONO_ALIGN)){ close(fd); return bad(err,"blob writer: out of memory"); }
-        memset(z,0,MONO_ALIGN);
-        ssize_t k=pwrite(fd,z,MONO_ALIGN,(off_t)offset); int e=errno; free(z);   // inside our own range
-        if(k!=(ssize_t)MONO_ALIGN){
-            close(fd);
-            if(k>=0||e!=EINVAL) return bad(err,"cannot write "+path+": "+strerror(k<0?e:EIO));
-            if((fd=openShared(path,O_WRONLY|O_CREAT))<0) return bad(err,"cannot open "+path+": "+strerror(errno));
-            direct=false;
-        }
-    }
-#endif
     for(int i=0;i<=threads;i++){
         void* p=NULL;
         if(posix_memalign(&p,MONO_ALIGN,segBytes)){ close(fd); return bad(err,"blob writer: out of memory"); }
@@ -569,10 +561,19 @@ void MonoBlobWriter::worker(){
         Seg s=queue_.front(); queue_.pop_front(); busy_++;
         bool skip=!err_.empty();
         lk.unlock();
-        std::string e; size_t put=0;
+        std::string e; size_t put=0; bool tried=false; (void)tried;   // (not used without O_DIRECT)
         while(!skip&&put<s.len){
             ssize_t k=pwrite(fd_,s.buf+put,s.len-put,(off_t)(s.off+put));
             if(k<0&&errno==EINTR) continue;
+#ifdef O_DIRECT
+            // Some file systems accept O_DIRECT at open but refuse the writes: on through the page cache. Found out with
+            // the blob's own bytes: a duplicate of a finished task may write here, and may be killed at any moment.
+            if(k<0&&errno==EINVAL&&!tried){
+                const int flags=fcntl(fd_,F_GETFL); tried=true;
+                if(flags>=0&&fcntl(fd_,F_SETFL,flags&~O_DIRECT)==0){ std::lock_guard<std::mutex> g(mu_); direct_=false; continue; }
+                errno=EINVAL;
+            }
+#endif
             if(k<=0){ const int we=k<0?errno:EIO;
                 try{ e="write of "+u64s(s.len)+" bytes at "+u64s(s.off)+" failed: "+strerror(we); }
                 catch(...){ e="write failed"; }   // short enough to need no memory
