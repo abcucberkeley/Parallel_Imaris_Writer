@@ -870,6 +870,10 @@ Status detail::buildFile(const FileSpec& s,MonoVfd& vfd,const std::vector<std::v
 Status detail::checkFile(const FileSpec& s,const MonoVfd& vfd,MonoFinishResult& res,Library library){
     std::unique_lock<std::mutex> lock(detail::libraryMutex(),std::defer_lock); if(library==Library::Take) lock.lock();
     const double tc=seconds();
+#ifdef __APPLE__
+    // There every close of the file tells a lost write (piwfile.h), and HDF5 keeps a file whose close fails: asked first.
+    if(const int lost=piw::detail::LostWrites::in(s.partial)) return Status(Code::WriteFailed,"cannot write "+s.partial+": "+strerror(lost)+" (reported after the write)");
+#endif
     hid_t fapl=H5Pcreate(H5P_FILE_ACCESS); H5Pset_file_locking(fapl,false,true);
     H5Handle f(H5Fopen(s.partial.c_str(),H5F_ACC_RDONLY,fapl),H5Fclose); H5Pclose(fapl);
     if(f<0) return Status(Code::ReadFailed,"the finished "+s.partial+" does not open with the stock HDF5 driver (HDF5 error above)");

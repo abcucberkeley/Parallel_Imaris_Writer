@@ -70,13 +70,21 @@ int errnoOf(unsigned long aError);
 // looks in between. No call has failed then, the data is nowhere, and what this machine reads of the file can come
 // from its cache. A descriptor is told every error since it was opened, once, whoever else was told, so asking again
 // on one finds it. Asking waits for no data and syncs no disk; on SMB mounts it takes the pause (aPauseMs), after
-// which it asks again. Linux only; elsewhere these find nothing.
+// which it asks again.
+// On SMB mounts of macOS (measured on 13) the close of the only descriptor starts the last writes and does not look at
+// their answer; an fsync never tells it. The error stays with the file, and every later close of a descriptor of it
+// tells it, whoever was told before: so asking opens the file and closes it. That costs about 5 ms there and 0.01 ms on
+// a disk of the Mac, so every file is asked. (F_FULLFSYNC and F_BARRIERFSYNC do not work there, and msync and a read
+// past the cache tell nothing.)
+// Windows: these find nothing.
 const int kLostPause = 20;       // ms: also under a lock
 const int kLostLastPause = 100;  // ms: the last question for a whole output file
 // 0, or the errno of a write to aFd's file that was lost since aFd was opened (or before, if nobody was told).
+// macOS: the file is opened and closed, which gives up the fcntl locks this process has on it.
 int lostWrite(int aFd, int aPauseMs = kLostPause);
 // For a file that may have been there before aFd was opened: takes the errors nobody was told, as those of a run that
 // was killed, so that aFd is not told them as its own (nor its writes, on NFS). Other descriptors still are.
+// macOS: nothing takes them there, and this does nothing.
 void dropOldErrors(int aFd);
 // Asks on a descriptor of its own, for a file that another library writes and closes.
 class LostWrites {
@@ -88,15 +96,18 @@ public:
     int open(const std::string& aFile);
     int find(int aPauseMs = kLostPause);   // after the writer's close: 0, or the errno
     void close();                          // before the file is renamed or removed
-    // The same for a file that has just been closed, whose errors nobody was told.
-    static int in(const std::string& aFile, int aPauseMs = kLostPause){ LostWrites vLost; vLost.open(aFile); return vLost.find(aPauseMs); }
+    // The same for a file that has just been closed, whose errors nobody was told. Needs no memory, so it cannot throw:
+    // its callers remove the file after it.
+    static int in(const std::string& aFile, int aPauseMs = kLostPause);
     // Before a file of a name that may be taken is created by another library, which keeps the file: dropOldErrors.
-    static void dropOld(const std::string& aFile){ LostWrites vLost; vLost.open(aFile); if(vLost.mFd >= 0) dropOldErrors(vLost.mFd); }
+    // macOS: a file that has such an error is removed, since the error goes only with it.
+    static void dropOld(const std::string& aFile);
 private:
     LostWrites(const LostWrites&);
     LostWrites& operator=(const LostWrites&);
     int mFd;
-    int mError;   // of open
+    int mError;          // of open
+    std::string mFile;   // macOS, in place of mFd
 };
 
 }  // namespace detail

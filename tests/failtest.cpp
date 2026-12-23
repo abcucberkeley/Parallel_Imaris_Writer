@@ -18,10 +18,10 @@
 //   4. a conversion killed with SIGKILL while it writes leaves no output.ims (only output.ims.partial),
 //      and leaves an existing complete output.ims as it was; the next run replaces both.
 //      The next run writes a new file, not into the leftover one: the kernel may hold a write error for that.
-//   5. (Linux) a full disk that is told only after the write: at the close, or after it (tests/failshim.cpp plays the
-//      kernel; PIW_FAILTEST_SHIM is its path), with each writer. No file is left either.
-//   6. (Linux) the same for every file of the cluster steps, and the same step again on what a killed run left, whose
-//      error nobody was told: it succeeds.
+//   5. a full disk that is told only after the write: at the close, or after it (tests/failshim.cpp and
+//      failshim_macos.cpp play the kernel; PIW_FAILTEST_SHIM is the library's path), with each writer. No file is left either.
+//   6. the same for every file of the cluster steps (macOS: of the packs store; the single file needs hard links, which
+//      its SMB mounts do not have), and the same step again on what a killed run left, whose error nobody was told: it succeeds.
 // Then the same inputs convert without a limit: exit code 0, and level 0 equals the input.
 // POSIX only (fork/exec and setrlimit); not built on Windows.
 //   usage: failTest <path-to-parallelimariswriter> [workdir]
@@ -303,15 +303,19 @@ static uintmax_t expectSuccess(const std::string& what, const std::string& exe, 
     return size;
 }
 
-#ifdef __linux__
-// While it lives, the programs that are started lose a write (tests/failshim.cpp).
+// While it lives, the programs that are started lose a write (tests/failshim.cpp, failshim_macos.cpp).
+#ifdef __APPLE__
+static const char* const kPreload = "DYLD_INSERT_LIBRARIES";
+#else
+static const char* const kPreload = "LD_PRELOAD";
+#endif
 struct Shim {
     Shim(const std::string& library, const std::string& fault, const std::string& smb){
         setenv("PIW_FAILSHIM", fault.c_str(), 1);
         if(!smb.empty()) setenv("PIW_FAILSHIM_SMB", smb.c_str(), 1);
-        setenv("LD_PRELOAD", library.c_str(), 1);   // (this process has started)
+        setenv(kPreload, library.c_str(), 1);   // (this process has started)
     }
-    ~Shim(){ unsetenv("LD_PRELOAD"); unsetenv("PIW_FAILSHIM"); unsetenv("PIW_FAILSHIM_SMB"); }
+    ~Shim(){ unsetenv(kPreload); unsetenv("PIW_FAILSHIM"); unsetenv("PIW_FAILSHIM_SMB"); }
 };
 
 // 6. The cluster steps. Each file they write is asked about; each question has a case here. lost: the step fails and says
@@ -333,7 +337,11 @@ static void clusterSteps(const std::string& exe, const std::string& shim, const 
     };
     const auto lost = [&](const std::string& what, const std::vector<std::string>& args, const std::string& fault, const std::string& smb){
         step(what, args, fault, "", true);
-        step(what, args, fault, smb, true);
+#ifdef __linux__
+        step(what, args, fault, smb, true);   // (macOS: no pause, the error is there at once)
+#else
+        (void)smb;
+#endif
     };
     const auto again = [&](const std::string& what, const std::vector<std::string>& args, const std::string& name){
         step(what + " again", args, "old:1:" + name, "", false);
@@ -360,7 +368,7 @@ static void clusterSteps(const std::string& exe, const std::string& shim, const 
             at += 6;
         }
     };
-    const std::vector<std::string> packs = {"--tiles", "512,512,128", "--store", "packs"}, mono = {"--tiles", "256,512,128", "--store", "mono"};
+    const std::vector<std::string> packs = {"--tiles", "512,512,128", "--store", "packs"};
     const fs::path wdp = work/"wd_packs", outp = work/"packs.ims", pack = wdp/"chunks"/"L0_C0_T0_0.pack";
     lost("packs: the manifest", plan(wdp, packs), "late:1:manifest.json.tmp", "10");             // writeFileAtomic
     leave(wdp/"manifest.json.tmp");
@@ -374,7 +382,13 @@ static void clusterSteps(const std::string& exe, const std::string& shim, const 
     check(!fs::exists(outp), "the output of a failed finish was left");
     leave(outp);
     again("packs: the output", finish(wdp, outp), "packs.ims");
+    step("verify", {"verify", outp.string()}, "", "", false);
+#ifdef __APPLE__
+    step("verify of a file that lost a write", {"verify", outp.string()}, "old:1:packs.ims", "", true);
+#endif
 
+#ifdef __linux__
+    const std::vector<std::string> mono = {"--tiles", "256,512,128", "--store", "mono"};
     const fs::path wd = work/"wd_mono", out = wd/"mono.ims";
     step("single file: plan", plan(wd, mono), "", "", false);
     lost("single file: the claims' mode", task(wd, "level0"), "late:1:/mono/tmp/mode.", "10");         // MonoClaims::open
@@ -403,9 +417,9 @@ static void clusterSteps(const std::string& exe, const std::string& shim, const 
     lost("series: the layout", task(wds, "convert"), "sync:1:/tmp/layout.", "10");                  // checkLayout
     step("series: task", task(wds, "convert"), "", "", false);
     step("series: finish", {"finish", wds.string(), (wds/"series.ims").string(), "--verify"}, "", "", false);
-    for(const fs::path& file : {outp, out}) step("verify", {"verify", file.string()}, "", "", false);
-}
+    step("verify", {"verify", out.string()}, "", "", false);
 #endif
+}
 
 int main(int argc, char** argv){
     if(argc < 2){ std::fprintf(stderr, "usage: %s <parallelimariswriter> [workdir]\n", argv[0]); return 2; }
@@ -481,7 +495,6 @@ int main(int argc, char** argv){
         if(gFailures == before) std::printf("  OK\n");
     }
 
-#ifdef __linux__
     // 5. the disk is full, and the file system tells it at the close, or only after it (SMB mounts)
     if(const char* shim = std::getenv("PIW_FAILTEST_SHIM")){
         const char* set = std::getenv("PIW_ENGINE");
@@ -490,8 +503,12 @@ int main(int argc, char** argv){
         // creates the file, closes it and opens it again. smb: the error comes so many ms after the close, too late for
         // the question before the check of the file, and in time for the one after it.
         const struct { const char* writer; const char* fault; const char* smb; } cases[] = {
+#ifdef __APPLE__
+            {"", "late:2", ""}, {"iw", "late:2", ""}, {"iw", "refuse:1", ""}};
+#else
             {"", "close:1", ""}, {"", "close:2", ""}, {"", "late:2", ""}, {"", "late:2", "60"},
             {"iw", "close:2", ""}, {"iw", "late:2", ""}, {"iw", "late:2", "60"}, {"iw", "refuse:1", ""}};
+#endif
         for(const auto& c : cases){
             setenv("PIW_ENGINE", c.writer, 1);
             const Shim on(shim, std::string(c.fault) + ":.ims.partial", c.smb);
@@ -502,7 +519,6 @@ int main(int argc, char** argv){
         else unsetenv("PIW_ENGINE");
         clusterSteps(exe, shim, one, work);
     }
-#endif
 
     // The same inputs without a limit.
     expectSuccess("no limit", exe, one, work/"out_ok", {}, 0, {&v0});

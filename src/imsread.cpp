@@ -1183,6 +1183,13 @@ Status verifyImsLocked(const std::string& aFile, ImsVerifyResult& aResult){
 Status verifyIms(const std::string& file, ImsVerifyResult* result) noexcept{
     try{
         std::lock_guard<std::mutex> vLock(detail::libraryMutex());
+        #ifdef __APPLE__
+        // On an SMB mount the Mac reads data that never reached the server from its own cache, until the share is mounted
+        // again; the file's close tells it (piwfile.h). Asked before HDF5 opens the file: it keeps one whose close fails.
+        const int vLost = detail::LostWrites::in(file);
+        if(vLost && access(file.c_str(), R_OK) == 0)
+            return Status(Code::ReadFailed, file + ": data written to it from this machine was lost: " + strerror(vLost));
+        #endif
         ImsVerifyResult vResult;
         const Status vStatus = detail::verifyImsLocked(file, vResult);
         if(vStatus.ok() && result) *result = vResult;

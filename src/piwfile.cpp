@@ -10,6 +10,11 @@
 #include <fcntl.h>
 #include <sys/vfs.h>
 #include <unistd.h>
+#elif defined(__APPLE__)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/param.h>
+#include <unistd.h>
 #endif
 
 namespace piw {
@@ -58,12 +63,66 @@ void LostWrites::close(){
     mFd = -1;
     mError = 0;
 }
+
+int LostWrites::in(const std::string& aFile, int aPauseMs){
+    LostWrites vLost;
+    vLost.open(aFile);
+    return vLost.find(aPauseMs);
+}
+
+void LostWrites::dropOld(const std::string& aFile){
+    LostWrites vLost;
+    vLost.open(aFile);
+    if(vLost.mFd >= 0) dropOldErrors(vLost.mFd);
+}
+#elif defined(__APPLE__)
+namespace {
+// What the close of a new descriptor says. aOpened: whether the file could be opened; else the errno of that.
+int ask(const char* aFile, bool& aOpened){
+    const int vFd = ::open(aFile, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    aOpened = vFd >= 0;
+    if(!aOpened) return errno == ENOENT ? 0 : errno;
+    return ::close(vFd) == 0 || errno == EINTR ? 0 : errno;
+}
+}  // namespace
+
+int lostWrite(int aFd, int){
+    char vFile[MAXPATHLEN];
+    bool vOpened;
+    return fcntl(aFd, F_GETPATH, vFile) == 0 ? ask(vFile, vOpened) : errno;   // a file that cannot be asked about is an error
+}
+
+void dropOldErrors(int){}
+
+int LostWrites::open(const std::string& aFile){
+    mFile = aFile;
+    return 0;
+}
+
+int LostWrites::find(int){
+    bool vOpened;
+    return mFile.empty() ? 0 : ask(mFile.c_str(), vOpened);
+}
+
+void LostWrites::close(){ mFile.clear(); }
+
+int LostWrites::in(const std::string& aFile, int){   // not with open, which copies the name
+    bool vOpened;
+    return ask(aFile.c_str(), vOpened);
+}
+
+void LostWrites::dropOld(const std::string& aFile){
+    bool vOpened;
+    if(ask(aFile.c_str(), vOpened) != 0 && vOpened) unlink(aFile.c_str());
+}
 #else
 int lostWrite(int, int){ return 0; }
 void dropOldErrors(int){}
 int LostWrites::open(const std::string&){ return 0; }
 int LostWrites::find(int){ return 0; }
+int LostWrites::in(const std::string&, int){ return 0; }
 void LostWrites::close(){}
+void LostWrites::dropOld(const std::string&){}
 #endif
 
 }  // namespace detail

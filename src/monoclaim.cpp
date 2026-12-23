@@ -115,13 +115,13 @@ int openShared(const std::string& p,int flags){
 }
 int syncFd(int fd){
 #ifdef __APPLE__
-    return fsync(fd);
+    if(fsync(fd)<0) return -1;
 #else
     if(fdatasync(fd)<0) return -1;
-    const int lost=piw::detail::lostWrite(fd);   // fdatasync can miss the last error (piwfile.h)
+#endif
+    const int lost=piw::detail::lostWrite(fd);   // the sync can miss the last error (piwfile.h)
     if(lost) errno=lost;
     return lost?-1:0;
-#endif
 }
 uint64_t randomNonce(){
     std::random_device rd;

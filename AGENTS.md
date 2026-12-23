@@ -129,8 +129,8 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
   `ColorRange` of 0 to 0 for 0 to 1 images.
 - 1.2.0 to 1.4.0 wrote wrong voxels for TIFFs not of the first's width and height (`-B`).
 - Files up to 1.4.0 can hold a chunk stored at its raw size: h5py and Imaris misread it, not `read_ims`.
-- Convert again what 1.4.0 or earlier wrote from Linux to a full (or over quota) SMB mount: despite exit status 0,
-  data can be missing, and `verify` can miss it.
+- Convert again what 1.4.0 or earlier wrote from Linux or a Mac to a full (or over quota) SMB mount: despite exit
+  status 0, data can be missing, and `verify` can miss it.
 - Up to 1.4.0, uint32 values from 4294967168 up became 0 in the reduced levels on x86-64.
 - 3-D only; `uint8`, `uint16`, `uint32`, `float32`; no RGB TIFFs; `-C` splits a TIFF along Z only. The
   single-file cluster steps need a shared POSIX file system and are not on Windows, where paths are written with `/`.
