@@ -14,14 +14,17 @@
 //             in a chunk's data: an error, or other voxels in that chunk alone (the format has no checksum that could tell);
 //   changed : a file cut, or replaced by another one, while it is read: an error, or the right voxels;
 //   cut     : a file cut between the look-up of a few chunks and their reading: an error;
-//   watched : (Linux) a file treated as one on network storage: an error if it changed while it was read, or while another
-//             process has it locked for writing, none for a chmod or a hard link, the voxels of the first try when it was
-//             removed, renamed or replaced by another one, the right ones when its times were set back; the same for a part
-//             of a link file, also when only the part is on network storage; a writer that is done when the lock is taken
-//             is none; and HDF5_USE_FILE_LOCKING. The state is asked for without fsync, which would take a writer's error
-//             from it. What needs network storage and two machines is not covered here: that the lock and the change of a
-//             writer on another machine are seen, and that changes this machine holds are written out before the file is
-//             compared and their errors stay the writer's.
+//   watched : (Linux) a file treated as one on network storage, where a lock is taken when a file is read for the first
+//             time in a state, and only asked for after that, or taken always, as on mounts where none may be asked for: an
+//             error if it changed while it was read, or while another process has it locked for writing, none for a chmod
+//             or a hard link, the voxels of the first try when it was removed, renamed or replaced by another one, the
+//             right ones when its times were set back; the same for a part of a link file, also when only the part is on
+//             network storage; none for a writer that is done when the lock is taken; when the lock is taken; the mount
+//             options with which it is only asked for; and HDF5_USE_FILE_LOCKING. The state is asked for without fsync,
+//             which would take a writer's error from it. What needs network storage and two machines is not covered here:
+//             that the lock and the change of a writer on another machine are seen, that changes this machine holds are
+//             written out before the file is compared and their errors stay the writer's, and that the file's pages stay
+//             in memory, or are dropped.
 //   usage: chunkReadTest <path-to-parallelimariswriter (not used)> [workdir]
 #include <algorithm>
 #include <atomic>
@@ -571,6 +574,65 @@ static bool writeUnseen(const std::string& path, uint64_t at, const std::string&
     return utimensat(AT_FDCWD, path.c_str(), t, 0) == 0;
 }
 
+// The mount options that let a lock be asked for, as systems show them, and the ones that do not.
+static void mounts(){
+    const std::string plain = "rw,vers=3,rsize=1048576,wsize=1048576,namlen=255,hard,proto=tcp,timeo=600,retrans=2,sec=sys,mountaddr=192.0.2.1,"
+                              "mountvers=3,mountport=300,mountproto=udp,local_lock=none,addr=192.0.2.1";
+    const std::string many = "ro,vers=3,rsize=1048576,wsize=1048576,namlen=255,hard,forcerdirplus,proto=rdma,nconnect=16,port=20049,timeo=600,retrans=2,"
+                             "sec=sys,mountaddr=192.0.2.1,mountvers=3,mountproto=tcp,local_lock=none,localports_failover,remoteports=192.0.2.1-192.0.2.8,addr=192.0.2.1";
+    int wrong = 0;
+    std::string which;
+    const auto expect = [&](bool asks, const std::string& type, const std::string& options){
+        if(piw::detail::asksForLocks(type, options) != asks){ ++wrong; which = " " + type + " " + options; } };
+    expect(true, "nfs", plain);
+    expect(true, "nfs", many);
+    for(const char* more : {"relmtime", "nocto", "noac", "actimeo=60", "acregmin=1", "acregmax=600", "acdirmin=1", "acdirmax=600", "lookupcache=none",
+                            "lookupcache=positive", "fsc", "nolock", "optlockflush", "softreval", "write=eager", "local_lock=flock", "vers=4.1", "something", "something=1"}){
+        expect(false, "nfs", plain + "," + more);
+        expect(false, "nfs", std::string(more) + "," + many);
+    }
+    const auto without = [&](const std::string& option, const std::string& instead){ std::string o = plain; return o.replace(o.find(option), option.size(), instead); };
+    for(const char* lock : {"local_lock=all", "local_lock=flock", "local_lock=posix", "hard"}) expect(false, "nfs", without("local_lock=none", lock));
+    for(const char* version : {"vers=4.2", "vers=2", "hard"}) expect(false, "nfs", without("vers=3", version));
+    expect(false, "nfs4", plain);
+    expect(false, "ext4", "rw");
+    expect(false, "nfs", "");
+    check(!wrong, "watched: the mount options with which a lock is only asked for, " + std::to_string(wrong) + " wrong" + which);
+}
+
+// When the lock is taken: with the 5 s that a file must have been left alone.
+static void firstReads(const fs::path& work, const std::string& good, const Image& m){
+    piw::detail::ReadWatchTest& t = piw::detail::gReadWatchTest;
+    const std::string file = (work/"first.ims").string(), next = (work/"first_next.ims").string();
+    const auto locks = [&](bool taken, const std::string& what){        // one read, and whether its locks were all taken or all asked for
+        const long a = t.asked, b = t.taken;
+        const Result r = read(file, m, whole(m), 2, XYZ);
+        check(r.status.ok() && !r.wrong && (taken ? t.asked == a && t.taken > b : t.asked > a && t.taken == b),
+              "watched: the lock is " + std::string(taken ? "taken" : "asked for") + ", " + what + ": " + std::to_string(t.asked - a) + " asked for, " + std::to_string(t.taken - b) + " taken, " + text(r));
+    };
+    check(t.settled == 5, "watched: a file must have been left alone for 5 s");
+    writeBytes(file, good);
+    locks(true, "a file just written");
+    locks(true, "the same again");
+    std::this_thread::sleep_for(std::chrono::milliseconds(6500));
+    locks(true, "the first read once it is left alone");
+    locks(false, "the second");
+    locks(false, "the third");
+    const auto changed = [&](const std::string& what, const std::function<void()>& how){
+        nextTick();
+        how();
+        t.settled = 0;                                                  // (in place of waiting)
+        locks(true, what);
+        locks(false, "again");
+        t.settled = 5;
+    };
+    changed("the same bytes written again", [&]{ writeAt(file, 0, good.substr(0, 1)); });
+    changed("and with the times set back", [&]{ writeUnseen(file, 0, good.substr(0, 1)); });
+    changed("after a chmod", [&]{ chmod(file.c_str(), 0600); });
+    changed("another file of this name", [&]{ writeBytes(next, good); std::error_code ec; fs::rename(next, file, ec); });
+    changed("a longer file", [&]{ writeAt(file, good.size(), "x"); });
+}
+
 // What the library asks the system for: every fsync of a file that is only open for reading, every return of a lock that
 // nobody holds, and what to do right before a lock is taken (flock); noLocks: as a file system without locks. (The library's calls come here, since the program's own functions go first.)
 static struct { long syncs, returns; bool noLocks; std::function<void()> beforeLock; } gCalls;
@@ -610,7 +672,30 @@ static void borders(const fs::path& work, const std::string& good, const Image& 
     const Result r = read(file, m, whole(m), 2, XYZ);
     check(r.status.ok() && !r.wrong && gCalls.syncs == syncs && gCalls.returns >= returns + 2,
           "watched: a read calls fsync " + std::to_string(gCalls.syncs - syncs) + " times and gives a lock that nobody holds back " + std::to_string(gCalls.returns - returns) + " times: " + text(r));
-    (void)t;
+    // Only a read that took the lock, and saw no change, lets the next one do without it.
+    const auto next = [&](const std::string& what){
+        const long a = t.asked, b = t.taken;
+        const Result after = read(file, m, whole(m), 2, XYZ);
+        check(after.status.ok() && !after.wrong && t.asked == a && t.taken > b, "watched: the lock is taken after " + what + ": " + text(after));
+    };
+    t.settled = 0;
+    writeOld(file, good);
+    gCalls.noLocks = true;
+    const Result without = read(file, m, whole(m), 2, XYZ);
+    gCalls.noLocks = false;
+    check(without.status.ok() && !without.wrong, "watched: a file system without locks: " + text(without));
+    next("a read without locks");
+    writeOld(file, good);
+    t.step = step;
+    gSteps.clear();
+    gAt = 2;                                                    // (the comparison)
+    gChange = [&]{ writeAt(file, 0, good.substr(0, 1)); };
+    const Result changing = read(file, m, whole(m), 2, XYZ);
+    t.step = NULL;
+    gAt = 0;
+    check(!changing.status.ok() && gSteps.size() == 3, "watched: a change before the comparison: " + text(changing));
+    next("a read in which the file changed");
+    t.settled = 5;
 }
 
 static void watched(const fs::path& work){
@@ -627,8 +712,10 @@ static void watched(const fs::path& work){
     for(const Entry& e : entries(good)) if(e.size == 32*32*16*2) plain = e.address;
     check(ok && plain, "watched: a file and a link file");
     const std::string said = "was changed by another program while it was read";
+    mounts();
     piw::detail::ReadWatchTest& t = piw::detail::gReadWatchTest;
     t.everyFile = true;
+    firstReads(work, good, m);
     borders(work, good, m);
     t.step = step;
     const Region small = {{40, 40, 20}, {50, 50, 30}};
@@ -644,20 +731,28 @@ static void watched(const fs::path& work){
             if(!r.status.ok()) r.wrong = !info.datasets.empty() || size[0] != 7;      // an error leaves the outputs alone
             return r;
         };
-        const auto begin = [&]{ gAt = 0; gSteps.clear(); };
-        for(int which = 0; which < 5; ++which){
-            const std::string what = name + "call " + std::to_string(which) + ": ";
-            begin();
-            const long b = t.taken;
+        // The same with the lock taken (0: every state is new to the process; 2: on a mount where none may be asked for)
+        // and asked for (1: after a read in this state).
+        const auto begin = [&](int asks){
+            t.settled = asks ? 0 : 3600;
+            t.neverAsk = asks == 2;
+            gAt = 0;
+            if(asks) call(0);
+            gSteps.clear();
+        };
+        for(int which = 0; which < 5; ++which) for(int asks = 0; asks < 3; ++asks){
+            const std::string what = name + "call " + std::to_string(which) + (asks == 0 ? ", locked: " : asks == 1 ? ", asked: " : ", never asked: ");
+            begin(asks);
+            const long a = t.asked, b = t.taken;
             Result r = call(which);
             const std::vector<ReadStep> steps = gSteps;
-            check(r.status.ok() && !r.wrong && steps.size() >= 3 && t.taken > b,
+            check(r.status.ok() && !r.wrong && steps.size() >= 3 && (asks == 1 ? t.asked > a && t.taken == b : t.asked == a && t.taken > b),
                   what + std::to_string(steps.size()) + " steps: " + text(r));
             // a change of the file right after every opening, before every comparison and after every closing
             int unseen = 0, tried = 0, between = 0;
             std::string unlike;
             for(size_t at = 1; at <= steps.size(); ++at) for(int how = 0; how < 2; ++how){
-                begin();
+                begin(asks);
                 gAt = at;
                 gChange = [&]{ writeAt(file, how ? good.size() : good.size()/2, how ? "x" : good.substr(good.size()/2, 1)); };   // the same byte again; a longer file
                 r = call(which);
@@ -676,7 +771,7 @@ static void watched(const fs::path& work){
         for(int how = 0; how < 5; ++how){
             if(linked && how >= 2) continue;            // (a link file opens its part many times: it must stay there)
             writeBytes(next, "another file");
-            begin();
+            begin(1);
             gAt = linked || how >= 3 ? 2 : 1;           // (HDF5 looks at the name once more at the end of its opening)
             gChange = [&]{
                 std::error_code ec;
@@ -694,10 +789,10 @@ static void watched(const fs::path& work){
         }
         {   // A writer that sets the times back when it is done: zeros in a chunk without filters, and its bytes again.
             // The first try of the call reads the zeros, and only the status tells.
-            begin();
+            begin(1);
             call(0);
             const size_t last = gSteps.size();
-            begin();
+            begin(1);
             gAt = linked ? 2 : 1;
             bool damaged = false;
             gChange = [&]{
@@ -708,21 +803,24 @@ static void watched(const fs::path& work){
             const Result r = call(0);
             check(!damaged && r.status.ok() && !r.wrong, name + "a chunk overwritten and written again, the times set back: " + text(r));
             writeOld(file, good);
-            begin();
+            begin(1);
             gAt = 1;
             gChange = [&]{ nextTick(); chmod(file.c_str(), gAt%2 ? 0600 : 0644); ++gAt; };
             const Result r2 = call(0);
             check(!r2.status.ok() && r2.status.message.find(said) != std::string::npos, name + "a status that changes all the time: " + text(r2));
         }
-        {   // a writer's lock: flock, as HDF5's writers do
+        for(int fresh = 0; fresh < 2; ++fresh){         // the lock is asked for, or taken: flock here, as HDF5's writers do
             writeOld(file, good);
-            begin();
+            begin(!fresh);
             int ready[2], done[2];
             const bool pipes = pipe(ready) == 0 && pipe(done) == 0;
             const pid_t child = pipes ? fork() : -1;
             if(child == 0){                                 // a writer: a lock on the whole file, until the parent is through
+                struct flock lock;
+                std::memset(&lock, 0, sizeof lock);
+                lock.l_type = F_WRLCK;
                 const int fd = open(file.c_str(), O_RDWR);
-                char c = fd >= 0 && flock(fd, LOCK_EX) == 0 ? 'y' : 'n';
+                char c = fd >= 0 && (fresh ? flock(fd, LOCK_EX) : fcntl(fd, F_SETLK, &lock)) == 0 ? 'y' : 'n';
                 close(done[1]);
                 if(write(ready[1], &c, 1) != 1 || ::read(done[0], &c, 1) < 0) _exit(1);
                 _exit(0);
@@ -735,7 +833,7 @@ static void watched(const fs::path& work){
             if(child > 0) waitpid(child, &status, 0);
             close(done[0]); close(ready[0]); close(ready[1]);
             const Result after = call(0);
-            check(held && !refused.status.ok() && refused.status.message.find(said) == std::string::npos, name + "a writer's lock: " + text(refused));
+            check(held && !refused.status.ok() && refused.status.message.find(said) == std::string::npos, name + (fresh ? "a writer's lock, a file changed just now: " : "a writer's lock: ") + text(refused));
             check(after.status.ok() && !after.wrong, name + "once it is gone: " + text(after));
         }
     }
@@ -749,7 +847,7 @@ static void watched(const fs::path& work){
     const Result seen = read(link, m, whole(m), 4, YXZ);
     check(part.status.ok() && !part.wrong && gSteps.size() >= 3 && seen.status.message.find(said) != std::string::npos, "watched, a linked part on network storage and a link file that is not: " + text(part) + ", then changed: " + text(seen));
     gAt = 0;
-    t = {false, NULL, 0, NULL};
+    t = {false, 5, NULL, 0, 0, false, NULL};
 }
 
 // With HDF5_USE_FILE_LOCKING set, which HDF5 reads when it starts: FALSE: no lock, and a writer's is no error; TRUE: the
@@ -759,14 +857,14 @@ static int lockingChild(const fs::path& work, const std::string& setting){
     const std::string file = (work/"locking.ims").string(), as = "watched, HDF5_USE_FILE_LOCKING=" + setting + ": ";
     std::string good;
     piw::detail::ReadWatchTest& t = piw::detail::gReadWatchTest;
-    t = {true, step, 0, NULL};
+    t = {true, 0, step, 0, 0, false, NULL};
     check(writeFile(file, m) && readBytes(file, good) && writeOld(file, good), as + "the file");
     const bool none = setting == "FALSE";
     for(int i = 0; i < 3; ++i){
         gSteps.clear();
         const Result r = read(file, m, whole(m), 2, YXZ);
-        check(r.status.ok() && !r.wrong && gSteps.size() == (none ? 2 : 3) && t.taken == (none ? 0 : i + 1),
-              as + std::to_string(gSteps.size()) + " steps, " + std::to_string(t.taken) + " locks, " + text(r));
+        check(r.status.ok() && !r.wrong && gSteps.size() == (none ? 2 : 3) && !t.asked && t.taken == (none ? 0 : i + 1),
+              as + std::to_string(gSteps.size()) + " steps, " + std::to_string(t.asked) + " asked for, " + std::to_string(t.taken) + " taken, " + text(r));
     }
     gAt = gSteps.size() - 1;
     gSteps.clear();

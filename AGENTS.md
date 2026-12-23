@@ -104,7 +104,8 @@ cluster steps) and `src/mono.h`: all `noexcept`, all return a `piw::Status` but 
 | `PIW_STORE` | `setup`'s default store, `mono` or `packs` (unset: `mono`; Windows `packs`); `--store` overrides it |
 | `PIW_MONITOR_TIMEOUT` | seconds until `monitor` gives up and names missing tiles (else never) |
 | `SLURM_MEM_PER_NODE`, `SLURM_MEM_PER_CPU`, `SLURM_CPUS_PER_TASK` | read by `task` to size its `/dev/shm` staging |
-| `PIW_BUILD_JOBS` | parallel jobs of `python/setup.py`'s CMake build (default: all CPUs it may use) |
+| `HDF5_USE_FILE_LOCKING` | set: reads take HDF5's own locks (`FALSE`: none) |
+| `PIW_BUILD_JOBS` | jobs of `python/setup.py`'s CMake build (default: all CPUs) |
 
 Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`buffered`, `direct`, `einval`), `PIW_ENGINETEST_LONG`, `PIW_MEMORYTEST_LONG`, `PIW_PLACE_BATCH`, `PIW_VERIFY_READERS`, `PIW_VERIFY_QUEUE`, `PIW_VERIFY_STAGE`, `PIW_VERIFY_SEGMENT`, `PIW_VERIFY_READFAIL`, `PIW_FAILTEST_TIMEOUT`, `PIW_FAILTEST_SHIM`.
 
@@ -112,8 +113,8 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
 
 - `num_threads` (Python) and `--threads N` (`task`, `finish`, `monoplace`, `monofinish`, `monitor`) set one call's
   threads. `worker` takes `OMP_NUM_THREADS` only.
-- One conversion runs at a time in a process (other calls wait; never fork meanwhile); Python releases the GIL. Convert
-  several files at once in separate processes, each with its share of the CPUs.
+- One conversion runs at a time in a process (other calls wait; never fork meanwhile); Python releases the GIL. For
+  several at once use processes, each with its share of the CPUs.
 - Without `-C` (`process_block_size`) a whole time point is held in memory, plus what waits to be
   written: about 0.6 GB (Linux, macOS), else at least 2 GB. `task` stages each part in `/dev/shm`
   when it fits in the job's memory. `--verify` reads the whole output file.

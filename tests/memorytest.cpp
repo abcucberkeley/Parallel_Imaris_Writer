@@ -394,12 +394,15 @@ static void writeOther(const std::string& path){
     }
     if(!ok){ std::printf("  FAIL: %s was not written\n", path.c_str()); std::fflush(stdout); std::exit(1); }
 }
-// How the reads open their files: as HDF5 does, or, on Linux, as on network storage.
-enum Opened { PLAIN, WATCHED };
+// How the reads open their files: as HDF5 does, or, on Linux, as on network storage: a file that was read before and not
+// changed in the last seconds without a lock, another one with it.
+enum Opened { PLAIN, WATCHED_OLD, WATCHED_NEW };
 static void openAs(Opened how){
 #ifdef __linux__
-    piw::detail::gReadWatchTest.everyFile = how != PLAIN;
-    piw::detail::gReadWatchTest.taken = 0;
+    piw::detail::ReadWatchTest& t = piw::detail::gReadWatchTest;
+    t.everyFile = how != PLAIN;
+    t.settled = how == WATCHED_NEW ? 3600 : 0;
+    t.asked = t.taken = 0;
 #else
     (void)how;
 #endif
@@ -457,12 +460,12 @@ static void readPart(const fs::path& work){
     const std::string other = (work/"other.ims").string();
     writeOther(other);
 #ifdef __linux__
-    const std::vector<Opened> ways = {PLAIN, WATCHED};
+    const std::vector<Opened> ways = {PLAIN, WATCHED_OLD, WATCHED_NEW};
 #else
     const std::vector<Opened> ways = {PLAIN};
 #endif
     for(const Opened how : ways){
-        const std::string as = how == PLAIN ? "" : " (as on network storage)";
+        const std::string as = how == PLAIN ? "" : how == WATCHED_OLD ? " (as on network storage)" : " (as on network storage, a new file)";
         openAs(how);
         const auto read = [&]{ return piw::readIms(file, 0, 0, 0, start, end, piw::DataType::UInt16, out.data(), stride, 2); };
         mustBeOk(read(), "readIms");
@@ -505,9 +508,9 @@ static void readPart(const fs::path& work){
         readOther(other, "readIms, one chunk" + as, first, one);
         readOther(other, "readIms, one chunk and one not written" + as, first, two);
 #ifdef __linux__
-        const long taken = piw::detail::gReadWatchTest.taken;
-        const std::string locks = std::to_string(taken) + " locks taken" + as;
-        if(gOnly.empty()) check(how == PLAIN ? !taken : taken > 100, locks);
+        const long asked = piw::detail::gReadWatchTest.asked, taken = piw::detail::gReadWatchTest.taken;
+        const std::string locks = std::to_string(asked) + " locks asked for, " + std::to_string(taken) + " taken" + as;
+        if(gOnly.empty()) check(how == PLAIN ? !asked && !taken : how == WATCHED_OLD ? asked > 100 && taken <= 2 : !asked && taken > 100, locks);
         std::printf("  %s\n", locks.c_str());
 #endif
     }
