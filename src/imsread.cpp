@@ -14,6 +14,7 @@
 #include "parallelimariswriter.h"
 #include "imscore.h"     // GetOptimalImagePyramid: the levels ImarisWriter makes
 #include "numbertext.h"
+#include "processlock.h"
 #include "hdf5.h"
 #include "H5FDdevelop.h"
 #include <lz4.h>
@@ -89,6 +90,9 @@ const H5Z_filter_t kFilterLZ4 = 32004;
 
 Status internalError(const char* aWhat){
     return Status(Code::Internal, std::string("Internal error: ") + aWhat);
+}
+Status internalError(const std::exception& aError){
+    return Status(Code::Internal, detail::errorText("Internal error: ", aError));
 }
 
 std::string datasetGroup(unsigned aLevel, unsigned aTimepoint, unsigned aChannel){
@@ -1169,7 +1173,7 @@ Status imsInfo(const std::string& file, ImsInfo& info, bool checksums) noexcept{
         QuietErrors vQuiet;
         return infoLocked(file, info, checksums);
     }
-    catch(const std::exception& vError){ return internalError(vError.what()); }
+    catch(const std::exception& vError){ return internalError(vError); }
     catch(...){ return internalError("unknown exception"); }
 }
 
@@ -1196,7 +1200,7 @@ Status verifyIms(const std::string& file, ImsVerifyResult* result) noexcept{
         if(vStatus.ok() && result) *result = vResult;
         return vStatus;
     }
-    catch(const std::exception& vError){ return internalError(vError.what()); }
+    catch(const std::exception& vError){ return internalError(vError); }
     catch(...){ return internalError("unknown exception"); }
 }
 
@@ -1208,7 +1212,7 @@ Status imsDataset(const std::string& file, unsigned level, unsigned timepoint, u
         QuietErrors vQuiet;
         return datasetLocked(file, level, timepoint, channel, size, dataType);
     }
-    catch(const std::exception& vError){ return internalError(vError.what()); }
+    catch(const std::exception& vError){ return internalError(vError); }
     catch(...){ return internalError("unknown exception"); }
 }
 
@@ -1229,7 +1233,7 @@ Status readIms(const std::string& file, unsigned level, unsigned timepoint, unsi
         QuietErrors vQuiet;
         return readLocked(file, level, timepoint, channel, start, end, dataType, out, stride, numThreads);
     }
-    catch(const std::exception& vError){ return internalError(vError.what()); }
+    catch(const std::exception& vError){ return internalError(vError); }
     catch(...){ return internalError("unknown exception"); }
 }
 

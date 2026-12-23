@@ -6,7 +6,8 @@
 //                 and macOS)
 //   command     : runCli in 4 threads at once, each with its own options: every plan and file is its own command line's
 //   fork        : a child forked while another thread converts gets errors, in place of waiting for ever; one forked
-//                 while nothing runs converts (Linux and macOS)
+//                 while nothing runs converts; the commands that use no HDF5 run in both and in a callback (Linux and
+//                 macOS)
 //   signals     : a time-series task through runCli stops at SIGTERM and SIGINT, and puts the process's own handlers
 //                 back when it ends, fails or is stopped, and after two at once; monoplace and finish leave them alone;
 //                 a stopped task runs when it is started again (Linux and macOS)
@@ -116,6 +117,19 @@ template<class F> static pid_t forkFresh(F aChild){
     pid_t child = -1;
     std::thread([&]{ child = fork(); if(child == 0) _exit(aChild()); }).join();
     return child;
+}
+
+// The commands that use no HDF5, on the folder of two Zarrs aIn: 0, or which one failed.
+static int hdf5FreeSteps(const fs::path& aIn, const fs::path& aWorkdir){
+    const std::string wd = aWorkdir.string();
+    setenv("PIW_MONITOR_TIMEOUT", "1", 1);
+    int failed = 0;
+    if(run({"layout", "640", "640", "64"}) != 0) failed = 2;
+    else if(run({"setup", aIn.string(), "CamA", wd, "64,64,64", "1,1,1", "--store", "packs"}) != 0) failed = 3;
+    else if(run({"monitor", wd}) != 1) failed = 4;      // it gives up after 1 s: no tile is there
+    else if(run({"worker", wd, "0", "0", "2"}) != 0) failed = 5;
+    unsetenv("PIW_MONITOR_TIMEOUT");
+    return failed;
 }
 
 // setup reads its inputs in threads of its own: when none can be started, the calling thread reads them all.
@@ -237,6 +251,19 @@ static void forkTests(const fs::path& work){
     int code = waitChild(child, 60);
     check(code == 0 && holds(work/"fork_child.ims", data), "a child forked while nothing runs converts (" + std::to_string(code) + ")");
 
+    const fs::path two = work/"fork_two";
+    fs::create_directories(two);
+    for(int t = 0; t < 2; ++t) writeZarr(two/("CamA_t" + std::to_string(t) + ".zarr"), volume(t));
+    child = forkFresh([&]{          // in a child: a call that locks itself is ended there
+        struct Steps { const fs::path &in, wd; int code; } steps = {two, work/"fork_wd_callback", -1};
+        piw::Callbacks inCall;
+        inCall.user = &steps;
+        inCall.progress = [](float, unsigned long long, void* user){ Steps& c = *(Steps*)user; if(c.code < 0) c.code = hdf5FreeSteps(c.in, c.wd); };
+        return piw::convert(options("fork_callback.ims"), inCall).ok() ? steps.code : 1;
+    });
+    code = waitChild(child, 60);
+    check(code == 0, "layout, setup, monitor's wait and worker in a conversion's callback" + std::string(code == -1 ? ": locked" : "") + " (" + std::to_string(code) + ")");
+
     std::atomic<bool> in(false), forked(false);
     piw::Callbacks cb;
     struct Hold { std::atomic<bool>&in, &forked; } hold = {in, forked};
@@ -245,16 +272,16 @@ static void forkTests(const fs::path& work){
     piw::Status s;
     std::thread t([&]{ s = piw::convert(options("fork_busy.ims"), cb); in = true; });
     while(!in) usleep(1000);
-    std::fflush(stdout);
-    child = fork();
-    if(child == 0){
+    child = forkFresh([&]{
         piw::ImsInfo info;
         const piw::Status a = piw::convert(options("fork_lost.ims")), b = piw::imsInfo((work/"fork_parent.ims").string(), info);
-        _exit(a.ok() || b.ok() || a.message.find("forked") == std::string::npos ? 1 : 0);
-    }
+        if(a.ok() || b.ok()) return 6;
+        for(const std::string& m : {a.message, b.message}) if(m.compare(0, 23, "this process was forked")) return 7;
+        return hdf5FreeSteps(two, work/"fork_wd_busy");
+    });
     code = waitChild(child, 60);
     forked = true; t.join();
-    check(code == 0, "a child forked during another thread's conversion: errors" + std::string(code == -1 ? ", but it hung" : "") + " (" + std::to_string(code) + ")");
+    check(code == 0, "a child forked during another thread's conversion: errors that say so, and layout, setup, monitor's wait and worker run" + std::string(code == -1 ? ", but it hung" : "") + " (" + std::to_string(code) + ")");
     check(s.ok() && holds(work/"fork_busy.ims", data), "that conversion ends right");
 }
 

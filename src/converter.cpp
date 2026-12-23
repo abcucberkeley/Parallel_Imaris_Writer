@@ -1321,6 +1321,9 @@ Status convertValidated(const ConvertOptions& aOptions, const Callbacks& aCallba
 Status internalError(const char* aWhat){
     return Status(Code::Internal, std::string("Internal error: ") + aWhat);
 }
+Status internalError(const std::exception& aError){
+    return Status(Code::Internal, detail::errorText("Internal error: ", aError));
+}
 
 // The inputs a reader takes, by extension: tiff .tif and .tiff in any case, zarr .zarr; an empty
 // reader takes both.
@@ -1539,7 +1542,7 @@ Status findInputFiles(const std::vector<std::string>& folders, const std::vector
         files.swap(vFiles);
         return Status();
     }
-    catch(const std::exception& vError){ return internalError(vError.what()); }
+    catch(const std::exception& vError){ return internalError(vError); }
     catch(...){ return internalError("unknown exception"); }
 }
 
@@ -1564,7 +1567,7 @@ Status inspectConversion(const ConvertOptions& aOptions, uint64_t aSize[3], Data
         }
         return Status();
     }
-    catch(const std::exception& vError){ return internalError(vError.what()); }
+    catch(const std::exception& vError){ return internalError(vError); }
     catch(...){ return internalError("unknown exception"); }
 }
 }  // namespace detail
@@ -1582,7 +1585,7 @@ Status convert(const ConvertOptions& options, const Callbacks& callbacks) noexce
         ThreadCount vThreads(options.numThreads);
         return convertValidated(options, callbacks);
     }
-    catch(const std::exception& vError){ return internalError(vError.what()); }
+    catch(const std::exception& vError){ return internalError(vError); }
     catch(...){ return internalError("unknown exception"); }
 }
 
@@ -1594,7 +1597,7 @@ Status writeVolumes(const WriteOptions& options, const std::vector<Volume>& volu
         ThreadCount vThreads(options.numThreads);
         return writeValidated(options, volumes, callbacks);
     }
-    catch(const std::exception& vError){ return internalError(vError.what()); }
+    catch(const std::exception& vError){ return internalError(vError); }
     catch(...){ return internalError("unknown exception"); }
 }
 

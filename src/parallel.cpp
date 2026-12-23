@@ -14,6 +14,7 @@
 #include "monoclaim.h"
 #include "monoidx.h"
 #include "piwfile.h"
+#include "processlock.h"
 #include "zarr.h"
 #include "parallelreadzarr.h"
 #include <atomic>
@@ -810,7 +811,8 @@ static int doMonitor(const std::string& wd,const std::string& out,const std::vec
     if(!finishArgs.empty()) return fail("monitor: --verify and --threads are for the single-file store");
     s=checkPacks(m,wd); if(!s.ok()) return fail(s);
     printf("all tiles present -> merging %s\n",out.c_str());
-    std::lock_guard<std::mutex> lock(piw::detail::libraryMutex());
+    std::lock_guard<std::mutex> lock(piw::detail::libraryMutex());   // for the merge only: waiting for the tiles needs no HDF5
+    if(!registerLZ4()) return fail("cannot register the LZ4 filter id with HDF5");
     return doCombine(m,wd,out);
 }
 
@@ -947,7 +949,7 @@ piw::Status tileTask(const std::string& wd,int level,long index,long count,int t
         if(s.ok()) return piw::Status();
         return piw::Status(s.message.find(" needs ")!=std::string::npos?piw::Code::NotFound:piw::Code::WriteFailed,s.message);
     }
-    catch(const std::exception& e){ return piw::Status(piw::Code::Internal,std::string("unexpected error: ")+e.what()); }
+    catch(const std::exception& e){ return piw::Status(piw::Code::Internal,errorText("unexpected error: ",e)); }
     catch(...){ return piw::Status(piw::Code::Internal,"unexpected error: unknown exception"); }
 }
 piw::Status packsFinish(const std::string& wd,const std::string& out) noexcept{
@@ -961,7 +963,7 @@ piw::Status packsFinish(const std::string& wd,const std::string& out) noexcept{
         s=combinePacks(m,wd,out);
         return s.ok()?piw::Status():piw::Status(piw::Code::WriteFailed,s.message);
     }
-    catch(const std::exception& e){ return piw::Status(piw::Code::Internal,std::string("unexpected error: ")+e.what()); }
+    catch(const std::exception& e){ return piw::Status(piw::Code::Internal,errorText("unexpected error: ",e)); }
     catch(...){ return piw::Status(piw::Code::Internal,"unexpected error: unknown exception"); }
 }
 } }  // namespace piw::detail
@@ -978,7 +980,6 @@ static bool monitorArgs(int argc,char** argv,std::vector<std::string>& pos,std::
     return true;
 }
 int runParallel(int argc,char** argv){
-    { std::lock_guard<std::mutex> lock(piw::detail::libraryMutex()); if(!registerLZ4()) return fail("cannot register the LZ4 filter id with HDF5"); }
     std::string cmd=argc>=2?argv[1]:"";
     if(cmd=="layout"&&argc>=5){ Vec3 img{(bpSize)atoll(argv[2]),(bpSize)atoll(argv[3]),(bpSize)atoll(argv[4])}; bpSize e=argc>5?atoll(argv[5]):2, nT=argc>6?atoll(argv[6]):1;
         if(!img[0]||!img[1]||!img[2]||(e!=1&&e!=2&&e!=4)||nT<1) return fail("layout needs X Y Z > 0, elemSize 1, 2 or 4 and timepoints >= 1");
@@ -990,7 +991,8 @@ int runParallel(int argc,char** argv){
         if(!monitorArgs(argc,argv,pos,fa)||pos.empty()||pos.size()>2) return usage("monitor <workdir> [out.ims] [--verify] [--threads N]");
         return doMonitor(pos[0],pos.size()>1?pos[1]:pos[0]+"/output.ims",fa); }
     std::unique_lock<std::mutex> lock(piw::detail::libraryMutex(),std::defer_lock);
-    if(cmd=="combineone"||cmd=="link"||cmd=="linkparts") lock.lock();   // these write through HDF5 themselves
+    if(cmd=="combineone"||cmd=="link"||cmd=="linkparts"){   // these write through HDF5 themselves; the others above do not
+        lock.lock(); if(!registerLZ4()) return fail("cannot register the LZ4 filter id with HDF5"); }
     if(cmd=="combineone"&&argc>=6){ long t,c; if(!parseLong(argv[3],t)||!parseLong(argv[4],c)) return fail("combineone needs a numeric timepoint and channel");
         return combineOne(argv[2],(int)t,(int)c,argv[5]); }
     if(cmd=="link"&&argc>=5) return buildLink(argv[2],argv[3],argv[4]);

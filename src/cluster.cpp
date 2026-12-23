@@ -12,6 +12,7 @@
 #include "imsmeta.h"
 #include "monoclaim.h"
 #include "monoidx.h"
+#include "processlock.h"
 #include "piwfile.h"
 #include <algorithm>
 #include <atomic>
@@ -53,6 +54,7 @@ const char* const NOSUP="the single-file cluster output is not supported on this
 const char* const SERIES_TYPES="a time-series plan takes uint8, uint16 and float32 data";
 const char* const TILE_TYPES="a tile plan takes uint8 and uint16 data (the packs store: uint16 only; a float32 volume: a time-series plan of it)";
 Status internalError(const char* what){ return Status(Code::Internal,std::string("unexpected error: ")+what); }
+Status internalError(const std::exception& e){ return Status(Code::Internal,piw::detail::errorText("unexpected error: ",e)); }
 std::string u64s(uint64_t v){ char b[32]; snprintf(b,sizeof b,"%llu",(unsigned long long)v); return b; }
 double seconds(){ return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 int threadsOf(int n){ return n>0?n:std::max(1,piw::defaultThreads()); }
@@ -515,7 +517,7 @@ Status clusterPlan(const ClusterPlanOptions& options,ClusterPlan* plan) noexcept
         if(options.workdir.empty()) return Status(Code::InvalidArgument,"plan needs a workdir");
         return planValidated(options,plan);
     }
-    catch(const std::exception& e){ return internalError(e.what()); }
+    catch(const std::exception& e){ return internalError(e); }
     catch(...){ return internalError("unknown exception"); }
 }
 
@@ -524,7 +526,7 @@ Status clusterReadPlan(const std::string& workdir,ClusterPlan& plan) noexcept{
         PlanFile pf; Status s=readPlanFile(workdir,pf); if(!s.ok()) return s;
         plan=planOf(pf); return Status();
     }
-    catch(const std::exception& e){ return internalError(e.what()); }
+    catch(const std::exception& e){ return internalError(e); }
     catch(...){ return internalError("unknown exception"); }
 }
 
@@ -547,7 +549,7 @@ Status clusterTask(const std::string& workdir,const std::string& stage,long inde
         if(result) *result=res;
         return s;
     }
-    catch(const std::exception& e){ return internalError(e.what()); }
+    catch(const std::exception& e){ return internalError(e); }
     catch(...){ return internalError("unknown exception"); }
 }
 
@@ -560,7 +562,7 @@ Status clusterStatus(const std::string& workdir,ClusterStatus& status) noexcept{
         if(singleFile(pf)) return journalState(pf.wd,status.sealed,status.finished,status.finishedFile);
         return Status();
     }
-    catch(const std::exception& e){ return internalError(e.what()); }
+    catch(const std::exception& e){ return internalError(e); }
     catch(...){ return internalError("unknown exception"); }
 }
 
@@ -599,7 +601,7 @@ Status clusterFinish(const std::string& workdir,const std::string& outputFile,co
         if(result) *result=res;
         return s;
     }
-    catch(const std::exception& e){ return internalError(e.what()); }
+    catch(const std::exception& e){ return internalError(e); }
     catch(...){ return internalError("unknown exception"); }
 }
 

@@ -7,12 +7,23 @@
 #include <atomic>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #ifndef _WIN32
 #include <pthread.h>
 #endif
 
 namespace piw {
 namespace detail {
+
+// What mutex() throws there. Its text is for the caller, so an error message begins with it and not with a word about
+// an internal error: errorText.
+class ForkedError : public std::runtime_error {
+public:
+    explicit ForkedError(const char* aWhat) : std::runtime_error(aWhat) {}
+};
+inline std::string errorText(const char* aPrefix, const std::exception& aError){
+    return (dynamic_cast<const ForkedError*>(&aError) ? "" : aPrefix) + std::string(aError.what());
+}
 
 // Static objects only: they are never taken out of the list.
 class ProcessLock {
@@ -25,7 +36,7 @@ public:
     }
     // The mutex, for a std::lock_guard; every user asks for it here each time.
     std::mutex& mutex(){
-        if(mLost) throw std::runtime_error("this process was forked while another thread of its parent was in a call of this "
+        if(mLost) throw ForkedError("this process was forked while another thread of its parent was in a call of this "
                                            "library, so it cannot make this call: fork while no call runs, or start "
                                            "processes without fork (Python: multiprocessing's spawn or forkserver)");
         return mMutex;

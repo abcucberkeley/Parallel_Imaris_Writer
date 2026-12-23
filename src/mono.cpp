@@ -8,6 +8,7 @@
 #include "monobuild.h"
 #include "monoidx.h"
 #include "monovfd.h"
+#include "processlock.h"
 #include "piwfile.h"
 #include "bpHistogram.h"   // bpLimitDecimals, bpIsSmallColorRange (not in imscore.h: on macOS its bpSize is another type than imscore's)
 #include <algorithm>
@@ -42,6 +43,7 @@ using piw::Status;
 const char* const NOSUP="the single-file cluster output is not supported on this platform";
 const char* const TYPES="the single-file cluster output takes uint8, uint16 and float32 data (tile workers: uint8 and uint16)";
 Status internalError(const char* what){ return Status(Code::Internal,std::string("unexpected error: ")+what); }
+Status internalError(const std::exception& e){ return Status(Code::Internal,piw::detail::errorText("unexpected error: ",e)); }
 
 #ifndef _WIN32
 std::string u64s(uint64_t v){ char b[32]; snprintf(b,sizeof b,"%llu",(unsigned long long)v); return b; }
@@ -573,7 +575,7 @@ Status monoInit(const MonoInitOptions& o) noexcept{
         return mono_write_atomic(p,s.data(),s.size(),&e)?Status():Status(Code::WriteFailed,e);
 #endif
     }
-    catch(const std::exception& e){ return internalError(e.what()); }
+    catch(const std::exception& e){ return internalError(e); }
     catch(...){ return internalError("unknown exception"); }
 }
 
@@ -702,7 +704,7 @@ Status monoPlace(const MonoPlaceOptions& o,MonoPlaceResult* result) noexcept{
         return Status();
 #endif
     }
-    catch(const std::exception& e){ return internalError(e.what()); }
+    catch(const std::exception& e){ return internalError(e); }
     catch(...){ return internalError("unknown exception"); }
 }
 
@@ -762,7 +764,7 @@ Status monoStatus(const std::string& workdir,MonoProgress& p) noexcept{
         return Status();
 #endif
     }
-    catch(const std::exception& e){ return internalError(e.what()); }
+    catch(const std::exception& e){ return internalError(e); }
     catch(...){ return internalError("unknown exception"); }
 }
 
@@ -1418,7 +1420,7 @@ Status monoFinish(const MonoFinishOptions& o,MonoFinishResult* result) noexcept{
         return s;
 #endif
     }
-    catch(const std::exception& e){ return internalError(e.what()); }
+    catch(const std::exception& e){ return internalError(e); }
     catch(...){ return internalError("unknown exception"); }
 }
 
