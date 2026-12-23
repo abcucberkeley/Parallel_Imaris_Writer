@@ -34,6 +34,7 @@ int main(){ std::printf("the direct engine is not built on Windows: skipped\n");
 #include "parallelimariswriter.h"
 #include "zarr.h"
 #include "parallelwritezarr.h"
+#include "filesizelimit.h"
 #include "imsutil.h"
 namespace fs = std::filesystem;
 using namespace piw::detail;
@@ -330,7 +331,7 @@ template<class T> static void endingTest(const fs::path& work, std::mt19937& rng
         s = write(p);
         check(s.code == piw::Code::Cancelled && p.seen == poll && noFile(), name + ", cancelled at poll " + std::to_string(poll) + " (" + std::to_string(p.seen) + " made): " + s.message);
     }
-    for(const uint64_t limit : {(uint64_t)2 << 20, size/2 + 1234, size - 1}){   // a limit of the file's size: the write behind it fails
+    if(canLimitFileSize(work, name + ", a write that fails")) for(const uint64_t limit : {(uint64_t)2 << 20, size/2 + 1234, size - 1}){   // a limit of the file's size: the write behind it fails
         struct rlimit before;
         getrlimit(RLIMIT_FSIZE, &before);
         void (*handler)(int) = signal(SIGXFSZ, SIG_IGN);

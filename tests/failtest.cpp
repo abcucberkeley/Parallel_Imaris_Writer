@@ -49,6 +49,7 @@
 
 #include "zarr.h"                // cpp-zarr
 #include "parallelwritezarr.h"
+#include "filesizelimit.h"
 #include "imsutil.h"             // .ims decoding (HDF5 + lz4)
 
 extern char** environ;
@@ -259,6 +260,7 @@ static void expectWriteFailure(const std::string& what, const std::string& exe, 
                                const fs::path& out, const std::vector<std::string>& extra,
                                rlim_t fsizeLimit, int threads){
     std::printf("[%s]\n", what.c_str());
+    if(fsizeLimit && !canLimitFileSize(in.parent_path(), what)) return;
     const int before = gFailures;
     RunResult r = run(exe, convertArgs(in, out, extra), out.string() + ".log", fsizeLimit, threads);
     if(r.timedOut) check(false, "still running after " + std::to_string((int)gTimeout) + " s (a hang): killed");

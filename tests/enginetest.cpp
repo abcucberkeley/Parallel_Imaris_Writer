@@ -64,6 +64,7 @@ int main(){ std::printf("the direct engine is not built on Windows: skipped\n");
 #include "parallelimariswriter.h"
 #include "zarr.h"                // cpp-zarr
 #include "parallelwritezarr.h"
+#include "filesizelimit.h"
 #include "imsutil.h"
 
 namespace fs = std::filesystem;
@@ -659,7 +660,7 @@ static void writeTests(const fs::path& work){
         }
         // file-size limits (SIGXFSZ ignored, so a write fails with EFBIG) in the first segment, among the chunks, and
         // in the chunk indexes behind them
-        for(const uint64_t limit : {(uint64_t)2 << 20, size/2 + 1234, size - 1}){
+        if(canLimitFileSize(work, "PIW_ENGINE_IO=" + mode + ", a write that fails")) for(const uint64_t limit : {(uint64_t)2 << 20, size/2 + 1234, size - 1}){
             struct rlimit before;
             getrlimit(RLIMIT_FSIZE, &before);
             void (*handler)(int) = signal(SIGXFSZ, SIG_IGN);
@@ -860,7 +861,8 @@ static void handOverTests(const fs::path& work){
     probe.workers = 16;
     for(const std::string mode : {"buffered", "direct"}){
         setenv("PIW_ENGINE_IO", mode.c_str(), 1);
-        bool held = false;   // the write may fail before a thread reads the page: then again
+        const bool limits = canLimitFileSize(work, mode + ", a write that fails with a thread held up");
+        bool held = !limits;   // the write may fail before a thread reads the page: then again
         for(int attempt = 0; attempt < 20 && !held; ++attempt){   // the chunks before the one held up fill segments, whose write fails
             holdUp(9);
             struct rlimit before;

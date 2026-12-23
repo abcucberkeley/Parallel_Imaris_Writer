@@ -124,6 +124,9 @@
 #include "imsmeta.h"             // src/: the metadata helpers both conversion paths use
 #include "piwfile.h"             // src/: the Windows moves and removes that wait for other programs' handles
 #include "uint32max.h"           // uint32 volumes up to 4294967295, float32 ones past them, and their pyramids
+#ifndef _WIN32
+#include "filesizelimit.h"
+#endif
 #include "imsutil.h"             // independent .ims decoder (imsReadVolume), imsCheckDataSetInfo, imsCompare
 #include "helperfunctions.h"     // cpp-tiff's (getTiffInfo): its folder comes first
 #include "parallelreadtiff.h"    // cpp-tiff
@@ -1347,7 +1350,7 @@ static void destroyTests(const fs::path& work, int reps){
         check(!err.empty() && !fs::exists(dir/"missing"), "an output folder that does not exist: the error is reported, Destroy returns (" + err + ")");
     }
 #ifndef _WIN32
-    {
+    if(canLimitFileSize(dir, "Destroy after a failed write")){
         // A write that fails part-way: a file-size limit (SIGXFSZ ignored, so the write fails with EFBIG)
         // well below the size of the file, whose random data does not compress.
         struct rlimit before;
@@ -1577,7 +1580,7 @@ static void writebackTests(const std::string& exe, const fs::path& work, const f
               "failed read: ReadFailed, the helper joined and its descriptor closed, output removed " + left);
     }
 #ifndef _WIN32
-    {
+    if(canLimitFileSize(work, "failed write with the write-behind helper")){
         // a failed write: a file-size limit (SIGXFSZ ignored, so the write fails with EFBIG) below the size of
         // the file, whose random data does not compress
         std::vector<uint16_t> noise(d.n());
@@ -1786,7 +1789,7 @@ static void fillBatchTests(const fs::path& work){
         }
     }
 #ifndef _WIN32
-    {
+    if(canLimitFileSize(work, "failed write with fill threads")){
         // a failed write: a file-size limit (SIGXFSZ ignored, so the write fails with EFBIG) below the size of the
         // file, whose random data does not compress. The writer thread's error surfaces at a later CopyBlock or at
         // the finish, so only the outcome is checked: WriteFailed, the output removed, no fill thread left.
