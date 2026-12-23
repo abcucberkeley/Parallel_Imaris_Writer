@@ -815,9 +815,9 @@ static int doMonitor(const std::string& wd,const std::string& out,const std::vec
 // The folder's .zarr entries whose names contain the pattern, sorted ("._" names, macOS's side files, are none); returns
 // the error of a listing that failed part-way (readdir gives NULL then too: only errno tells), else "".
 static std::string listZarrs(const std::string& folder,const std::string& pattern,std::vector<std::string>& out){
-    DIR* d=opendir(folder.c_str()); if(!d)return ""; struct dirent* e;
-    while((errno=0,e=readdir(d))){ std::string n=e->d_name; if(n.size()>5&&n.compare(0,2,"._")!=0&&n.substr(n.size()-5)==".zarr"&&n.find(pattern)!=std::string::npos) out.push_back(folder+"/"+n); }
-    const int err=errno; closedir(d); std::sort(out.begin(),out.end());
+    const std::unique_ptr<DIR,int(*)(DIR*)> d(opendir(folder.c_str()),closedir); if(!d)return ""; struct dirent* e;
+    while((errno=0,e=readdir(d.get()))){ std::string n=e->d_name; if(n.size()>5&&n.compare(0,2,"._")!=0&&n.substr(n.size()-5)==".zarr"&&n.find(pattern)!=std::string::npos) out.push_back(folder+"/"+n); }
+    const int err=errno; std::sort(out.begin(),out.end());
     return err?"cannot read the folder "+folder+": "+strerror(err):"";
 }
 // The sample type of a dtype (NumPy's typestr after a byte-order mark): uint8, uint16, uint32, float32; "" = another.

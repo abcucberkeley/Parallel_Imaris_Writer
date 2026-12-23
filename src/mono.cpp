@@ -621,12 +621,14 @@ Status monoPlace(const MonoPlaceOptions& o,MonoPlaceResult* result) noexcept{
         res.chunks=order.size(); res.bytes=total;
         std::vector<LevelInfo> li; size_t maxRaw=0;
         for(size_t r=0;r<lv.size();r++){ li.push_back(levelInfo(lv[r].g)); maxRaw=std::max(maxRaw,li.back().raw); }
-        // batches of about 128 MiB: one is read and decoded while the previous one is handed to the writer
+        // batches of about 128 MiB: one is read and decoded while the previous one is handed to the writer (tests only:
+        // PIW_PLACE_BATCH is their size in bytes)
+        uint64_t batchBytes=128u<<20; { const char* v=getenv("PIW_PLACE_BATCH"); if(v&&atol(v)>0) batchBytes=(uint64_t)atol(v); }
         struct Batch { size_t first, end; uint64_t bytes; };
         std::vector<Batch> batches; size_t maxBatch=0;
         for(size_t k=0;k<order.size();){
             Batch b; b.first=k; b.bytes=0;
-            while(k<order.size()&&(b.bytes==0||b.bytes+lv[order[k].level].chunks[order[k].idx].size<=(128u<<20))){ b.bytes+=lv[order[k].level].chunks[order[k].idx].size; k++; }
+            while(k<order.size()&&(b.bytes==0||b.bytes+lv[order[k].level].chunks[order[k].idx].size<=batchBytes)){ b.bytes+=lv[order[k].level].chunks[order[k].idx].size; k++; }
             b.end=k; batches.push_back(b); maxBatch=std::max(maxBatch,(size_t)b.bytes);
         }
 
@@ -1110,7 +1112,7 @@ Status verifyFile(const detail::FileSpec& s,MonoFinishResult& res){
                 }
                 if(started>0) for(int w=1;w<nDec;w++){ try{ th.push_back(std::thread(decoderEntry,w)); } catch(...){ break; } }
                 { std::lock_guard<std::mutex> g(mu); if(--readersLeft==0) queued.notify_all(); }
-                if(started==0) direct();   // no reader could start: without them
+                if(started==0){ res.verifySegmentsUnprobed++; direct(); }   // no reader could start: without them
                 else {
                     res.verifySegmentsReaders++;
                     try{ decoder(0); }

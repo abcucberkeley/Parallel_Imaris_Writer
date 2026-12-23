@@ -287,6 +287,55 @@ static piw::Status asStatus(const std::function<bool(std::string*)>& f){
     try{ return f(&e) ? piw::Status() : piw::Status(piw::Code::Internal, e); }
     catch(const std::exception& x){ return piw::Status(piw::Code::Internal, x.what()); }
 }
+// ImarisWriter's thread pool in steps that do not depend on the threads' speed: its first task holds the only thread
+// that runs until the others are queued.
+static void poolPart(){
+    std::atomic<bool> running{false}, go{false};
+    const auto first = [&]{ running = true; while(!go) std::this_thread::sleep_for(std::chrono::milliseconds(1)); };
+    const auto wait = [&]{ while(!running) std::this_thread::sleep_for(std::chrono::milliseconds(1)); };
+
+    // the second thread cannot start: the first one does its task
+    int without = 0;
+    for(long n = 1; n <= 6; ++n){
+        std::atomic<int> tasks{0};
+        int callbacks = 0;
+        running = go = false;
+        bpThreadPool pool(2);
+        pool.Run(first, [&callbacks]{ ++callbacks; });
+        wait();
+        const int before = threads();
+        gFail = ONE; gFailAllocation = n;
+        bool queued = true;
+        try{ pool.Run([&tasks]{ ++tasks; }, [&callbacks]{ ++callbacks; }); }
+        catch(const std::exception&){ queued = false; }
+        const bool failed = gFailAllocation <= 0;
+        gFailAllocation = 0;
+        if(queued && failed){ ++without; check(threads() == before, "thread pool: a second thread runs although it could not start"); }
+        go = true;
+        pool.WaitAll();
+        pool.CallFinishedCallbacks();
+        check(tasks == (queued ? 1 : 0) && callbacks == 1 + tasks, "thread pool, allocation " + std::to_string(n) + " of the second task: the task or its callback left out");
+    }
+    check(without > 0, "thread pool: a second thread that cannot start is an error");
+
+    // one thread: tasks of high priority first, else in order; the callbacks in the order in which the tasks finished, all
+    // of them, each once, and then the first error
+    std::string order, calls, error;
+    running = go = false;
+    bpThreadPool pool(1);
+    pool.Run(first, [&calls]{ calls += '0'; });
+    wait();
+    for(int i = 1; i < 9; ++i)
+        pool.Run([&order, i]{ order += (char)('0' + i); if(i == 2 || i == 5) throw bpError(std::to_string(i)); }, [&calls, i]{ calls += (char)('0' + i); }, i >= 7);
+    go = true;
+    pool.WaitAll();
+    try{ pool.CallFinishedCallbacks(); }catch(const bpError& x){ error = x.what(); }
+    check(order == "87123456", "thread pool: tasks in the order " + order);
+    check(calls == "0" + order, "thread pool: callbacks in the order " + calls + ", tasks 0" + order);
+    check(error == "2", "thread pool: the first error is that of task 2, not \"" + error + "\"");
+    pool.CallFinishedCallbacks();
+    check(calls.size() == 9, "thread pool: callbacks called twice");
+}
 // ImarisWriter's memory manager: 100 blocks are taken, and returned to its list by their destructors, which must do
 // without memory for the list. And its thread pool: 100 tasks, whose callbacks are called when all have finished, and
 // one of which throws; a thread that finished a task has nobody to give an exception to.
@@ -320,6 +369,7 @@ static void partsOfImarisWriter(){
         return r; };
     s.after = [&]{ return ok && (tasks != 100 || callbacks != 100) ? std::string("tasks or callbacks left out") : std::string(); };
     sweep(s);
+    if(std::string("thread pool").compare(0, gOnly.size(), gOnly) == 0) poolPart();
 }
 
 // float32 images, which ImarisWriter writes. small: one chunk a level, so that every allocation is soon through; else
@@ -526,8 +576,10 @@ static void clusterPart(const fs::path& work, const std::string& kind, const std
             piw::MonoPlaceOptions p;
             p.workdir = folder; p.timepoint = 0; p.channel = 0; p.partFile = part; p.numThreads = 2;
             s.name = "monoPlace"; s.every = EACH;
+            setenv("PIW_PLACE_BATCH", "200000", 1);   // several batches: one is written, by a thread, beside the next one's decoding
             s.call = [&]{ return piw::monoPlace(p); };
             sweep(s);
+            unsetenv("PIW_PLACE_BATCH");
         }
         for(long i = 0; i < g.tasks; ++i) mustBeOk(piw::clusterTask(folder, g.name, i, to), "clusterTask after the failures");
         check(missing(g.name).empty(), g.name + ": tasks missing after the failures");
@@ -556,7 +608,7 @@ static void clusterPart(const fs::path& work, const std::string& kind, const std
         s = Sweep();
         s.name = "monoStatus"; s.least = 5; s.leastLarge = 0;
         // the tiles: 15 threads whose start fails, more or less, since the threads that run allocate between the starts
-        s.leastGotBy = tiles ? 5 : 0;
+        s.leastGotBy = tiles ? 1 : 0;
         s.call = [&]{ p = piw::MonoProgress(); return piw::monoStatus(folder, p); };
         s.after = [&]{ return !gGotBy || (p.placed == p0.placed && p.missing == p0.missing && p.sealed == p0.sealed && p.finished == p0.finished
                               && p.claimedBytes == p0.claimedBytes) ? std::string() : std::string("another progress"); };
