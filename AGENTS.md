@@ -46,8 +46,8 @@ parallelimariswriter task /path/to/workdir convert <index> --threads 8   # each 
 parallelimariswriter finish /path/to/workdir --verify --threads 16       # exit status 3 while a task is missing
 ```
 
-- Inputs: each `-P` pattern is a channel; the files of `-F` (`.tif`/`.tiff` files, or `.zarr` folders) whose
-  names contain it are its time points, in name order. Output: `<-o>/<-n>.ims` (default: the first input folder,
+- Inputs: each `-P` pattern is a channel; the files of `-F` (`.tif`/`.tiff`, or `.zarr` folders)
+  whose names contain it are its time points, in name order. Output: `<-o>/<-n>.ims` (default: the first input folder,
   `output`); `timepoints.txt` in the output folder is appended to on every run.
 - `plan` prints one indented line a stage (`  stage convert: 6 tasks: task <workdir> convert <0..5>`); a
   stage's tasks may run at once, each with its share of the CPUs (`--threads`). `finish` writes `<-o>/<-n>.ims`
@@ -122,11 +122,12 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
 
 - The command line writes `<name>.ims.partial`, then renames it; Python writes `<stem>_<8 hex>.ims` first. Do
   not run two to one output at once: only uint8 and uint16 runs refuse it, where file locks work.
-- A TIFF's Z is its pages, or an ImageJ stack's `images=` count when it is one uncompressed, untiled page followed
-  by its slices (through 1.3.1: its first slice only).
+- A TIFF's Z is its pages, or an ImageJ stack's `images=` count when it is one uncompressed, untiled page, then
+  its slices (through 1.3.1: only the first).
 - float32: NaN, infinities and no-data values such as -3.4e38 stay in the voxels; the display limits (`HistogramMin`,
   `HistogramMax`, `ColorRange`) are finite (through 1.4.0 `nan` or `inf` too, and +inf and a few
   others hung the conversion).
+- 1.2.0 to 1.4.0 wrote wrong voxels for TIFFs not of the first's width and height (`-B`).
 - Files up to 1.4.0 can hold a chunk stored at its raw size: h5py and Imaris misread it, not `read_ims`.
 - Convert again what 1.4.0 or earlier wrote from Linux to a full (or over quota) SMB mount: despite exit status 0,
   data can be missing, and `verify` can miss it.

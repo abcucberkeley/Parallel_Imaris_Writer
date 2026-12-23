@@ -45,6 +45,7 @@
 #include <unistd.h>
 #endif
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -520,9 +521,13 @@ std::string boxText(const uint64_t aBox[6]){
            std::to_string(aBox[3]) + "," + std::to_string(aBox[4]) + "," + std::to_string(aBox[5]);
 }
 
+typedef std::array<uint64_t, 3> Shape;
+
 // Every input must match the first (same sample type; same shape, or with a bounding box: contain
 // it). Runs before the output is created, so a bad file fails at the start and leaves no output.
-Status checkInputs(const ConvertOptions& aOptions, bool aTiff, const uint64_t aShape[3], const std::string& aSampleType){
+// aShapes: every input's shape, channel by channel (checkRead compares what a read finds with it).
+Status checkInputs(const ConvertOptions& aOptions, bool aTiff, const uint64_t aShape[3], const std::string& aSampleType,
+                   std::vector<Shape>& aShapes){
     const std::string& vFirst = aOptions.files[0][0];
     const uint64_t* vBox = aOptions.boundingBox;
     for(size_t vC = 0; vC < aOptions.files.size(); ++vC){
@@ -550,9 +555,24 @@ Status checkInputs(const ConvertOptions& aOptions, bool aTiff, const uint64_t aS
                 return Status(Code::InvalidArgument, vFile + " is " + sizeText(vShape) + " but " + vFirst + " is " +
                               sizeText(aShape) + "; every input must have the same size.");
             }
+            const Shape vSeen = {{vShape[0], vShape[1], vShape[2]}};
+            aShapes.push_back(vSeen);
         }
     }
     return Status();
+}
+
+// What a read finds in the input's header must be what checkInputs saw: a file that was replaced or cut since,
+// or a failed read of its header now or then, would give other voxels under the first header's shape.
+Status checkRead(const std::string& aFile, const Shape& aSeen, DataType aSeenType, const uint64_t aShape[3],
+                 const std::string& aSampleType){
+    DataType vType = DataType::UInt16;
+    if(aShape[0] == aSeen[0] && aShape[1] == aSeen[1] && aShape[2] == aSeen[2] && imsDataType(aSampleType, vType) &&
+       vType == aSeenType) return Status();
+    static const char* const kTypes[5] = {"", "uint8", "uint16", "float32", "uint32"};
+    return Status(Code::ReadFailed, "could not read " + aFile + ": it is " + sizeText(aShape) + " " + aSampleType +
+                  " now, and was " + sizeText(aSeen.data()) + " " + kTypes[(int)aSeenType] +
+                  " when the inputs were checked (was it replaced or cut meanwhile?).");
 }
 
 Status validate(const ConvertOptions& aOptions){
@@ -1069,9 +1089,10 @@ void imarisAxes(const ConvertOptions& aOptions, int aAxis[3]){
 // input axis that becomes Imaris axis i.
 // The checks of a conversion before any output exists (options validated): the metadata first (a
 // bad metadata option fails before any input is read), then the first input's sample type and every
-// input against it. aShape, aChunks: the first input's shape and default blocks.
+// input against it. aShape, aChunks: the first input's shape and default blocks; aShapes: every
+// input's shape (checkInputs).
 Status inspectInputs(const ConvertOptions& aOptions, imsmeta::Metadata& aMetadata, uint64_t aShape[3], uint64_t aChunks[3],
-                     DataType& aType){
+                     DataType& aType, std::vector<Shape>& aShapes){
     const bool vTiff = aOptions.reader == "tiff";
     const std::string vMetadataError = imsmeta::resolveMetadata(aOptions, aMetadata);
     if(!vMetadataError.empty()) return Status(Code::InvalidArgument, vMetadataError);
@@ -1082,7 +1103,7 @@ Status inspectInputs(const ConvertOptions& aOptions, imsmeta::Metadata& aMetadat
     // The type of the first input decides the .ims's (every other input must have the same).
     aType = DataType::UInt16;
     if(!imsDataType(vSampleType, aType)) return unsupportedType(aOptions.files[0][0], vSampleType);
-    return checkInputs(aOptions, vTiff, aShape, vSampleType);
+    return checkInputs(aOptions, vTiff, aShape, vSampleType, aShapes);
 }
 
 Status convertValidated(const ConvertOptions& aOptions, const Callbacks& aCallbacks){
@@ -1097,7 +1118,8 @@ Status convertValidated(const ConvertOptions& aOptions, const Callbacks& aCallba
     uint64_t vShape[3] = {0, 0, 0};
     uint64_t vChunks[3] = {0, 0, 0};
     DataType vType = DataType::UInt16;
-    Status vStatus = inspectInputs(aOptions, vMetadata, vShape, vChunks, vType);
+    std::vector<Shape> vShapes;   // of every input: they may differ with a bounding box
+    Status vStatus = inspectInputs(aOptions, vMetadata, vShape, vChunks, vType, vShapes);
     if(!vStatus.ok()) return vStatus;
 
     // Use custom chunk sizes if provided
@@ -1111,7 +1133,6 @@ Status convertValidated(const ConvertOptions& aOptions, const Callbacks& aCallba
     const size_t vBytes = dataTypeBytes(vType);
 
     // Bounding Box
-    const uint64_t vFull[3] = {vShape[0], vShape[1], vShape[2]};   // the whole input
     uint64_t boundingBox[6] = {0, 0, 0, vShape[0], vShape[1], vShape[2]};
     if(aOptions.hasBoundingBox){
         for(int i = 0; i < 6; i++) boundingBox[i] = aOptions.boundingBox[i];
@@ -1182,6 +1203,7 @@ Status convertValidated(const ConvertOptions& aOptions, const Callbacks& aCallba
         for (uint64_t vT = 0; vT < vNBlocksT; ++vT) {
             const std::string& vFile = aOptions.files[vC][vT];
             const char* fileName = vFile.c_str();
+            const Shape& vWhole = vShapes[vC*timepoints + vT];   // this input's own rows, columns and pages
             say(aCallbacks, "Current File: %s\n", fileName);
             // Iterate the Imaris block grid in read-block-sized groups and read only
             // that sub-region of the timepoint at a time (bounded RAM). Walking the
@@ -1221,21 +1243,28 @@ Status convertValidated(const ConvertOptions& aOptions, const Callbacks& aCallba
                 const Clock::time_point vReadStart = Clock::now();
                 try{
                     if(vTiff){
-                        // whole slices, the region's Z-slab (cpp-tiff checks the range against the slices its
-                        // getTiffInfo counts, and reads an ImageJ stack's with its ImageJ reader); a read of every
-                        // slice uses the call without a range, as before.
-                        if(inStart[2] == 0 && inEnd[2] == vFull[2]) vData = readTiffParallelWrapper(fileName);
-                        else vData = readTiffParallelWrapper(fileName, {inStart[2], inEnd[2]});
+                        // whole slices, the region's Z-slab, as readTiffParallelWrapper reads them (one getTiffInfo,
+                        // then the read with it, which reads an ImageJ stack with cpp-tiff's ImageJ reader)
+                        TiffInfo vInfo;
+                        if(!getTiffInfo(fileName, vInfo)){
+                            const uint64_t vNow[3] = {vInfo.y, vInfo.x, vInfo.z};
+                            vStatus = checkRead(vFile, vWhole, vType, vNow, tiffSampleType(vInfo));
+                            if(!vStatus.ok()) return vStatus;
+                            vData = readTiffParallelInfo(fileName, vInfo, NULL, 1, {inStart[2], inEnd[2]});
+                        }
                     }
-                    else if(vZyx){
-                        // in C order, the input's axis 2 (the image's x) fastest: a (z, y, x) Zarr
-                        // is stored so, and the fill reads it as a (z, y, x) array in memory
+                    else{
+                        // (a read past the end of a Zarr that is smaller now gives zeros, not an error)
                         zarr Zarr(vFile);
+                        const bool v3D = Zarr.get_ndims() == 3;
+                        const uint64_t vNow[3] = {v3D ? Zarr.get_shape(0) : 0, v3D ? Zarr.get_shape(1) : 0, v3D ? Zarr.get_shape(2) : 0};
+                        vStatus = checkRead(vFile, vWhole, vType, vNow, zarrSampleType(Zarr.get_dtype()));
+                        if(!vStatus.ok()) return vStatus;
+                        // with vZyx in C order, the input's axis 2 (the image's x) fastest: a (z, y, x) Zarr
+                        // is stored so, and the fill reads it as a (z, y, x) array in memory
                         vData = parallelReadZarrWriteWrapper(Zarr, true, {inStart[0], inStart[1], inStart[2]},
-                                                             {inEnd[0], inEnd[1], inEnd[2]}, true);
+                                                             {inEnd[0], inEnd[1], inEnd[2]}, vZyx);
                     }
-                    else vData = readZarrParallelHelper(fileName,
-                                     inStart[0], inStart[1], inStart[2], inEnd[0], inEnd[1], inEnd[2], 0);
                 }
                 catch(const std::string& vError){ vWhy = vError; }
                 catch(const std::exception& vError){ vWhy = vError.what(); }
@@ -1244,10 +1273,10 @@ Status convertValidated(const ConvertOptions& aOptions, const Callbacks& aCallba
                 // The readers return NULL on failure; don't let it zero-fill like padding.
                 if(!vData) return Status(Code::ReadFailed, "could not read " + vFile + (vWhy.empty() ? "" : ": " + vWhy));
                 // The buffer runs along the input's axes, axis 0 fastest (axis 2 with vZyx). A
-                // TIFF read holds whole pages, so the region starts at the box's row and column
-                // inside them.
-                const uint64_t vRows = vTiff ? vFull[0] : inEnd[0] - inStart[0];
-                const uint64_t vCols = vTiff ? vFull[1] : inEnd[1] - inStart[1];
+                // TIFF read holds the file's whole pages, so the region starts at the box's row and
+                // column inside them.
+                const uint64_t vRows = vTiff ? vWhole[0] : inEnd[0] - inStart[0];
+                const uint64_t vCols = vTiff ? vWhole[1] : inEnd[1] - inStart[1];
                 const uint64_t vPages = inEnd[2] - inStart[2];
                 const int64_t vInStride[3] = {vZyx ? (int64_t)(vCols*vPages) : 1,
                                               vZyx ? (int64_t)vPages : (int64_t)vRows,
@@ -1481,7 +1510,8 @@ Status inspectConversion(const ConvertOptions& aOptions, uint64_t aSize[3], Data
         Status vStatus = validate(aOptions);
         if(!vStatus.ok()) return vStatus;
         uint64_t vShape[3] = {0, 0, 0}, vChunks[3] = {0, 0, 0};
-        vStatus = inspectInputs(aOptions, aMetadata, vShape, vChunks, aType);
+        std::vector<Shape> vShapes;
+        vStatus = inspectInputs(aOptions, aMetadata, vShape, vChunks, aType, vShapes);
         if(!vStatus.ok()) return vStatus;
         if(aOptions.hasBoundingBox) for(int i = 0; i < 3; ++i) vShape[i] = aOptions.boundingBox[i + 3] - aOptions.boundingBox[i];
         int vAxis[3];

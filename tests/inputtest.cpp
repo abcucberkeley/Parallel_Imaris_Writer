@@ -1,0 +1,396 @@
+// Inputs that are not all alike, that change during a run, or that cannot be read whole: the right voxels or an error.
+//   usage: inputTest <path-to-parallelimariswriter> [workdir [box|swap|tiles [number of a box case]]]
+//   1. a bounding box over inputs of different sizes (channels or time points with more or fewer rows, columns and
+//      pages): uint8, uint16, uint32 and float32, striped and tiled TIFFs, LZW, zstd and zlib, an ImageJ stack in one
+//      directory beside multi-directory files, and Zarrs; whole and with -C; through piw::convert (the direct engine
+//      and ImarisWriter), the program and the cluster steps: every voxel of every channel and time point.
+//      Through 1.4.0 the first input's rows and columns were taken for every TIFF's.
+//   2. an input replaced by one of another size or type between the check and its read: an error, no output.
+//   3. tile plans: Zarrs of different sizes under a box, setup's refusal of them, a Zarr replaced after the plan.
+// Portable; the cluster steps of a time series are not run on Windows, where they are not supported.
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <string>
+#include <vector>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
+#include <zlib.h>
+#include "parallelimariswriter.h"
+#include "parallel.h"            // src/: the cluster steps
+#include "imsutil.h"             // independent .ims decoder (imsReadVolume)
+#include "helperfunctions.h"     // cpp-tiff's: its folder comes first
+#include "parallelwritetiff.h"
+#include "zarr.h"                // cpp-zarr
+#include "parallelwritezarr.h"
+
+namespace fs = std::filesystem;
+
+static int gFailures = 0;
+static void check(bool ok, const std::string& what){
+    std::printf("  %s: %s\n", ok ? "ok" : "FAIL", what.c_str());
+    std::fflush(stdout);
+    if(!ok) ++gFailures;
+}
+static void setEngine(const char* value){   // PIW_ENGINE for the conversions that follow; NULL: not set
+#ifdef _WIN32
+    _putenv_s("PIW_ENGINE", value ? value : "");
+#else
+    if(value) setenv("PIW_ENGINE", value, 1); else unsetenv("PIW_ENGINE");
+#endif
+}
+static std::string native(const fs::path& p){ return fs::path(p).make_preferred().string(); }
+static std::string readText(const fs::path& p){
+    std::string b;   // C stdio, as in failtest.cpp
+    if(FILE* f = std::fopen(p.string().c_str(), "rb")){
+        char buf[4096]; size_t n;
+        while((n = std::fread(buf, 1, sizeof buf, f)) > 0) b.append(buf, n);
+        std::fclose(f);
+    }
+    return b;
+}
+static int runExe(const std::string& exe, const std::string& args, const fs::path& log){
+    std::string cmd = "\"" + native(exe) + "\" " + args + " > \"" + native(log) + "\" 2>&1";
+#ifdef _WIN32
+    cmd = "\"" + cmd + "\"";   // cmd.exe needs the whole thing re-quoted
+#endif
+    std::printf("  $ %s\n", cmd.c_str()); std::fflush(stdout);
+    const int rc = std::system(cmd.c_str());
+#ifdef _WIN32
+    return rc;
+#else
+    return WIFEXITED(rc) ? WEXITSTATUS(rc) : 128 + WTERMSIG(rc);
+#endif
+}
+
+// ---- inputs ----
+
+// An image of rows x columns x pages: its bytes in (page, row, column) order, the column fastest.
+struct Image {
+    uint64_t rows, cols, pages;
+    size_t bytes = 2;
+    bool isFloat = false;
+    std::vector<uint8_t> data;
+};
+static size_t bytesOf(const std::string& type){ return type == "uint8" ? 1 : type == "uint16" ? 2 : 4; }
+
+// Random voxels, never 0 (a voxel that was not read is then wrong).
+static Image image(const std::string& type, uint64_t rows, uint64_t cols, uint64_t pages, uint32_t seed){
+    Image v;
+    v.rows = rows; v.cols = cols; v.pages = pages; v.bytes = bytesOf(type); v.isFloat = type == "float32";
+    const size_t n = (size_t)(rows*cols*pages);
+    v.data.resize(n*v.bytes);
+    uint32_t r = 2463534242u + seed*7919u;
+    for(size_t i = 0; i < n; ++i){
+        r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+        const uint32_t value = v.bytes == 1 ? r%250 + 1 : r%5000 + 1;   // (little-endian machines only)
+        const float f = (float)value/8;
+        if(v.isFloat) std::memcpy(&v.data[i*4], &f, 4); else std::memcpy(&v.data[i*v.bytes], &value, v.bytes);
+    }
+    return v;
+}
+
+// A classic little-endian TIFF, byte by byte: with one directory that says images=<pages> followed by every slice
+// (ImageJ's layout), or a directory a page, whose strips of 8 rows are compressed with zlib.
+static void writeRawTiff(const fs::path& path, const Image& v, bool imageJ){
+    const uint64_t slice = v.rows*v.cols*v.bytes;
+    std::vector<uint8_t> out = {'I', 'I', 42, 0, 0, 0, 0, 0};
+    auto put = [&](uint64_t value, int n){ for(int i = 0; i < n; ++i) out.push_back((uint8_t)(value >> (8*i))); };
+    auto patch = [&](size_t at, uint64_t value){ for(int i = 0; i < 4; ++i) out[at + i] = (uint8_t)(value >> (8*i)); };
+    size_t link = 4;   // where the next directory's offset goes
+    for(uint64_t p = 0; p < (imageJ ? 1 : v.pages); ++p){
+        const std::string text = imageJ ? "ImageJ=1.54f\nimages=" + std::to_string(v.pages) + "\nslices=" + std::to_string(v.pages) + "\nloop=false\n" : "page";
+        const size_t textAt = out.size();
+        out.insert(out.end(), text.begin(), text.end()); out.push_back(0);
+        std::vector<uint64_t> at, size;
+        const uint64_t stripRows = imageJ ? v.rows : 8;
+        for(uint64_t r = 0; r < v.rows; r += stripRows){
+            const uint8_t* raw = v.data.data() + p*slice + r*v.cols*v.bytes;
+            const uint64_t n = std::min(stripRows, v.rows - r)*v.cols*v.bytes;
+            at.push_back(out.size());
+            if(imageJ){ size.push_back(n); out.insert(out.end(), raw, raw + slice*v.pages); break; }
+            uLongf packed = compressBound((uLong)n);
+            out.resize(out.size() + packed);
+            compress2(&out[(size_t)at.back()], &packed, raw, (uLong)n, 6);
+            out.resize((size_t)at.back() + packed);
+            size.push_back(packed);
+        }
+        const size_t atAt = out.size(); for(uint64_t x : at) put(x, 4);
+        const size_t sizeAt = out.size(); for(uint64_t x : size) put(x, 4);
+        if(out.size() & 1) out.push_back(0);
+        patch(link, out.size());
+        const uint64_t n = at.size();
+        const uint64_t tags[11][4] = {{256, 4, 1, v.cols}, {257, 4, 1, v.rows}, {258, 3, 1, v.bytes*8}, {259, 3, 1, imageJ ? 1u : 8u},
+            {262, 3, 1, 1}, {270, 2, text.size() + 1, textAt}, {273, 4, n, n == 1 ? at[0] : atAt}, {277, 3, 1, 1},
+            {278, 4, 1, stripRows}, {279, 4, n, n == 1 ? size[0] : sizeAt}, {339, 3, 1, v.isFloat ? 3u : 1u}};
+        put(11, 2);
+        for(const auto& t : tags){ put(t[0], 2); put(t[1], 2); put(t[2], 4); put(t[3], 4); }
+        link = out.size();
+        put(0, 4);
+    }
+    if(FILE* f = std::fopen(path.string().c_str(), "wb")){ std::fwrite(out.data(), 1, out.size(), f); std::fclose(f); }
+    TiffInfo info;   // what the readers take it for
+    if(getTiffInfo(path.string().c_str(), info) || info.x != v.cols || info.y != v.rows || info.z != v.pages || info.imageJ != imageJ)
+        check(false, "the TIFF written for the test, " + path.filename().string());
+}
+
+// kind: "none", "lzw" or "zstd" (strips of 8 rows; after ":tiled" tiles of 32 x 32), "zlib" or "imagej" (writeRawTiff),
+// "zarr" (F order, (row, column, page)) or "zyx" (a Zarr of (page, row, column) in C order)
+static std::string writeInput(const fs::path& stem, const Image& v, const std::string& kind){
+    if(kind == "zarr" || kind == "zyx"){
+        const bool zyx = kind == "zyx";
+        const std::string path = stem.string() + ".zarr";
+        fs::remove_all(path);
+        const std::vector<uint64_t> shape = zyx ? std::vector<uint64_t>{v.pages, v.rows, v.cols} : std::vector<uint64_t>{v.rows, v.cols, v.pages};
+        const std::vector<uint64_t> chunks = {16, 16, 16};
+        zarr Zw;
+        Zw.set_fileName(path); Zw.set_cname("zstd"); Zw.set_clevel(1); Zw.set_order(zyx ? "C" : "F");
+        Zw.set_chunks(chunks); Zw.set_dimension_separator(".");
+        Zw.set_dtype(v.isFloat ? "<f4" : v.bytes == 1 ? "|u1" : v.bytes == 2 ? "<u2" : "<u4");
+        Zw.set_shape(shape);
+        Zw.write_zarray();
+        Zw.set_chunkInfo({0, 0, 0}, shape);
+        const std::vector<uint64_t> strides = zyx ? std::vector<uint64_t>{v.rows*v.cols, v.cols, 1} : std::vector<uint64_t>{v.cols, 1, v.rows*v.cols};
+        if(parallelWriteZarr(Zw, (void*)v.data.data(), {0, 0, 0}, shape, shape, strides, v.bytes*8, false, false, false))
+            check(false, "writing " + path);
+        return path;
+    }
+    const std::string path = stem.string() + ".tif";
+    if(kind == "zlib" || kind == "imagej") writeRawTiff(path, v, kind == "imagej");
+    else{
+        const size_t colon = kind.find(':');
+        if(writeTiffParallelWrapper(v.cols, v.rows, v.pages, path.c_str(), v.data.data(), v.bytes*8, 0, 8, "w", false,
+                                    kind.substr(0, colon), v.isFloat ? 3 : 1, colon == std::string::npos ? 0 : 32))
+            check(false, "writing " + path);
+    }
+    return path;
+}
+
+// ---- checks ----
+
+// The box {row0, column0, page0, row1, column1, page1} of v is the volume (t, c) of the file, voxel by voxel
+// (Imaris X is the row, Y the column).
+static bool holds(const fs::path& file, int t, int c, const Image& v, const uint64_t box[6], std::string& why){
+    ImsVolumeInfo info;
+    const std::vector<uint8_t> got = imsReadVolume(file, 0, t, c, info);
+    const uint64_t nx = box[3] - box[0], ny = box[4] - box[1], nz = box[5] - box[2];
+    if(got.empty() || info.sizeX != nx || info.sizeY != ny || info.sizeZ != nz || info.elementSize != v.bytes){
+        why = "c" + std::to_string(c) + " t" + std::to_string(t) + ": " + (got.empty() ? info.error : "another size or type");
+        return false;
+    }
+    uint64_t wrong = 0;
+    for(uint64_t z = 0; z < nz; ++z) for(uint64_t y = 0; y < ny; ++y) for(uint64_t x = 0; x < nx; ++x)
+        wrong += std::memcmp(&got[(size_t)(x + y*nx + z*nx*ny)*v.bytes],
+                             &v.data[(size_t)((y + box[1]) + (x + box[0])*v.cols + (z + box[2])*v.rows*v.cols)*v.bytes], v.bytes) != 0;
+    if(wrong) why = "c" + std::to_string(c) + " t" + std::to_string(t) + ": " + std::to_string(wrong) + " of " + std::to_string(nx*ny*nz) + " voxels are wrong";
+    return !wrong;
+}
+
+struct Input { uint64_t rows, cols, pages; std::string kind; };
+struct Case {
+    std::string name, type;
+    std::vector<std::vector<Input> > in;   // [channel][time point]
+    uint64_t box[6];
+    bool zarr() const { return in[0][0].kind == "zarr" || in[0][0].kind == "zyx"; }
+};
+static std::string boxText(const uint64_t b[6]){
+    std::string s;
+    for(int i = 0; i < 6; ++i) s += (i ? "," : "") + std::to_string(b[i]);
+    return s;
+}
+
+static void boxCase(const std::string& exe, const fs::path& work, const Case& k){
+    std::printf("[%s, %s]\n", k.name.c_str(), k.type.c_str());
+    const fs::path dir = work/"box", in = dir/"in";
+    fs::remove_all(dir);
+    fs::create_directories(in);
+    std::vector<std::vector<Image> > images(k.in.size());
+    std::vector<std::vector<std::string> > files(k.in.size());
+    for(size_t c = 0; c < k.in.size(); ++c) for(size_t t = 0; t < k.in[c].size(); ++t){
+        const Input& i = k.in[c][t];
+        images[c].push_back(image(k.type, i.rows, i.cols, i.pages, (uint32_t)(10*c + t + 1)));
+        files[c].push_back(writeInput(in/(std::string("Cam") + (char)('A' + c) + "_t" + std::to_string(t)), images[c][t], i.kind));
+    }
+    auto right = [&](const fs::path& file, std::string& why){
+        for(size_t c = 0; c < images.size(); ++c) for(size_t t = 0; t < images[c].size(); ++t)
+            if(!holds(file, (int)t, (int)c, images[c][t], k.box, why)) return false;
+        return true;
+    };
+    const bool zyx = k.in[0][0].kind == "zyx";
+    for(int blocks = 0; blocks < 2; ++blocks){
+        const std::string with = blocks ? ", -b 16,16,5 -C 16,16,5" : "";
+        piw::ConvertOptions o;
+        o.reader = k.zarr() ? "zarr" : "tiff";
+        o.files = files;
+        o.numThreads = 2;
+        o.inputAxes = zyx ? piw::InputAxes::ZYX : piw::InputAxes::YXZ;
+        o.hasBoundingBox = true;
+        for(int i = 0; i < 6; ++i) o.boundingBox[i] = k.box[i];
+        if(zyx) for(int i = 0; i < 6; ++i) o.boundingBox[i] = k.box[(i/3)*3 + (i + 2)%3];   // (page, row, column)
+        o.hasBlockSize = o.hasProcessBlock = blocks != 0;
+        const uint64_t b[3] = {16, 16, 5};
+        for(int i = 0; i < 3; ++i) o.blockSize[i] = o.processBlock[i] = b[zyx ? (i + 2)%3 : i];
+        for(const char* engine : {(const char*)NULL, "iw"}){
+            if(engine && k.type != "uint8" && k.type != "uint16") continue;   // the other types are ImarisWriter's already
+            setEngine(engine);
+            o.outputFile = (dir/"api.ims").string();
+            const piw::Status s = piw::convert(o);
+            std::string why = s.message;
+            check(s.ok() && right(o.outputFile, why), std::string("piw::convert") + (engine ? ", PIW_ENGINE=iw" : "") + with + (why.empty() ? "" : " (" + why + ")"));
+        }
+        setEngine(NULL);
+        if(!zyx){
+            std::string patterns;
+            for(size_t c = 0; c < files.size(); ++c) patterns += (c ? ",Cam" : "Cam") + std::string(1, (char)('A' + c));
+            const int rc = runExe(exe, "-r " + o.reader + " -F \"" + native(in) + "\" -P " + patterns + " -o \"" + native(dir) + "\" -n exe -B " +
+                                  boxText(k.box) + (blocks ? " -b 16,16,5 -C 16,16,5" : ""), dir/"exe.log");
+            std::string why = rc ? readText(dir/"exe.log") : "";
+            check(rc == 0 && right(dir/"exe.ims", why), "the program" + with + (why.empty() ? "" : " (" + why + ")"));
+        }
+#ifndef _WIN32
+        if(k.type == "uint32") continue;   // not in a series plan
+        piw::ClusterPlanOptions p;
+        p.workdir = (dir/("wd" + std::to_string(blocks))).string();
+        p.convert = o;
+        p.convert.outputFile = (dir/"cluster.ims").string();
+        piw::ClusterPlan plan;
+        piw::Status s = piw::clusterPlan(p, &plan);
+        piw::ClusterTaskOptions to; to.numThreads = 2; to.stageDir = (dir/"stage").string();
+        for(long i = 0; s.ok() && i < plan.stages[0].tasks; ++i) s = piw::clusterTask(p.workdir, "convert", i, to);
+        if(s.ok()) s = piw::clusterFinish(p.workdir, "");
+        std::string why = s.message;
+        check(s.ok() && right(p.convert.outputFile, why), "the cluster steps" + with + (why.empty() ? "" : " (" + why + ")"));
+#endif
+    }
+}
+
+static void boxTests(const std::string& exe, const fs::path& work, int only){   // only: one case, from 0; -1: all
+    typedef std::vector<std::vector<Input> > In;
+    const std::vector<Case> cases = {
+        {"B has 8 more rows", "uint16", In{{{40, 50, 12, "none"}, {40, 50, 12, "none"}}, {{48, 50, 12, "none"}, {48, 50, 12, "none"}}}, {0, 0, 0, 40, 50, 12}},
+        {"B has 8 fewer rows", "uint8", In{{{48, 50, 12, "none"}, {48, 50, 12, "lzw"}}, {{40, 50, 12, "none"}, {40, 50, 12, "lzw"}}}, {0, 0, 0, 40, 50, 12}},
+        {"B has 8 more columns", "float32", In{{{40, 50, 12, "zstd"}}, {{40, 58, 12, "zstd"}}}, {0, 0, 0, 40, 50, 12}},
+        {"B has 7 fewer columns, tiles", "uint32", In{{{40, 57, 12, "none:tiled"}}, {{40, 50, 12, "zstd:tiled"}}}, {0, 0, 0, 40, 50, 12}},
+        {"B has other rows and columns, zlib and LZW tiles", "uint16", In{{{40, 50, 12, "zlib"}}, {{37, 61, 12, "lzw:tiled"}}}, {3, 2, 1, 36, 47, 11}},
+        {"B has other rows and columns", "float32", In{{{40, 50, 12, "zlib"}}, {{52, 45, 12, "none"}}}, {1, 2, 3, 38, 44, 12}},
+        {"B has one more page", "uint16", In{{{40, 50, 12, "none"}}, {{40, 50, 13, "none"}}}, {0, 0, 0, 40, 50, 12}},
+        {"B has one page fewer", "float32", In{{{40, 50, 13, "none"}}, {{40, 50, 12, "none"}}}, {0, 0, 0, 40, 50, 12}},
+        {"time points of three sizes", "uint16", In{{{40, 50, 12, "none"}, {60, 54, 15, "zstd"}, {39, 70, 11, "lzw"}}}, {5, 6, 2, 38, 43, 11}},
+        {"an ImageJ stack in one directory, then a multi-directory file", "uint16", In{{{40, 50, 12, "imagej"}, {44, 47, 14, "none"}}}, {0, 0, 1, 40, 47, 12}},
+        {"a multi-directory file, then an ImageJ stack in one directory", "float32", In{{{40, 50, 12, "none"}, {44, 47, 14, "imagej"}}}, {0, 0, 0, 40, 47, 12}},
+        {"one page, B has more rows", "uint16", In{{{40, 50, 1, "none"}}, {{48, 50, 1, "none"}}}, {2, 3, 0, 38, 47, 1}},
+        {"one page, B has more columns", "uint16", In{{{40, 50, 1, "none"}}, {{40, 58, 1, "none"}}}, {2, 3, 0, 38, 47, 1}},
+        {"one page, B is smaller", "float32", In{{{300, 200, 1, "none"}}, {{40, 50, 1, "lzw"}}}, {2, 3, 0, 38, 47, 1}},
+        {"B is much smaller", "uint16", In{{{900, 256, 10, "none"}}, {{128, 128, 10, "none"}}}, {0, 0, 0, 128, 128, 10}},
+        {"Zarrs of three sizes", "uint16", In{{{40, 50, 12, "zarr"}, {48, 45, 14, "zarr"}}, {{37, 58, 12, "zarr"}, {40, 50, 11, "zarr"}}}, {2, 3, 1, 36, 44, 11}},
+        {"(z, y, x) Zarrs of two sizes", "float32", In{{{40, 50, 12, "zyx"}, {48, 45, 14, "zyx"}}}, {2, 3, 1, 36, 44, 11}},
+    };
+    for(int i = 0; i < (int)cases.size(); ++i) if(only < 0 || only == i) boxCase(exe, work, cases[(size_t)i]);
+}
+
+// The input files[0][1] becomes another one just before it is read, after every input was checked: in the callback
+// that gets the line "Current File: <file>".
+struct Swap { std::string file; std::function<void()> action; bool done = false; };
+static void onMessage(const char* text, void* user){
+    Swap& s = *(Swap*)user;
+    if(s.done || !std::strstr(text, "Current File: ") || !std::strstr(text, s.file.c_str())) return;
+    s.done = true;
+    s.action();
+}
+static void swapTests(const fs::path& work){
+    const fs::path dir = work/"swap";
+    const struct { const char* what; const char* type; uint64_t rows, cols, pages; } now[] = {
+        {"a shorter stack", "uint16", 40, 50, 7}, {"a longer stack", "uint16", 40, 50, 20}, {"fewer rows", "uint16", 30, 50, 12},
+        {"rows and columns swapped", "uint16", 50, 40, 12}, {"another type", "uint8", 40, 50, 12}, {"float32", "float32", 40, 50, 12},
+    };
+    for(const char* kind : {"none", "imagej", "zarr", "zyx"}) for(const auto& n : now) for(int variant = 0; variant < 3; ++variant){
+        // 0: the engine; 1: ImarisWriter, with -C; 2: the engine with a box that lies in the new file too
+        const bool isZarr = kind[0] == 'z';
+        std::printf("[%s: replaced by %s before its read, %d]\n", kind, n.what, variant);
+        fs::remove_all(dir);
+        fs::create_directories(dir/"in");
+        piw::ConvertOptions o;
+        o.reader = isZarr ? "zarr" : "tiff";
+        o.files.resize(1);
+        for(int t = 0; t < 2; ++t) o.files[0].push_back(writeInput(dir/"in"/("CamA_t" + std::to_string(t)), image("uint16", 40, 50, 12, (uint32_t)t + 1), kind));
+        o.outputFile = (dir/"o.ims").string();
+        o.numThreads = 2;
+        if(!std::strcmp(kind, "zyx")) o.inputAxes = piw::InputAxes::ZYX;
+        o.hasProcessBlock = variant == 1;
+        for(int i = 0; i < 3; ++i) o.processBlock[i] = 16;
+        o.hasBoundingBox = variant == 2;
+        for(int i = 0; i < 3; ++i){ o.boundingBox[i] = 1; o.boundingBox[i + 3] = 6; }
+        setEngine(variant == 1 ? "iw" : NULL);
+        Swap s;
+        s.file = "CamA_t1";
+        s.action = [&]{ writeInput(dir/"in"/"CamA_t1", image(n.type, n.rows, n.cols, n.pages, 9), kind); };
+        piw::Callbacks cb;
+        cb.message = onMessage; cb.user = &s;
+        const piw::Status r = piw::convert(o, cb);
+        check(s.done && r.code == piw::Code::ReadFailed && r.message.find(o.files[0][1]) != std::string::npos,
+              "an error that names the file (" + (r.ok() ? std::string("none") : r.message) + ")");
+        check(!fs::exists(o.outputFile) && !fs::exists(o.outputFile + ".partial"), "no output");
+    }
+    setEngine(NULL);
+}
+
+static void tileTests(const std::string& exe, const fs::path& work){
+    const fs::path dir = work/"tiles", in = dir/"in";
+    fs::remove_all(dir);
+    fs::create_directories(in);
+    const Image a = image("uint16", 40, 50, 12, 1), b = image("uint16", 48, 45, 14, 2);
+    piw::ClusterPlanOptions p;
+    p.kind = "tiles"; p.store = "packs";   // on every platform
+    p.convert.reader = "zarr";
+    p.convert.files = {{writeInput(in/"CamA_t0", a, "zarr"), writeInput(in/"CamA_t1", b, "zarr")}};
+    const uint64_t box[6] = {2, 3, 1, 40, 45, 12};
+    p.convert.hasBoundingBox = true;
+    for(int i = 0; i < 6; ++i) p.convert.boundingBox[i] = box[i];
+    for(int i = 0; i < 3; ++i) p.tileSize[i] = 64;
+    piw::ClusterTaskOptions to; to.numThreads = 2;
+    auto runAll = [&](const std::string& wd, long* failed){
+        piw::ClusterPlan plan;
+        p.workdir = wd; p.convert.outputFile = wd + ".ims";
+        piw::Status s = piw::clusterPlan(p, &plan);
+        if(failed){ writeInput(in/"CamA_t1", image("uint16", 40, 45, 9, 3), "zarr"); }   // smaller than the plan's box
+        for(const piw::ClusterStage& st : plan.stages) for(long i = 0; s.ok() && i < st.tasks; ++i){
+            s = piw::clusterTask(wd, st.name, i, to);
+            if(!s.ok() && failed) *failed = i;
+        }
+        return s.ok() ? piw::clusterFinish(wd, "") : s;
+    };
+    std::printf("[a tile plan of two sizes, with a box]\n");
+    piw::Status s = runAll((dir/"wd1").string(), NULL);
+    std::string why = s.message;
+    check(s.ok() && holds(dir/"wd1.ims", 0, 0, a, box, why) && holds(dir/"wd1.ims", 1, 0, b, box, why), "the box of both (" + why + ")");
+    std::printf("[setup of two sizes]\n");
+    const int rc = runExe(exe, "setup \"" + native(in) + "\" CamA \"" + native(dir/"wd2") + "\" 64,64,64 --store packs", dir/"setup.log");
+    const std::string text = readText(dir/"setup.log");
+    check(rc == 1 && text.find("ERROR: ") != std::string::npos && text.find("CamA_t1") != std::string::npos && !fs::exists(dir/"wd2"/"manifest.json"),
+          "an error that names the file, no workdir (" + text + ")");
+    std::printf("[a Zarr replaced by a smaller one after the plan]\n");
+    long failed = -1;
+    s = runAll((dir/"wd3").string(), &failed);
+    check(!s.ok() && failed >= 0 && s.message.find("CamA_t1") != std::string::npos, "its task fails and names the file (" + s.message + ")");
+}
+
+int main(int argc, char** argv){
+    if(argc < 2){ std::fprintf(stderr, "usage: %s <parallelimariswriter> [workdir]\n", argv[0]); return 2; }
+    const std::string exe = argv[1];
+    const fs::path work = argc > 2 ? fs::path(argv[2]) : fs::temp_directory_path()/"piw_inputtest";
+    fs::remove_all(work);
+    fs::create_directories(work);
+    const std::string part = argc > 3 ? argv[3] : "";
+    if(part.empty() || part == "box") boxTests(exe, work, argc > 4 ? std::atoi(argv[4]) : -1);
+    if(part.empty() || part == "swap") swapTests(work);
+    if(part.empty() || part == "tiles") tileTests(exe, work);
+    if(!gFailures) fs::remove_all(work);
+    std::printf(gFailures ? "inputTest FAILED (%d)\n" : "inputTest passed\n", gFailures);
+    return gFailures ? 1 : 0;
+}

@@ -10,7 +10,8 @@ Sections:
   convert     convert_to_ims and find_input_files on Zarr ((y, x, z) in F order, (z, y, x) in C
               order) and TIFF inputs written here: the file of write_ims of the same array, also with
               process_block_size, block_size, input_bbox (the array's crop), order='F', input_axes and
-              x_on_imaris_x (read back with it too); two channels and three time points by patterns in
+              x_on_imaris_x (read back with it too); TIFFs of different sizes with an input_bbox, one task
+              at a time too; two channels and three time points by patterns in
               name order, as the folder, '/' and the name (on Windows with '/' only; elsewhere a '\\'
               in a folder's name kept); the command line with the same options; compressed inputs from cpp-zarr and
               cpp-tiff when installed, and cpp-zarr's Zarr v3 in F and C order, with and without shards
@@ -543,6 +544,23 @@ def test_convert(tmp):
     check(same_file(ref, convert('r', folders=both, channel_patterns='CamA', reader='tiff', voxel_size=voxel)),
           "convert_to_ims(reader='tiff') of a folder with both")
 
+    # TIFFs of different sizes with an input_bbox: the crop of each (box (z, y, x))
+    for dtype, shapes in ((np.uint16, ((12, 40, 50), (12, 48, 50))), (np.uint8, ((12, 40, 50), (12, 40, 58))),
+                          (np.float32, ((12, 47, 50), (14, 40, 55))), (np.uint32, ((12, 40, 57), (11, 44, 50)))):
+        d = os.path.join(tmp, 'sizes_' + np.dtype(dtype).name)
+        os.makedirs(d)
+        arrays = [sample(s, dtype, seed=70 + i) for i, s in enumerate(shapes)]
+        for i, v in enumerate(arrays):
+            write_tiff(os.path.join(d, f'Cam{"AB"[i]}_t0.tif'), np.transpose(v, (1, 2, 0)))
+        crops = [v[2:11, 1:40, 3:49] for v in arrays]
+        for what, inputs, kw in (
+                ('channels', dict(folders=d, channel_patterns=['CamA', 'CamB']), {}),
+                ('time points', dict(files=[os.path.join(d, f'Cam{c}_t0.tif') for c in 'AB']), dict(process_block_size=(4, 16, 16)))):
+            convert('box', input_bbox=(2, 1, 3, 11, 40, 49), num_threads=2, **inputs, **kw)
+            got = [piw.read_ims(out('box'), **({'channel': i} if what == 'channels' else {'timepoint': i})) for i in range(2)]
+            check(all(np.array_equal(g, c) for g, c in zip(got, crops)),
+                  f'{np.dtype(dtype).name} TIFFs of {shapes[0]} and {shapes[1]} as {what}, input_bbox: the crops')
+
     # The paths: the folder, '/' and the name. On Windows the folder's '\\' are written as '/' (a folder
     # given with '/', or with both, gives the same strings); on Linux and macOS a '\\' in a folder's name is kept.
     if os.name == 'nt':
@@ -808,6 +826,13 @@ def test_dataset(tmp):
     check(r[0] is not None and all(np.array_equal(piw.read_ims(r[0], timepoint=t, channel=c),
                                                   vols[c, t][1:12, 2:35, 3:30]) for c in range(2) for t in range(3)),
           'a box inside all of them converts: the crops')
+    # The same with TIFFs (each its own rows and columns)
+    sizes = {(c, t): sample((13 + t, 40 + 3 * c, 33 + 5 * t), np.uint16, seed=60 + 3 * c + t) for c, t in vols}
+    todd = dataset(os.path.join(tmp, 'todd'), zarr=False, sizes=lambda c, t: sizes[c, t])
+    r = piw.convert_dataset(todd, channel_patterns=('CamA', 'CamB'), input_bbox=box)
+    check(r == [slashed(os.path.join(todd, 'imaris', stem + '.ims'))] and
+          all(np.array_equal(piw.read_ims(r[0], timepoint=t, channel=c), sizes[c, t][1:12, 2:35, 3:30])
+              for c in range(2) for t in range(3)), 'TIFFs of different sizes and a box: the crops')
     raises(FileNotFoundError, lambda: piw.convert_dataset(os.path.join(tmp, 'none'), zarr_file=True),
            'a dataset folder that does not exist')
 
@@ -1704,6 +1729,20 @@ def test_cluster(tmp):
     piw.cluster_finish(wdp)
     check(p['store'] == 'packs' and same_file(ref, outp), "the packs store's file, the tasks run here: the CRCs and "
                                                           "attributes of convert_to_ims")
+
+    # TIFFs of different sizes with an input_bbox, one task each
+    d = os.path.join(tmp, 'sizes')
+    os.makedirs(d)
+    sizes = [sample((12, 40, 50), np.uint16, seed=1), sample((13, 48, 45), np.uint16, seed=2)]
+    names = [os.path.join(d, f'CamA_t{t}.tif') for t in range(2)]
+    for name, v in zip(names, sizes):
+        write_tiff(name, np.transpose(v, (1, 2, 0)))
+    wds, outs = os.path.join(tmp, 'wd_sizes'), os.path.join(tmp, 'sizes.ims')
+    p = piw.cluster_plan(wds, file_name=outs, files=names, input_bbox=(1, 2, 3, 12, 40, 45))
+    run_plan_here(wds, p['stages'], num_threads=2)
+    piw.cluster_finish(wds)
+    check(all(np.array_equal(piw.read_ims(outs, timepoint=t), v[1:12, 2:40, 3:45]) for t, v in enumerate(sizes)),
+          'a plan of TIFFs of different sizes with an input_bbox: the crops')
 
     # ---- errors
     raises(FileNotFoundError, lambda: piw.cluster_status(os.path.join(tmp, 'none')), 'cluster_status of no plan')

@@ -836,6 +836,13 @@ if(PIW_BUILD_TESTS)
     target_include_directories(chunkSizeTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
     set_tests_properties(chunkSize PROPERTIES TIMEOUT 300)
 
+    # Inputs that are not all alike (a bounding box over TIFFs and Zarrs of different sizes: every voxel) or that
+    # change during a run (an error). Links the core like apiEquivalence.
+    piw_add_test(inputs tests/inputtest.cpp LIBS ${PIW_LINK_LIBRARIES})
+    target_sources(inputsTest PRIVATE $<TARGET_OBJECTS:piw_core>)
+    target_include_directories(inputsTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
+    set_tests_properties(inputs PROPERTIES TIMEOUT 600)
+
     # imscompare: compares two .ims files chunk by chunk (--all: also the metadata),
     # --map (t,c) pairs between files, or checks one (--deep). A test and validation
     # tool (HDF5 + lz4 only): staged next to the test binaries, never released.

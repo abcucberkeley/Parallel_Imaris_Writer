@@ -2396,7 +2396,18 @@ int main(int argc, char** argv){
         const uint64_t box[6] = {10, 20, 30, 60, 50, 90};
         for(int i = 0; i < 6; ++i) o.boundingBox[i] = box[i];
         s = piw::convert(o, callbacksFor(rec));
-        check(s.ok() && fs::exists(work/"api_sizes_box.ims"), "different sizes with a bounding box inside both: ok (" + s.message + ")");
+        // every voxel of the crops (Imaris X, Y, Z are the inputs' axes 0, 1, 2)
+        const uint64_t pages[2] = {200, 100};
+        uint64_t wrong = 0;
+        for(int t = 0; t < 2; ++t){
+            const std::vector<uint16_t> whole = makeVolume(100, 70, pages[t], t);
+            ImsVolumeInfo vi;
+            const std::vector<uint8_t> got = s.ok() ? imsReadVolume(work/"api_sizes_box.ims", 0, t, 0, vi) : std::vector<uint8_t>();
+            if(got.size() != 50*30*60*sizeof(uint16_t) || vi.sizeX != 50 || vi.sizeY != 30 || vi.sizeZ != 60){ wrong += 50*30*60; continue; }
+            for(uint64_t z = 0; z < 60; ++z) for(uint64_t y = 0; y < 30; ++y) for(uint64_t x = 0; x < 50; ++x)
+                wrong += std::memcmp(&got[(x + 50*y + 1500*z)*2], &whole[(x + 10) + (y + 20)*100 + (z + 30)*7000], 2) != 0;
+        }
+        check(s.ok() && !wrong, "different sizes with a bounding box inside both: the crops, " + std::to_string(wrong) + " voxels wrong (" + s.message + ")");
         o.boundingBox[5] = 150;   // beyond the second file
         s = piw::convert(o, callbacksFor(rec));
         check(s.code == piw::Code::InvalidArgument, "bounding box outside one input: InvalidArgument (" + s.message + ")");

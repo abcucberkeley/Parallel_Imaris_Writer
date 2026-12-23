@@ -313,6 +313,21 @@ static Status storeMono(const Manifest& m,const std::string& wd,int r,int c,int 
 }
 #endif
 
+// The region [lo, hi) of a Zarr as T, malloc'd. Its own shape and sample size are checked: a read past the end of
+// a Zarr that is smaller than the manifest's image (another size, or replaced since) gives zeros, not an error.
+static Status readZarrRegion(const std::string& path,size_t elem,const bpSize lo[3],const bpSize hi[3],void** out){
+    std::string why;
+    try{
+        zarr Z(path);
+        if(Z.get_ndims()!=3||Z.get_shape(0)<hi[0]||Z.get_shape(1)<hi[1]||Z.get_shape(2)<hi[2]||Z.dtypeBytes()!=elem)
+            return Status::fail("cannot read "+path+": it does not have the size and sample type of the plan's images");
+        *out=parallelReadZarrWriteWrapper(Z,true,{lo[0],lo[1],lo[2]},{hi[0],hi[1],hi[2]});
+    }
+    catch(const std::string& e){ why=": "+e; }
+    catch(const std::exception& e){ why=std::string(": ")+e.what(); }
+    return *out?Status():Status::fail("cannot read "+path+why);
+}
+
 // One tile: its level-r voxels (level 0 from the zarr, at the manifest's origin; coarser levels downsampled from the
 // finer level's region under it), zero past the level's size, encoded, stored. line: its timing line (empty for an
 // empty tile).
@@ -330,8 +345,9 @@ template<class T> static Status workTileT(const Manifest& m,const std::string& w
     Vox<T> tile(NULL,free); double tDown=0; bool readDirect=false;
     if(r==0){
         const bpSize ex=std::min(to[0]+td[0],m.X),ey=std::min(to[1]+td[1],m.Y),ez=std::min(to[2]+td[2],m.Z), rx=ex-to[0],ry=ey-to[1],rz=ez-to[2];
-        Vox<T> reg((T*)readZarrParallelHelper(zarrAt(m,c,t).c_str(),m.org[0]+to[0],m.org[1]+to[1],m.org[2]+to[2],m.org[0]+ex,m.org[1]+ey,m.org[2]+ez,0),free);
-        if(!reg) return Status::fail("cannot read "+zarrAt(m,c,t));
+        const bpSize lo[3]={m.org[0]+to[0],m.org[1]+to[1],m.org[2]+to[2]}, hi[3]={m.org[0]+ex,m.org[1]+ey,m.org[2]+ez}; void* got=NULL;
+        const Status rs=readZarrRegion(zarrAt(m,c,t),sizeof(T),lo,hi,&got); if(!rs.ok()) return rs;
+        Vox<T> reg((T*)got,free);
         if(rx==td[0]&&ry==td[1]&&rz==td[2]) tile=std::move(reg);   // the whole tile is inside the image
         else { tile=newVox<T>(nv); if(!tile) return Status::fail("out of memory");
             for(bpSize z=0;z<rz;z++) for(bpSize y=0;y<ry;y++) memcpy(tile.get()+(size_t)(y*td[0]+z*td[0]*td[1]),reg.get()+(size_t)(y*rx+z*rx*ry),(size_t)rx*sizeof(T)); }
@@ -829,6 +845,12 @@ static int doSetup(int argc,char** argv){
         std::string tk=ztype; if(!tk.empty()&&(tk[0]=='<'||tk[0]=='>'||tk[0]=='|')) tk.erase(0,1);
         m.dtype=tk=="u1"?"uint8":tk=="u2"?"uint16":tk=="u4"?"uint32":tk=="f4"?"float32":"";
         if(m.dtype.empty()) return fail(zarrAt(m,0,0)+" has samples of type '"+ztype+"'; only uint8, uint16, uint32 and float32 data are supported");
+    }
+    for(const std::string& f:m.zarrs){   // every other Zarr is like the first
+        try{ zarr Z(f); if(Z.get_ndims()!=3||Z.get_shape(0)!=m.X||Z.get_shape(1)!=m.Y||Z.get_shape(2)!=m.Z||Z.get_dtype()!=ztype)
+                return fail(f+" does not have the size and sample type of "+zarrAt(m,0,0)+"; every input must have the same"); }
+        catch(const std::string& e){ return fail("cannot open "+f+": "+e); }
+        catch(const std::exception& e){ return fail("cannot open "+f+": "+e.what()); }
     }
     m.vox[0]=m.vox[1]=m.vox[2]=0.108f;   // the single-node converter's default
     if(voxArg&&(sscanf(voxArg,"%g,%g,%g",&m.vox[0],&m.vox[1],&m.vox[2])!=3||!(m.vox[0]>0&&m.vox[1]>0&&m.vox[2]>0&&std::isfinite(m.vox[0])&&std::isfinite(m.vox[1])&&std::isfinite(m.vox[2]))))
