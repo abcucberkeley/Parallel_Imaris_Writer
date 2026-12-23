@@ -43,7 +43,8 @@ inline void forBlockRows(uint64_t nRows, uint64_t blockBytes, const F& fn){
     };
     std::vector<std::thread> threads;
     threads.reserve(nThreads - 1);
-    for(int i = 0; i < nThreads - 1; ++i) threads.emplace_back(worker);
+    try{ for(int i = 0; i < nThreads - 1; ++i) threads.emplace_back(worker); }
+    catch(...){}   // fewer threads, down to the caller's alone
     worker();
     for(auto& t : threads) t.join();
 }

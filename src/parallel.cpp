@@ -20,6 +20,7 @@
 #include <cerrno>
 #include <chrono>
 #include <ctime>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -124,7 +125,15 @@ static bool blockIn(bpSize cx,bpSize cy,bpSize cz,const bpSize cb0[3],const bpSi
     return cx>=cb0[0]&&cx<cb1[0]&&cy>=cb0[1]&&cy<cb1[1]&&cz>=cb0[2]&&cz<cb1[2]; }
 static void firstError(std::atomic<bool>& failed,std::string& err,const std::string& msg){
     #pragma omp critical(piw_err)
-    { if(!failed.load()){ err=msg; failed=true; } }
+    { if(!failed.load()){ try{ err=msg; }catch(...){ err="out of memory"; } failed=true; } }   // short enough to need none
+}
+// The same for the exception being handled: none may leave a parallel region.
+static void firstException(std::atomic<bool>& failed,std::string& err) noexcept{
+    std::string msg;
+    try{ throw; }
+    catch(const std::exception& e){ try{ msg=e.what(); }catch(...){ msg="out of memory"; } }
+    catch(...){ msg="unknown error"; }
+    firstError(failed,err,msg);
 }
 
 // packs store: every chunk of level fr under the region [fo, fo+fn), from the finer tiles' packs, decoded and
@@ -136,6 +145,7 @@ static Status assembleFromPacks(const Manifest& m,const std::string& cd,int fr,i
     #pragma omp parallel for schedule(dynamic)
     for(long i=0;i<(long)tiles.size();i++){
         if(failed.load()) continue;
+        try{
         std::vector<uint8_t> sh(raw); const std::string pp=packName(cd,fr,c,t,tiles[(size_t)i]);
         Status s=forEachPackedChunk(pp,[&](bpSize cz,bpSize cy,bpSize cx,const uint8_t* by,size_t sz)->Status{
             if(!blockIn(cx,cy,cz,cb0,cb1)) return Status();
@@ -143,6 +153,7 @@ static Status assembleFromPacks(const Manifest& m,const std::string& cd,int fr,i
             put(sh.data(),cx,cy,cz); return Status();
         },&F,tiles[(size_t)i]);
         if(!s.ok()) firstError(failed,err,s.message);
+        }catch(...){ firstException(failed,err); }
     }
     if(failed) return Status::fail("level "+std::to_string(fr+1)+" needs level "+std::to_string(fr)+"'s packs (run its workers first): "+err);
     return Status();
@@ -213,11 +224,13 @@ static Status assembleFromMono(const Manifest& m,const std::string& wd,int fr,in
     std::atomic<bool> failed(false); std::string err;
     #pragma omp parallel
     {
-        void* buf=NULL; std::vector<uint8_t> sh(raw);
+        void* buf=NULL; std::vector<uint8_t> sh;
+        try{ sh.resize(raw); }catch(...){ firstException(failed,err); }   // every thread must still reach the loop
         if(posix_memalign(&buf,4096,maxRun)){ buf=NULL; firstError(failed,err,"out of memory"); }
         #pragma omp for schedule(dynamic)
         for(long k=0;k<(long)runs.size();k++){
             if(failed.load()) continue;
+            try{
             const Run& r=runs[(size_t)k]; const size_t n=(size_t)(r.end-r.off); std::string why;
             int re=rd.readAt(buf,n,r.off);
             if(re==EIO){ MonoReader again; Status o=again.open(path); if(!o.ok()) why=o.message; else re=again.readAt(buf,n,r.off); }
@@ -227,6 +240,7 @@ static Status assembleFromMono(const Manifest& m,const std::string& wd,int fr,in
                 if(!d.ok()) why=path+": level "+std::to_string(fr)+" chunk ("+std::to_string(q.cx)+","+std::to_string(q.cy)+","+std::to_string(q.cz)+") at "+std::to_string(q.off)+": "+d.message;
                 else put(sh.data(),q.cx,q.cy,q.cz); }
             if(!why.empty()) firstError(failed,err,why);
+            }catch(...){ firstException(failed,err); }
         }
         free(buf);
     }
@@ -242,12 +256,15 @@ template<class T> static Status encodeTile(const T* tile,const bpSize td[3],cons
     const bpSize b0=L.block[0],b1=L.block[1],b2=L.block[2]; const size_t nb=(size_t)(b0*b1*b2);
     const bpSize nbx=cb1[0]-cb0[0],nby=cb1[1]-cb0[1]; const long long n=(long long)(nbx*nby*(cb1[2]-cb0[2]));
     o.comp.assign((size_t)n,std::vector<uint8_t>()); o.hist.assign(65536,0); o.bytes=0;
-    std::atomic<bool> bad(false);
+    std::atomic<bool> bad(false), failed(false); std::string err;
     #pragma omp parallel
     {
-        std::vector<uint64_t> h(65536,0); std::vector<uint8_t> sh(sizeof(T)*nb); uint8_t* lo=sh.data(); uint8_t* hi=sh.data()+(sizeof(T)==2?nb:0);
+        std::vector<uint64_t> h; std::vector<uint8_t> sh;
+        try{ h.assign(65536,0); sh.resize(sizeof(T)*nb); }catch(...){ firstException(failed,err); }   // every thread must still reach the loop
+        uint8_t* lo=sh.data(); uint8_t* hi=sh.data()+(sizeof(T)==2?nb:0);
         #pragma omp for schedule(dynamic)
         for(long long k=0;k<n;k++){
+            if(failed.load()) continue;
             const bpSize ix=(bpSize)k%nbx, iy=((bpSize)k/nbx)%nby, iz=(bpSize)k/(nbx*nby), by=cb0[1]+iy, bz=cb0[2]+iz;
             const size_t xv=(size_t)std::min(b0,L.size[0]-(cb0[0]+ix)*b0);
             for(bpSize z=0;z<b2;z++) for(bpSize y=0;y<b1;y++){
@@ -257,11 +274,12 @@ template<class T> static Status encodeTile(const T* tile,const bpSize td[3],cons
                 else for(size_t x=0;x<b0;x++){ const unsigned v=src[x]; lo[j0+x]=(uint8_t)v; hi[j0+x]=(uint8_t)(v>>8); }
                 if(by*b1+y<L.size[1]&&bz*b2+z<L.size[2]) for(size_t x=0;x<xv;x++) h[src[x]]++;
             }
-            if(!encodeChunkShuffled(sh.data(),sizeof(T)*nb,o.comp[(size_t)k])) bad=true;
+            try{ if(!encodeChunkShuffled(sh.data(),sizeof(T)*nb,o.comp[(size_t)k])) bad=true; }catch(...){ firstException(failed,err); }
         }
         #pragma omp critical(piw_hist)
-        for(size_t i=0;i<65536;i++) o.hist[i]+=h[i];
+        for(size_t i=0;i<h.size();i++) o.hist[i]+=h[i];
     }
+    if(failed) return Status::fail(err);
     if(bad) return Status::fail("LZ4 could not compress a chunk");
     for(const std::vector<uint8_t>& v:o.comp) o.bytes+=v.size();
     return Status();
@@ -271,6 +289,7 @@ template<class T> static Status encodeTile(const T* tile,const bpSize td[3],cons
 static Status storePack(const std::string& cd,int r,int c,int t,long ti,const bpSize cb0[3],const bpSize cb1[3],const TileChunks& o){
     const std::string pp=packName(cd,r,c,t,ti), ptmp=pp+".tmp"; piw::detail::LostWrites::dropOld(ptmp); FILE* pf=fopen(ptmp.c_str(),"wb");
     if(!pf) return Status::fail("cannot create "+ptmp+": "+strerror(errno));
+    struct Pack { FILE* f; const std::string& tmp; ~Pack(){ if(f){ fclose(f); removeFileQuiet(tmp); } } } pack={pf,ptmp};   // when something below throws
     std::vector<uint64_t> pidx; bool wok=true; size_t k=0;
     for(bpSize bz=cb0[2];bz<cb1[2];bz++)for(bpSize by=cb0[1];by<cb1[1];by++)for(bpSize bx=cb0[0];bx<cb1[0];bx++,k++){
         const std::vector<uint8_t>& v=o.comp[k];
@@ -278,7 +297,7 @@ static Status storePack(const std::string& cd,int r,int c,int t,long ti,const bp
     uint64_t N=pidx.size()/4;
     if(wok&&N) wok=fwrite(pidx.data(),8,pidx.size(),pf)==pidx.size();
     if(wok) wok=fwrite(&N,8,1,pf)==1;
-    int e=errno; wok=(fclose(pf)==0)&&wok;
+    int e=errno; pack.f=NULL; wok=(fclose(pf)==0)&&wok;
     if(wok){ e=piw::detail::LostWrites::in(ptmp); wok=e==0; }
     if(!wok){ removeFileQuiet(ptmp); return Status::fail("cannot write "+ptmp+": "+strerror(e?e:errno)); }
     Status s=writeFileAtomic(histName(cd,r,c,t,ti),o.hist.data(),o.hist.size()*sizeof(uint64_t));
@@ -467,17 +486,18 @@ static Status writeOneDataset(hid_t out,const Manifest& m,const std::string& cd,
     const Lev& L=m.lev[r];
     std::string dp="DataSet/ResolutionLevel "+std::to_string(r)+"/TimePoint "+std::to_string(tOut)+"/Channel "+std::to_string(cOut);
     std::vector<uint64_t> bins; Status s=sumPartialHists(m,cd,r,cSrc,tSrc,bins); if(!s.ok()) return s;
-    hid_t g=H5Gcreate2(out,dp.c_str(),lcpl,H5P_DEFAULT,H5P_DEFAULT); if(g<0) return Status::fail("cannot create "+dp+" (HDF5 error above)");
+    H5Handle g(H5Gcreate2(out,dp.c_str(),lcpl,H5P_DEFAULT,H5P_DEFAULT),H5Gclose); if(g<0) return Status::fail("cannot create "+dp+" (HDF5 error above)");
     bool ok=setStrAttr(g,"ImageSizeX",std::to_string(L.size[0])); ok&=setStrAttr(g,"ImageSizeY",std::to_string(L.size[1])); ok&=setStrAttr(g,"ImageSizeZ",std::to_string(L.size[2]));
     ok&=writeHistogramFromBins(g,bins);
     hsize_t fd[3]={L.block[2]*L.nch[2],L.block[1]*L.nch[1],L.block[0]*L.nch[0]}, chk[3]={L.block[2],L.block[1],L.block[0]};
-    hid_t dcpl=H5Pcreate(H5P_DATASET_CREATE); ok&=H5Pset_chunk(dcpl,3,chk)>=0; if(m.elem==2||m.elem==4) ok&=H5Pset_shuffle(dcpl)>=0; ok&=setLZ4(dcpl);
-    hid_t sp=H5Screate_simple(3,fd,NULL); hid_t d=ok?H5Dcreate2(g,"Data",dtype,sp,H5P_DEFAULT,dcpl,H5P_DEFAULT):-1;
-    if(d<0){ H5Sclose(sp);H5Pclose(dcpl);H5Gclose(g); return Status::fail("cannot write "+dp+" (HDF5 error above)"); }
+    const H5Handle dcpl(H5Pcreate(H5P_DATASET_CREATE),H5Pclose); ok&=H5Pset_chunk(dcpl,3,chk)>=0; if(m.elem==2||m.elem==4) ok&=H5Pset_shuffle(dcpl)>=0; ok&=setLZ4(dcpl);
+    const H5Handle sp(H5Screate_simple(3,fd,NULL),H5Sclose); H5Handle d(ok?H5Dcreate2(g,"Data",dtype,sp,H5P_DEFAULT,dcpl,H5P_DEFAULT):-1,H5Dclose);
+    if(d<0) return Status::fail("cannot write "+dp+" (HDF5 error above)");
     long perCT=tilesPerCT(L); std::atomic<bool> failed(false); std::string err; uint64_t written=0;
     #pragma omp parallel for schedule(dynamic)
     for(long tile=0;tile<perCT;tile++){
         if(failed.load()) continue;
+        try{
         Status ts=forEachPackedChunk(packName(cd,r,cSrc,tSrc,tile),[&](bpSize cz,bpSize cy,bpSize cx,const uint8_t* by,size_t sz)->Status{
             if(failed.load()) return Status::fail("stopped");          // another tile failed
             hsize_t off[3]={cz*L.block[2],cy*L.block[1],cx*L.block[0]}; herr_t rc;
@@ -485,14 +505,12 @@ static Status writeOneDataset(hid_t out,const Manifest& m,const std::string& cd,
             { rc=H5Dwrite_chunk(d,H5P_DEFAULT,0,off,sz,(void*)by); if(rc>=0) written++; }
             return rc<0?Status::fail("H5Dwrite_chunk failed in "+dp+" (HDF5 error above)"):Status();
         },&L,tile);
-        if(!ts.ok()){
-            #pragma omp critical(piw_err)
-            { if(!failed.load()){ err=ts.message; failed=true; } }
-        }
+        if(!ts.ok()) firstError(failed,err,ts.message);
+        }catch(...){ firstException(failed,err); }
     }
     uint64_t want=(uint64_t)L.nch[0]*L.nch[1]*L.nch[2];
     if(!failed&&written!=want) err=dp+": wrote "+std::to_string(written)+" of "+std::to_string(want)+" chunks";
-    ok=H5Dclose(d)>=0&&ok; H5Sclose(sp);H5Pclose(dcpl); ok=H5Gclose(g)>=0&&ok;
+    ok=d.close()&&ok; ok=g.close()&&ok;
     if(!err.empty()) return Status::fail(err);
     return ok?Status():Status::fail("cannot write "+dp+" (HDF5 error above)");
 }
@@ -510,15 +528,14 @@ static Status writePackThumbnail(hid_t out,const Manifest& m,const std::string& 
         #pragma omp parallel for schedule(dynamic)
         for(long tile=0;tile<perCT;tile++){
             if(failed.load()) continue;
+            try{
             std::vector<uint8_t> vox;
             Status ts=forEachPackedChunk(packName(cd,r,srcCh[oc],tSrc,tile),[&](bpSize cz,bpSize cy,bpSize cx,const uint8_t* by,size_t sz)->Status{
                 Status ds=decodeChunk(by,sz,vox,rawBytes); if(!ds.ok()) return ds;
                 chunkToVolume((const uint16_t*)vox.data(),L.block.data(),cx,cy,cz,L.size.data(),vol[oc].data()); return Status();
             },&L,tile);
-            if(!ts.ok()){
-                #pragma omp critical(piw_err)
-                { if(!failed.load()){ err=ts.message; failed=true; } }
-            }
+            if(!ts.ok()) firstError(failed,err,ts.message);
+            }catch(...){ firstException(failed,err); }
         }
         if(failed) return Status::fail("thumbnail: "+err);
     }
@@ -539,14 +556,16 @@ static int finishOutput(hid_t out,const std::string& outPath,Status s){ s=closeO
 static Status combinePacks(const Manifest& m,const std::string& wd,const std::string& outPath){
     std::string cd=wd+"/chunks"; int nT=m.nT, nC=m.nC, nR=(int)m.lev.size();
     hid_t out=imsCreate(outPath); if(out<0) return Status::fail("cannot create "+outPath+" (HDF5 error above)");
-    hid_t lcpl=H5Pcreate(H5P_LINK_CREATE); H5Pset_create_intermediate_group(lcpl,1);
+    Status s;
+    try{   // an exception too must close the file and remove it
+    const H5Handle lcpl(H5Pcreate(H5P_LINK_CREATE),H5Pclose); H5Pset_create_intermediate_group(lcpl,1);
     std::vector<ChannelDisplay> display;
-    Status s=writeImsMeta(out,m,cd,lcpl,iota0(nC),iota0(nT),&display);
-    hid_t dtype=imsDtype(m.elem);
+    s=writeImsMeta(out,m,cd,lcpl,iota0(nC),iota0(nT),&display);
+    const H5Handle dtype(imsDtype(m.elem),H5Tclose);
     // parallel-read each (r,t,c)'s tile .pack files across threads; single writer does H5Dwrite_chunk
     for(int r=0;r<nR&&s.ok();r++) for(int t=0;t<nT&&s.ok();t++) for(int c=0;c<nC&&s.ok();c++) s=writeOneDataset(out,m,cd,lcpl,dtype,r,t,c,t,c);
     if(s.ok()) s=writePackThumbnail(out,m,cd,iota0(nC),0,display);
-    H5Tclose(dtype); H5Pclose(lcpl);
+    }catch(...){ std::atomic<bool> failed(false); std::string err; firstException(failed,err); s.failed=true; s.message.swap(err); }
     return closeOutput(out,outPath,s);
 }
 static int doCombine(const Manifest& m,const std::string& wd,const std::string& outPath){

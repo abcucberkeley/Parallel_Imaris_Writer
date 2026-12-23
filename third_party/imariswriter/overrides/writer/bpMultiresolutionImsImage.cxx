@@ -51,6 +51,14 @@ public:
     mCondition.notify_all();
   }
 
+  // For the destructor: as SetError, but without a text, for which there may be no memory (nothing reads it).
+  void Stop() noexcept
+  {
+    std::lock_guard<std::mutex> vLock(mMutex);
+    mFailed = true;
+    mCondition.notify_all();
+  }
+
   bool HasFailed() const
   {
     return mFailed;
@@ -199,7 +207,7 @@ bpMultiresolutionImsImage<TDataType>::~bpMultiresolutionImsImage()
   // running in the compute, compression, histogram and writer threads: keep them from starting new work and
   // wait until all have finished, before the members (and the threads) are destroyed. After Finish there is
   // nothing to wait for.
-  mPipeline->SetError("The conversion was stopped before it finished");
+  mPipeline->Stop();
   mComputeThread->WaitAll();
   mPipeline->WaitPending(false);
   mComputeThread->WaitAll();

@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <memory>
 #include <random>
 #ifndef _WIN32
 #include <fcntl.h>
@@ -150,6 +152,7 @@ bool nodeLocalLocks(const std::string& dir,std::string& why){
     if(!realpath(dir.c_str(),rp)) return false;
     FILE* f=fopen("/proc/self/mounts","r");
     if(!f) return false;
+    const std::unique_ptr<FILE,int(*)(FILE*)> close(f,fclose);
     std::string best,bestType,bestOpts; char line[8192];
     while(fgets(line,sizeof line,f)){
         char src[4096],mnt[4096],type[256],opts[4096];
@@ -158,7 +161,6 @@ bool nodeLocalLocks(const std::string& dir,std::string& why){
         bool under=m=="/"||(strncmp(rp,m.c_str(),n)==0&&(rp[n]=='/'||rp[n]==0));
         if(under&&n>=best.size()){ best=m; bestType=type; bestOpts=opts; }
     }
-    fclose(f);
     if(bestType.compare(0,3,"nfs")!=0) return false;
     std::string o=","+bestOpts+",";
     const char* local[]={",nolock,",",local_lock=posix,",",local_lock=all,"};
@@ -352,6 +354,8 @@ bool MonoClaims::appendLink(const std::string& owner,uint64_t size,uint64_t nonc
     const std::string who=seal?std::string(SEAL_OWNER):owner;
     std::string tmp; int fd=-1;
     auto drop=[&](){ if(fd>=0){ close(fd); unlink(tmp.c_str()); fd=-1; } };
+    struct AtExit { const decltype(drop)& fn; ~AtExit(){ fn(); } } atExit={drop};   // also when something below throws
+    (void)atExit;
     uint64_t n=findTail(tailHint_);
     MonoClaim prev; bool havePrev=false;
     if(n>0){ if(!record(n-1,prev,err)) return false; havePrev=true; }
@@ -452,10 +456,14 @@ bool MonoClaims::list(std::vector<MonoClaim>& out,bool* sealed,std::string* err)
         uint64_t t=findTail(tailHint_); tailHint_=t;
         out.resize((size_t)t);
         // Thousands of small files: read them from a few threads (latency-bound on network filesystems).
-        unsigned nt=t>256?16u:1u; std::vector<std::string> errs(nt); std::vector<std::thread> th;
-        for(unsigned w=0;w<nt;w++) th.push_back(std::thread([&,w](){
-            for(uint64_t i=w;i<t&&errs[w].empty();i+=nt) record(i,out[(size_t)i],&errs[w]); }));
+        unsigned nt=t>256?16u:1u; std::vector<std::string> errs(nt); std::vector<std::exception_ptr> thrown(nt); std::vector<std::thread> th;
+        auto part=[&](unsigned w){
+            try{ for(uint64_t i=w;i<t&&errs[w].empty();i+=nt) record(i,out[(size_t)i],&errs[w]); }
+            catch(...){ thrown[w]=std::current_exception(); } };
+        th.reserve(nt);   // a push_back that throws would destroy a running thread, which ends the program
+        for(unsigned w=0;w<nt;w++){ try{ th.push_back(std::thread(part,w)); }catch(...){ part(w); } }   // no thread: read here
         for(std::thread& x:th) x.join();
+        for(const std::exception_ptr& x:thrown) if(x) std::rethrow_exception(x);
         for(const std::string& e:errs) if(!e.empty()) return bad(err,e);
     } else {
         if(!lockJournal(false,err)) return false;
@@ -498,6 +506,8 @@ bool MonoBlobWriter::open(const std::string& path,uint64_t offset,uint64_t capac
     if(offset<MONO_RAW_BEGIN||offset%MONO_ALIGN||capacity%MONO_ALIGN||segBytes==0||segBytes%MONO_ALIGN)
         return bad(err,"blob writer: offset, capacity and piece size must be multiples of 4096 inside the raw region");
     threads=std::max(1,std::min(threads,64));
+    // the memory for the lists first: nothing below throws while a file, a buffer or a thread is not yet the object's
+    all_.reserve((size_t)threads+1); free_.reserve((size_t)threads+1); threads_.reserve((size_t)threads);
     int fd=-1; bool direct=false;
 #ifdef O_DIRECT
     fd=openShared(path,O_WRONLY|O_CREAT|O_DIRECT);
@@ -529,8 +539,10 @@ bool MonoBlobWriter::open(const std::string& path,uint64_t offset,uint64_t capac
     }
     fd_=fd; direct_=direct; off_=offset; cap_=capacity; bytes_=0; seg_=segBytes; stop_=false; busy_=0; err_.clear();
     cur_.buf=free_.back(); free_.pop_back(); cur_.len=0; cur_.off=offset;
-    for(int i=0;i<threads;i++) threads_.push_back(std::thread(&MonoBlobWriter::worker,this));
-    open_=true; return true;
+    open_=true;   // from here on the destructor ends the threads
+    try{ for(int i=0;i<threads;i++) threads_.push_back(std::thread(&MonoBlobWriter::worker,this)); }
+    catch(...){ if(threads_.empty()) throw; }   // fewer threads write
+    return true;
 }
 
 void MonoBlobWriter::worker(){
@@ -545,12 +557,15 @@ void MonoBlobWriter::worker(){
         while(!skip&&put<s.len){
             ssize_t k=pwrite(fd_,s.buf+put,s.len-put,(off_t)(s.off+put));
             if(k<0&&errno==EINTR) continue;
-            if(k<=0){ e="write of "+u64s(s.len)+" bytes at "+u64s(s.off)+" failed: "+strerror(k<0?errno:EIO); break; }
+            if(k<=0){ const int we=k<0?errno:EIO;
+                try{ e="write of "+u64s(s.len)+" bytes at "+u64s(s.off)+" failed: "+strerror(we); }
+                catch(...){ e="write failed"; }   // short enough to need no memory
+                break; }
             put+=(size_t)k;
         }
         lk.lock();
         busy_--;
-        if(!e.empty()&&err_.empty()) err_=e;
+        if(!e.empty()&&err_.empty()) err_.swap(e);
         free_.push_back(s.buf);
         cv_.notify_all();
     }
@@ -599,8 +614,8 @@ bool MonoBlobWriter::finish(std::string* err){
     shutdown();
     if(e.empty()){ std::lock_guard<std::mutex> g(mu_); e=err_; }
     if(e.empty()&&syncFd(fd_)<0) e="sync failed: "+std::string(strerror(errno));
-    if(close(fd_)<0&&e.empty()) e="close failed: "+std::string(strerror(errno));
-    fd_=-1; open_=false;
+    const int fd=fd_; fd_=-1; open_=false;
+    if(close(fd)<0&&e.empty()) e="close failed: "+std::string(strerror(errno));
     return e.empty()?true:bad(err,e);
 }
 #endif

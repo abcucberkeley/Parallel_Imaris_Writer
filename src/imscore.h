@@ -27,9 +27,13 @@
 #include <cstring>
 #include <string>
 #include <sstream>
+#include <stdexcept>
+#include <streambuf>
 #include <iomanip>
 #include <functional>
 #include <map>
+#include <memory>
+#include <utility>
 #include <sys/stat.h>
 #include "piwfile.h"
 #ifdef _WIN32
@@ -218,6 +222,7 @@ template<class T> inline void boxDown(const T* in,const bpSize di[3],const bpSiz
 }
 
 // ===================== files (portable: 64-bit offsets, atomic replace, mkdir -p) =====================
+typedef std::unique_ptr<FILE,int(*)(FILE*)> FileCloser;   // closes a file on every way out, an exception included
 inline int fseek64(FILE* f,int64_t o,int w){
 #ifdef _WIN32
     return _fseeki64(f,o,w);
@@ -294,13 +299,42 @@ inline Status writeFileAtomic(const std::string& p,const void* d,size_t n){
 }
 inline bool readFileBytes(const std::string& p,std::vector<uint8_t>& b){
     b.clear(); FILE* f=fopen(p.c_str(),"rb"); if(!f) return false;
+    const FileCloser close(f,fclose);
     int64_t n=-1; if(fseek64(f,0,SEEK_END)==0) n=ftell64(f);
     bool ok=n>=0&&fseek64(f,0,SEEK_SET)==0;
     if(ok&&n>0){ b.resize((size_t)n); ok=fread(b.data(),1,(size_t)n,f)==(size_t)n; }
-    fclose(f); if(!ok) b.clear(); return ok;
+    if(!ok) b.clear();
+    return ok;
 }
 
 // ===================== manifest (JSON) =====================
+// nlohmann's destructor moves the values of an array or an object to a vector of its own first; it is noexcept, so
+// without the memory for that vector it ends the process. JsonGuard, declared after a value, empties it from the inside
+// out before that destructor runs, which takes no memory. (Not for a value a function returns: that one is moved or
+// built in place. A value put into another one is moved there, which leaves an empty one.)
+template<class Json> inline void emptyJson(Json& j,int depth=0) noexcept{
+    if(depth>100) return;   // no file of ours: left to nlohmann's destructor, which does not recurse
+    if(j.is_array()){ auto& v=j.template get_ref<typename Json::array_t&>(); for(auto& x:v) emptyJson(x,depth+1); v.clear(); }
+    else if(j.is_object()){ auto& v=j.template get_ref<typename Json::object_t&>(); for(auto& x:v) emptyJson(x.second,depth+1); v.clear(); }
+}
+template<class Json> class JsonGuard {
+public:
+    explicit JsonGuard(Json& j):mJson(j){}
+    ~JsonGuard(){ emptyJson(mJson); }
+private:
+    JsonGuard(const JsonGuard&); JsonGuard& operator=(const JsonGuard&);
+    Json& mJson;
+};
+// Parses b into j, which the caller guards: json::parse has a value of its own, which an exception halfway destroys.
+inline void parseJson(const std::vector<uint8_t>& b,nlohmann::json& j){
+    struct Bytes: std::streambuf { explicit Bytes(const std::vector<uint8_t>& v){ char* p=const_cast<char*>(reinterpret_cast<const char*>(v.data())); setg(p,p,p+v.size()); } } bytes(b);
+    std::istream in(&bytes); in>>j;
+    if((in>>std::ws).peek()!=std::char_traits<char>::eof()) throw std::runtime_error("text after the end of the JSON value");
+}
+// An object with room for its fields (more than any here has): ordered_json keeps them in a vector, which copies them
+// when it grows and destroys the old ones, with that destructor.
+inline nlohmann::ordered_json jsonObject(){
+    nlohmann::ordered_json j=nlohmann::ordered_json::object(); j.get_ref<nlohmann::ordered_json::object_t&>().reserve(32); return j; }
 struct Lev { Vec3 size, block, nch, tb, nt; };   // tb = tile size in blocks; nt = tile grid
 // meta = the metadata setup resolved (imsmeta::resolveMetadata of the zarrs and setup's options).
 // store: where the tile workers put their chunks: "mono" = straight into the single file (sidecars in chunks/,
@@ -339,12 +373,14 @@ inline std::vector<Lev> makeLevels(bpSize X,bpSize Y,bpSize Z,bpSize elem,const 
 // time stamps); setup and monoinit resolve it once, so every step and every rerun writes the same.
 inline nlohmann::ordered_json metadataJson(const imsmeta::Metadata& md){
     using nlohmann::ordered_json;
-    ordered_json j, names=ordered_json::array(), colors=ordered_json::array(), em=ordered_json::array(), ex=ordered_json::array(), times=ordered_json::array();
+    ordered_json j=jsonObject(), names=ordered_json::array(), colors=ordered_json::array(), em=ordered_json::array(), ex=ordered_json::array(), times=ordered_json::array();
+    const JsonGuard<ordered_json> g1(names), g2(colors), g3(em), g4(ex), g5(times);
     for(size_t c=0;c<md.names.size();c++){ const piw::Color& k=md.colors[c];
         names.push_back(md.names[c]); colors.push_back({floatExact(k.red),floatExact(k.green),floatExact(k.blue)});
         em.push_back(floatExact(md.emission[c])); ex.push_back(floatExact(md.excitation[c])); }
     for(int64_t t:md.times) times.push_back(imsmeta::timeString(t));
-    j["channelNames"]=names; j["channelColors"]=colors; j["emissionWavelengths"]=em; j["excitationWavelengths"]=ex; j["timePoints"]=times;
+    j["channelNames"]=std::move(names); j["channelColors"]=std::move(colors); j["emissionWavelengths"]=std::move(em);
+    j["excitationWavelengths"]=std::move(ex); j["timePoints"]=std::move(times);
     return j;
 }
 // metadataJson's object back, for nC channels and nT timepoints (throws nlohmann's exceptions on a malformed one)
@@ -362,10 +398,10 @@ inline Status readMetadataJson(const nlohmann::json& md,int nC,int nT,imsmeta::M
 }
 // The text of manifest.json; extra: more fields (a plan's), written first.
 inline std::string manifestText(const Manifest& m,const nlohmann::ordered_json* extra=NULL){
-    using nlohmann::ordered_json; ordered_json j;
+    using nlohmann::ordered_json; ordered_json j=jsonObject(); const JsonGuard<ordered_json> guard(j);
     if(extra) for(auto it=extra->begin();it!=extra->end();++it) j[it.key()]=it.value();
     long total=0; ordered_json jpl=ordered_json::array(); for(size_t r=0;r<m.lev.size();++r){ long n=jobsAtLevel(m,(int)r); jpl.push_back(n); total+=n; }
-    j["jobsTotal"]=total; j["jobsPerLevel"]=jpl;       // submit one array per level: worker <wd> <r> 0..jobsPerLevel[r]-1
+    j["jobsTotal"]=total; j["jobsPerLevel"]=std::move(jpl);       // submit one array per level: worker <wd> <r> 0..jobsPerLevel[r]-1
     j["channels"]=m.nC; j["timepoints"]=m.nT; j["levels"]=(int)m.lev.size();
     j["size"]={(unsigned long long)m.X,(unsigned long long)m.Y,(unsigned long long)m.Z}; j["elem"]=(unsigned long long)m.elem;
     j["voxel"]={voxClean(m.vox[0]),voxClean(m.vox[1]),voxClean(m.vox[2])};
@@ -373,17 +409,18 @@ inline std::string manifestText(const Manifest& m,const nlohmann::ordered_json* 
     j["store"]=m.store;
     if(m.dtype!="uint16") j["dataType"]=m.dtype;
     if(m.org[0]||m.org[1]||m.org[2]) j["origin"]={(unsigned long long)m.org[0],(unsigned long long)m.org[1],(unsigned long long)m.org[2]};
-    ordered_json lv=ordered_json::array();
-    for(const Lev& L:m.lev){ ordered_json e;
+    ordered_json lv=ordered_json::array(); const JsonGuard<ordered_json> guardLv(lv);
+    for(const Lev& L:m.lev){ ordered_json e=jsonObject(); const JsonGuard<ordered_json> guardE(e);
         e["size"]={(unsigned long long)L.size[0],(unsigned long long)L.size[1],(unsigned long long)L.size[2]};
         e["block"]={(unsigned long long)L.block[0],(unsigned long long)L.block[1],(unsigned long long)L.block[2]};
         e["nchunks"]={(unsigned long long)L.nch[0],(unsigned long long)L.nch[1],(unsigned long long)L.nch[2]};
         e["tileBlocks"]={(unsigned long long)L.tb[0],(unsigned long long)L.tb[1],(unsigned long long)L.tb[2]};
         e["ntiles"]={(unsigned long long)L.nt[0],(unsigned long long)L.nt[1],(unsigned long long)L.nt[2]};
-        lv.push_back(e); }
-    j["level"]=lv;
-    ordered_json zs=ordered_json::array(); for(int c=0;c<m.nC;c++){ ordered_json ch=ordered_json::array(); for(int t=0;t<m.nT;t++) ch.push_back(zarrAt(m,c,t)); zs.push_back(ch); }
-    j["zarrs"]=zs;
+        lv.push_back(std::move(e)); }
+    j["level"]=std::move(lv);
+    ordered_json zs=ordered_json::array(); const JsonGuard<ordered_json> guardZs(zs);
+    for(int c=0;c<m.nC;c++){ ordered_json ch=ordered_json::array(); const JsonGuard<ordered_json> guardCh(ch); for(int t=0;t<m.nT;t++) ch.push_back(zarrAt(m,c,t)); zs.push_back(std::move(ch)); }
+    j["zarrs"]=std::move(zs);
     j["metadata"]=metadataJson(m.meta);
     return j.dump(2)+"\n";
 }
@@ -395,7 +432,7 @@ inline Status readManifest(const std::string& wd,Manifest& m){
     m=Manifest(); std::string p=wd+"/manifest.json"; std::vector<uint8_t> b;
     if(!readFileBytes(p,b)) return Status::fail("cannot read "+p+" (run setup?)");
     try{
-        nlohmann::json j=nlohmann::json::parse(b.begin(),b.end());
+        nlohmann::json j; const JsonGuard<nlohmann::json> guard(j); parseJson(b,j);
         if(!j.contains("size")||!j.contains("level")||!j.contains("zarrs")) return Status::fail(p+" lacks size, level or zarrs");
         m.nC=j.value("channels",1); m.nT=j.value("timepoints",1); m.elem=j.value("elem",(bpSize)2);
         { auto&s=j["size"]; m.X=s[0].get<bpSize>(); m.Y=s[1].get<bpSize>(); m.Z=s[2].get<bpSize>(); }
@@ -453,7 +490,8 @@ inline Status readPackIndex(FILE* f,const std::string& path,std::vector<uint64_t
 }
 inline Status readPackIndex(const std::string& path,std::vector<uint64_t>& idx){
     FILE* f=fopen(path.c_str(),"rb"); if(!f){ idx.clear(); return Status::fail("missing pack "+path); }
-    Status s=readPackIndex(f,path,idx); fclose(f); return s;
+    const FileCloser close(f,fclose);
+    return readPackIndex(f,path,idx);
 }
 // The chunks coord(i, cx, cy, cz), i < N, must be exactly the blocks of tile `tile` of level L, each once.
 template<class CoordFn> inline Status checkTileChunks(uint64_t N,const CoordFn& coord,const Lev& L,long tile,const std::string& path){
@@ -477,6 +515,7 @@ typedef std::function<Status(bpSize cz,bpSize cy,bpSize cx,const uint8_t* bytes,
 // With tileLev, the pack must also hold exactly the chunks of tile `tile` of that level (checkPackTile).
 inline Status forEachPackedChunk(const std::string& path,const PackChunkFn& cb,const Lev* tileLev=NULL,long tile=0){
     FILE* f=fopen(path.c_str(),"rb"); if(!f) return Status::fail("missing pack "+path);
+    const FileCloser close(f,fclose);
     std::vector<uint64_t> idx; Status s=readPackIndex(f,path,idx);
     if(s.ok()&&tileLev) s=checkPackTile(idx,*tileLev,tile,path);
     if(s.ok()&&fseek64(f,0,SEEK_SET)!=0) s=Status::fail(path+": cannot seek");
@@ -484,7 +523,7 @@ inline Status forEachPackedChunk(const std::string& path,const PackChunkFn& cb,c
     for(uint64_t i=0;s.ok()&&i<idx.size()/4;i++){ uint64_t sz=idx[i*4+3]; buf.resize(sz);
         if(fread(buf.data(),1,sz,f)!=sz){ s=Status::fail(path+": short read"); break; }
         s=cb(idx[i*4],idx[i*4+1],idx[i*4+2],buf.data(),sz); }
-    fclose(f); return s;
+    return s;
 }
 // sum = the exact 65536-bin histogram of (r,c,t): the sum of its tiles' partial histograms (all must exist)
 inline Status sumPartialHists(const Manifest& m,const std::string& cd,int r,int c,int t,std::vector<uint64_t>& sum){
@@ -530,8 +569,9 @@ inline bool setStrAttr(hid_t o,const char* n,const std::string& v){
     return ok; }
 // an Imaris string attribute (1-D array of 1-byte strings, no NUL); "" if absent
 inline std::string readStrAttr(hid_t o,const char* n){ if(H5Aexists(o,n)<=0) return std::string();
-    hid_t a=H5Aopen(o,n,H5P_DEFAULT); if(a<0) return std::string(); hid_t t=H5Aget_type(a),s=H5Aget_space(a); hssize_t np=H5Sget_simple_extent_npoints(s);
-    std::vector<char> b((size_t)(np>0?np:1)+1,0); H5Aread(a,t,b.data()); H5Aclose(a);H5Tclose(t);H5Sclose(s); return std::string(b.data()); }
+    const H5Handle a(H5Aopen(o,n,H5P_DEFAULT),H5Aclose); if(a<0) return std::string();
+    const H5Handle t(H5Aget_type(a),H5Tclose),s(H5Aget_space(a),H5Sclose); hssize_t np=H5Sget_simple_extent_npoints(s);
+    std::vector<char> b((size_t)(np>0?np:1)+1,0); H5Aread(a,t,b.data()); return std::string(b.data()); }
 inline std::string fstr(float v,int p){ std::ostringstream o; o.setf(std::ios::fixed); o<<std::setprecision(p)<<v; return o.str(); }
 inline bool writeU64(hid_t g,const char* n,const std::vector<uint64_t>& v){
     hsize_t d=v.size(); hid_t sp=H5Screate_simple(1,&d,NULL); if(sp<0) return false;

@@ -315,15 +315,16 @@ void bpWriterHDF5::WriteHistogramImpl(const bpHistogram& aHistogram, const bpStr
   WriteAttribute("HistogramMin" + aSuffix, bpFloatToString(aHistogram.GetMin(), vDecimals), vChannelGroupId);
   WriteAttribute("HistogramMax" + aSuffix, bpFloatToString(aHistogram.GetMax(), vDecimals), vChannelGroupId);
 
-  hsize_t vFileDim[1] = { aHistogram.GetNumberOfBins() };
-  hid_t vFileSpaceId = H5Screate_simple(1, vFileDim, nullptr);
-  hid_t vHistogramId = H5Dcreate(vChannelGroupId, ("Histogram" + aSuffix).c_str(), H5T_NATIVE_UINT64, vFileSpaceId, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
-  H5Sclose(vFileSpaceId);
-
+  // before the dataset: it would stay open if there were no memory for this
   std::vector<bpUInt64> vBuffer(aHistogram.GetNumberOfBins());
   for (bpSize vBinIndex = 0; vBinIndex < aHistogram.GetNumberOfBins(); ++vBinIndex) {
     vBuffer[vBinIndex] = aHistogram.GetCount(vBinIndex);
   }
+
+  hsize_t vFileDim[1] = { aHistogram.GetNumberOfBins() };
+  hid_t vFileSpaceId = H5Screate_simple(1, vFileDim, nullptr);
+  hid_t vHistogramId = H5Dcreate(vChannelGroupId, ("Histogram" + aSuffix).c_str(), H5T_NATIVE_UINT64, vFileSpaceId, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+  H5Sclose(vFileSpaceId);
 
   if (H5Dwrite(vHistogramId, H5T_NATIVE_UINT64, H5S_ALL, H5S_ALL, H5P_DEFAULT, vBuffer.data()) < 0) {
     H5Dclose(vHistogramId);

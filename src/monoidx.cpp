@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cctype>
+#include <memory>
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -141,10 +142,10 @@ bool mono_idx_read(const std::string& path,MonoIdx& x,std::string* err){
 bool mono_read_file(const std::string& path,std::vector<uint8_t>& out,std::string* err){
     FILE* f=fopen(path.c_str(),"rb");
     if(!f) return bad(err,"cannot open "+path+": "+strerror(errno));
+    const std::unique_ptr<FILE,int(*)(FILE*)> close(f,fclose);
     out.clear(); uint8_t buf[1<<16]; size_t n; bool ok=true;
     while((n=fread(buf,1,sizeof buf,f))>0) out.insert(out.end(),buf,buf+n);
     if(ferror(f)) ok=false;
-    fclose(f);
     return ok?true:bad(err,"cannot read "+path);
 }
 
@@ -168,12 +169,12 @@ bool mono_write_atomic(const std::string& path,const void* data,size_t n,std::st
     piw::detail::dropOldErrors(fd);
     const char* p=(const char*)data; size_t put=0; bool ok=true;
     while(put<n){ ssize_t k=write(fd,p+put,n-put); if(k<0&&errno==EINTR) continue; if(k<=0){ ok=false; break; } put+=(size_t)k; }
-    std::string why=ok?std::string():strerror(errno);
-    if(ok&&fsync(fd)<0){ ok=false; why=strerror(errno); }
-    if(const int lost=ok?piw::detail::lostWrite(fd):0){ ok=false; why=strerror(lost); }
-    if(close(fd)<0&&ok){ ok=false; why=strerror(errno); }
-    if(ok&&rename(tmp.c_str(),path.c_str())<0){ ok=false; why=strerror(errno); }
-    if(!ok){ unlink(tmp.c_str()); return bad(err,"cannot write "+path+": "+why); }
+    int e=ok?0:errno;
+    if(ok&&fsync(fd)<0){ ok=false; e=errno; }
+    if(const int lost=ok?piw::detail::lostWrite(fd):0){ ok=false; e=lost; }
+    if(close(fd)<0&&ok){ ok=false; e=errno; }
+    if(ok&&rename(tmp.c_str(),path.c_str())<0){ ok=false; e=errno; }
+    if(!ok){ unlink(tmp.c_str()); return bad(err,"cannot write "+path+": "+strerror(e)); }
     return true;
 }
 #endif

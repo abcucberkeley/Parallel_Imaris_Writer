@@ -106,7 +106,7 @@ cluster steps) and `src/mono.h`: all `noexcept`, all return a `piw::Status` but 
 | `SLURM_MEM_PER_NODE`, `SLURM_MEM_PER_CPU`, `SLURM_CPUS_PER_TASK` | read by `task` to size its `/dev/shm` staging |
 | `PIW_BUILD_JOBS` | parallel jobs of `python/setup.py`'s CMake build (default: all CPUs it may use) |
 
-Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`buffered`, `direct`, `einval`), `PIW_ENGINETEST_LONG`, `PIW_VERIFY_READERS`, `PIW_VERIFY_QUEUE`, `PIW_VERIFY_STAGE`, `PIW_VERIFY_SEGMENT`, `PIW_VERIFY_READFAIL`, `PIW_FAILTEST_TIMEOUT`, `PIW_FAILTEST_SHIM`.
+Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`buffered`, `direct`, `einval`), `PIW_ENGINETEST_LONG`, `PIW_MEMORYTEST_LONG`, `PIW_VERIFY_READERS`, `PIW_VERIFY_QUEUE`, `PIW_VERIFY_STAGE`, `PIW_VERIFY_SEGMENT`, `PIW_VERIFY_READFAIL`, `PIW_FAILTEST_TIMEOUT`, `PIW_FAILTEST_SHIM`.
 
 ### Threads and memory
 
@@ -137,7 +137,7 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
 - Exit status: 0 done; 1 any error (one `ERROR:` line on stderr); 2 a subcommand's usage error (`usage:`,
   no `ERROR:`); 3 from `status`, `finish`, `monostatus`, `monofinish` while tasks are missing.
 - Python raises `TypeError` and `ValueError` (arguments, inputs), `FileNotFoundError`, `RuntimeError` (a failed
-  read or write), `OSError` (the final rename) and `KeyboardInterrupt` (Ctrl-C).
+  read or write, no memory left), `OSError` (the final rename) and `KeyboardInterrupt` (Ctrl-C).
 
 ## Work on it
 

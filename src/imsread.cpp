@@ -1095,6 +1095,7 @@ Status readLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepoint
     const uint64_t vFirst[3] = {aStart[0]/vChunk[0], aStart[1]/vChunk[1], aStart[2]/vChunk[2]};
     const uint64_t vLast[3] = {(aEnd[0] - 1)/vChunk[0], (aEnd[1] - 1)/vChunk[1], (aEnd[2] - 1)/vChunk[2]};
     std::string vError;
+    std::exception_ptr vThrown;   // the first exception of a decoding thread: none may leave the parallel region
     auto flush = [&](){
         const int vN = (int)vBatch.size();
         const int vUse = std::max(1, std::min(vThreads, vN));
@@ -1104,17 +1105,25 @@ Status readLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepoint
             #pragma omp for schedule(dynamic)
             for(int i = 0; i < vN; ++i){
                 Raw& vRaw = vBatch[i];
-                if(vRaw.stored && !decodeChunk(vPipeline, vRaw.mask, vRaw.bytes, vWork, vChunkBytes)){
-                    #pragma omp critical(piwReadError)
-                    { if(vError.empty()) vError = "a chunk of " + vPath + " at (x, y, z) " + std::to_string(vRaw.origin[0]) + "," +
-                                                  std::to_string(vRaw.origin[1]) + "," + std::to_string(vRaw.origin[2]) + " does not decode"; }
-                    continue;
+                try{
+                    if(vRaw.stored && !decodeChunk(vPipeline, vRaw.mask, vRaw.bytes, vWork, vChunkBytes)){
+                        std::string vText = "a chunk of " + vPath + " at (x, y, z) " + std::to_string(vRaw.origin[0]) + "," +
+                                            std::to_string(vRaw.origin[1]) + "," + std::to_string(vRaw.origin[2]) + " does not decode";
+                        #pragma omp critical(piwReadError)
+                        { if(vError.empty()) vError.swap(vText); }
+                        continue;
+                    }
+                    if(vRaw.stored && vSwap) swapBytes(vRaw.bytes, vBytes);
+                    scatterChunk(vBytes, vRaw.stored ? vRaw.bytes.data() : vMissing, vChunk, vRaw.origin, aStart, aEnd, aOut, aStride);
+                    std::vector<uint8_t>().swap(vRaw.bytes);
                 }
-                if(vRaw.stored && vSwap) swapBytes(vRaw.bytes, vBytes);
-                scatterChunk(vBytes, vRaw.stored ? vRaw.bytes.data() : vMissing, vChunk, vRaw.origin, aStart, aEnd, aOut, aStride);
-                std::vector<uint8_t>().swap(vRaw.bytes);
+                catch(...){
+                    #pragma omp critical(piwReadError)
+                    { if(!vThrown) vThrown = std::current_exception(); }
+                }
             }
         }
+        if(vThrown) std::rethrow_exception(vThrown);
         vBatch.clear();
         vBatchBytes = 0;
     };

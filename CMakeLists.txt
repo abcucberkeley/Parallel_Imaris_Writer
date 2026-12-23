@@ -849,6 +849,13 @@ if(PIW_BUILD_TESTS)
     target_include_directories(inputsTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
     set_tests_properties(inputs PROPERTIES TIMEOUT 600)
 
+    # A call that runs out of memory (one allocation after the other fails) returns an error, leaves nothing open and
+    # works when called again: readIms, writeVolumes and, not on Windows, the cluster steps. Links the core like apiEquivalence.
+    piw_add_test(memory tests/memorytest.cpp LIBS ${PIW_LINK_LIBRARIES})
+    target_sources(memoryTest PRIVATE $<TARGET_OBJECTS:piw_core>)
+    target_include_directories(memoryTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
+    set_tests_properties(memory PROPERTIES TIMEOUT 600)
+
     # imscompare: compares two .ims files chunk by chunk (--all: also the metadata),
     # --map (t,c) pairs between files, or checks one (--deep). A test and validation
     # tool (HDF5 + lz4 only): staged next to the test binaries, never released.

@@ -70,7 +70,7 @@ Status readMonoManifest(const std::string& wd,MonoManifest& m){
     if(!imscore::readFileBytes(p,b)) return Status(Code::NotFound,"cannot read "+p+" (run monoinit or setup first)");
     bool hasMeta=false;
     try{
-        nlohmann::json j=nlohmann::json::parse(b.begin(),b.end());
+        nlohmann::json j; const imscore::JsonGuard<nlohmann::json> guard(j); imscore::parseJson(b,j);
         m.nT=j.value("timepoints",0); m.nC=j.value("channels",0);
         if(!j.contains("voxel")||j["voxel"].size()!=3) return Status(Code::InvalidArgument,p+" has no voxel size");
         for(int a=0;a<3;a++) m.vox[a]=j["voxel"][a].get<float>();
@@ -107,11 +107,13 @@ struct FdGuard { int fd; explicit FdGuard(int f):fd(f){} ~FdGuard(){ if(fd>=0) c
 // message.
 template<class Fn> std::string runThreads(int n,Fn fn){
     std::mutex mu; std::string err;
-    auto body=[&](int w){ try{ fn(w); }catch(const std::exception& e){ std::lock_guard<std::mutex> g(mu); if(err.empty()) err=e.what(); } };
+    auto failed=[&](const char* what){   // the short text needs no memory
+        std::lock_guard<std::mutex> g(mu); if(err.empty()){ try{ err=what; }catch(...){ err="out of memory"; } } };
+    auto body=[&](int w){ try{ fn(w); }catch(const std::exception& e){ failed(e.what()); }catch(...){ failed("unknown error"); } };
     std::vector<std::thread> th;
     // reserved first: a push_back that throws would destroy a running thread, which ends the program
     try{ th.reserve((size_t)std::max(n,1)); for(int w=1;w<n;w++) th.push_back(std::thread(body,w)); }
-    catch(const std::exception& e){ std::lock_guard<std::mutex> g(mu); if(err.empty()) err=e.what(); }
+    catch(const std::exception& e){ failed(e.what()); }
     body(0);
     for(size_t i=0;i<th.size();i++) th[i].join();
     return err;
@@ -137,16 +139,16 @@ bool sameGeom(const MonoIdxLevel& a,const MonoIdxLevel& b){
 const char* dtypeName(unsigned d){ return d==MONO_U8?"uint8":d==MONO_U16?"uint16":d==MONO_U32?"uint32":d==MONO_F32?"float32":"unknown"; }
 unsigned dtypeCode(const std::string& n){ return n=="uint8"?MONO_U8:n=="uint16"?MONO_U16:n=="uint32"?MONO_U32:n=="float32"?MONO_F32:0; }
 std::string layoutText(const std::vector<MonoIdxLevel>& lv){
-    nlohmann::ordered_json j; j["dtype"]=dtypeName(lv[0].dtype); nlohmann::ordered_json a=nlohmann::ordered_json::array();
-    for(size_t r=0;r<lv.size();r++){ const MonoIdxLevel& l=lv[r]; nlohmann::ordered_json e;
+    nlohmann::ordered_json j=imscore::jsonObject(); const imscore::JsonGuard<nlohmann::ordered_json> guard(j); j["dtype"]=dtypeName(lv[0].dtype); nlohmann::ordered_json a=nlohmann::ordered_json::array(); const imscore::JsonGuard<nlohmann::ordered_json> guardA(a);
+    for(size_t r=0;r<lv.size();r++){ const MonoIdxLevel& l=lv[r]; nlohmann::ordered_json e=imscore::jsonObject(); const imscore::JsonGuard<nlohmann::ordered_json> guardE(e);
         e["size"]={(unsigned long long)l.size[0],(unsigned long long)l.size[1],(unsigned long long)l.size[2]};
-        e["chunk"]={l.chunk[0],l.chunk[1],l.chunk[2]}; e["grid"]={l.grid[0],l.grid[1],l.grid[2]}; a.push_back(e); }
-    j["levels"]=a; return j.dump(2)+"\n";
+        e["chunk"]={l.chunk[0],l.chunk[1],l.chunk[2]}; e["grid"]={l.grid[0],l.grid[1],l.grid[2]}; a.push_back(std::move(e)); }
+    j["levels"]=std::move(a); return j.dump(2)+"\n";
 }
 bool parseLayout(const std::vector<uint8_t>& b,std::vector<MonoIdxLevel>& lv,std::string* err){
     lv.clear();
     try{
-        nlohmann::json j=nlohmann::json::parse(b.begin(),b.end());
+        nlohmann::json j; const imscore::JsonGuard<nlohmann::json> guard(j); imscore::parseJson(b,j);
         const unsigned dt=dtypeCode(j.value("dtype",std::string()));
         if(dt!=MONO_U8&&dt!=MONO_U16&&dt!=MONO_F32){ *err="unknown dtype"; return false; }
         for(auto& e:j["levels"]){ MonoIdxLevel l; l.level=(uint32_t)lv.size(); l.dtype=dt;
@@ -242,7 +244,7 @@ unsigned sampleType(hid_t ty){
 // One level's Data: uint8, uint16 or float32, chunked, padded to whole chunks, (shuffle +) LZ4 like the converter
 // writes, every chunk of the grid stored (a silently failed conversion is caught here).
 Status scanData(hid_t d,const std::string& where,PartLevel& L){
-    hid_t ty=H5Dget_type(d), sp=H5Dget_space(d), pl=H5Dget_create_plist(d);
+    const H5Handle ty(H5Dget_type(d),H5Tclose), sp(H5Dget_space(d),H5Sclose), pl(H5Dget_create_plist(d),H5Pclose);
     Status s;
     L.g.dtype=sampleType(ty);
     hsize_t dims[3]={0,0,0}, chk[3]={0,0,0};
@@ -276,19 +278,15 @@ Status scanData(hid_t d,const std::string& where,PartLevel& L){
     if(s.ok()&&L.chunks.size()!=want)
         s=Status(Code::ReadFailed,where+" has "+u64s(L.chunks.size())+" of its "+u64s(want)+" chunks (an unfinished or failed conversion?)");
     if(s.ok()){ std::sort(L.chunks.begin(),L.chunks.end(),lessZYX); L.g.nChunks=want; }
-    if(ty>=0){ H5Tclose(ty); }
-    if(sp>=0){ H5Sclose(sp); }
-    if(pl>=0){ H5Pclose(pl); }
     return s;
 }
 // A 1-D uint64 dataset of a group (a Histogram)
 bool readU64s(hid_t g,const char* name,std::vector<uint64_t>& v){
-    hid_t d=H5Dopen2(g,name,H5P_DEFAULT); if(d<0) return false;
-    hid_t sp=H5Dget_space(d); hsize_t n=0;
+    const H5Handle d(H5Dopen2(g,name,H5P_DEFAULT),H5Dclose); if(d<0) return false;
+    const H5Handle sp(H5Dget_space(d),H5Sclose); hsize_t n=0;
     bool ok=sp>=0&&H5Sget_simple_extent_ndims(sp)==1&&H5Sget_simple_extent_dims(sp,&n,NULL)==1&&n>0&&n<=(1u<<20);
     if(ok){ v.resize((size_t)n); ok=H5Dread(d,H5T_NATIVE_UINT64,H5S_ALL,H5S_ALL,H5P_DEFAULT,v.data())>=0; }
-    if(sp>=0){ H5Sclose(sp); }
-    H5Dclose(d); return ok;
+    return ok;
 }
 // A level group's stored histograms (absent: ImarisWriter writes none for an empty level)
 Status readPartHist(hid_t g,const std::string& where,PartHist& h){
@@ -310,25 +308,24 @@ Status scanOpenPart(hid_t f,const std::string& path,uint64_t fileBytes,std::vect
         if(!imscore::h5PathExists(f,lp)) break;
         if(!imscore::h5PathExists(f,gp+"/Data")) return Status(Code::ReadFailed,"part "+path+" has no "+gp+"/Data");
         PartLevel L; L.g.level=(uint32_t)r;
-        hid_t g=H5Gopen2(f,gp.c_str(),H5P_DEFAULT);
+        H5Handle g(H5Gopen2(f,gp.c_str(),H5P_DEFAULT),H5Gclose);
         if(g<0) return Status(Code::ReadFailed,"part "+path+": cannot open "+gp);
         const char* k[3]={"ImageSizeX","ImageSizeY","ImageSizeZ"}; bool sized=true;
         for(int a=0;a<3;a++) sized=sized&&parseSize(imscore::readStrAttr(g,k[a]),L.g.size[a]);
-        hid_t d=sized?H5Dopen2(g,"Data",H5P_DEFAULT):-1;
+        H5Handle d(sized?H5Dopen2(g,"Data",H5P_DEFAULT):-1,H5Dclose);
         Status s=!sized?Status(Code::ReadFailed,"part "+path+": "+gp+" has no valid ImageSizeX/Y/Z")
                 :d<0?Status(Code::ReadFailed,"part "+path+": cannot open "+gp+"/Data"):scanData(d,"part "+path+" "+gp+"/Data",L);
         if(s.ok()&&!lv.empty()&&L.g.dtype!=lv[0].g.dtype) s=Status(Code::ReadFailed,"part "+path+": its levels have different sample types");
         if(s.ok()&&L.g.dtype==MONO_F32) s=readPartHist(g,"part "+path+" "+gp,L.hist);
-        if(d>=0){ H5Dclose(d); }
-        H5Gclose(g);
+        d.close(); g.close();
         if(!s.ok()) return s;
         for(size_t i=0;i<L.chunks.size();i++) if(L.chunks[i].addr>fileBytes||L.chunks[i].size>fileBytes-L.chunks[i].addr)
             return Status(Code::ReadFailed,"part "+path+": level "+u64s(r)+" has a chunk beyond the end of the file (truncated?)");
         lv.push_back(L);
     }
     if(!lv.empty()&&lv[0].g.dtype==MONO_F32){   // the part's ColorRange (float32: what the finisher writes for one timepoint)
-        if(imscore::h5PathExists(f,"/DataSetInfo/Channel 0")){ hid_t g=H5Gopen2(f,"/DataSetInfo/Channel 0",H5P_DEFAULT);
-            if(g>=0){ colorRange=imscore::readStrAttr(g,"ColorRange"); H5Gclose(g); } }
+        if(imscore::h5PathExists(f,"/DataSetInfo/Channel 0")){ const H5Handle g(H5Gopen2(f,"/DataSetInfo/Channel 0",H5P_DEFAULT),H5Gclose);
+            if(g>=0) colorRange=imscore::readStrAttr(g,"ColorRange"); }
         float a=0,b=0; char tail=0;
         if(sscanf(colorRange.c_str(),"%f %f%c",&a,&b,&tail)!=2) return Status(Code::ReadFailed,"part "+path+" has no valid /DataSetInfo/Channel 0 ColorRange");
     }
@@ -341,11 +338,11 @@ Status scanPart(const std::string& path,std::vector<PartLevel>& lv,std::string& 
     imscore::H5Quiet quiet;   // every failure below has its own message
     hid_t fapl=H5Pcreate(H5P_FILE_ACCESS);
     if(fapl>=0) H5Pset_file_locking(fapl,false,true);
-    hid_t f=H5Fopen(path.c_str(),H5F_ACC_RDONLY,fapl>=0?fapl:H5P_DEFAULT);
+    H5Handle f(H5Fopen(path.c_str(),H5F_ACC_RDONLY,fapl>=0?fapl:H5P_DEFAULT),H5Fclose);
     if(fapl>=0) H5Pclose(fapl);
     if(f<0) return Status(Code::ReadFailed,"cannot open part "+path+" (not an HDF5 file, or truncated)");
     Status s=scanOpenPart(f,path,(uint64_t)st.st_size,lv,colorRange);
-    if(H5Fclose(f)<0&&s.ok()) s=Status(Code::ReadFailed,"cannot close part "+path);
+    if(!f.close()&&s.ok()) s=Status(Code::ReadFailed,"cannot close part "+path);
     return s;
 }
 
@@ -446,7 +443,7 @@ Status rechunkLevel(int fd,hid_t g,const MonoIdxLevel& from,const MonoIdxLevel& 
         } });
     if(!fe2.msg.empty()||!x.empty()) return Status(Code::Internal,!fe2.msg.empty()?fe2.msg:x);
     std::string e;
-    hid_t d=mono_create_dataset(g,"Data",mono_idx_geom(to),&e);
+    H5Handle d(mono_create_dataset(g,"Data",mono_idx_geom(to),&e),H5Dclose);
     if(d<0) return Status(Code::WriteFailed,e);
     Status s;
     for(size_t k=0;s.ok()&&k<nn;k++){
@@ -462,7 +459,7 @@ Status rechunkLevel(int fd,hid_t g,const MonoIdxLevel& from,const MonoIdxLevel& 
             MonoChunk mc; memset(&mc,0,sizeof mc);
             mc.offset=got[k].addr; mc.cx=got[k].cx; mc.cy=got[k].cy; mc.cz=got[k].cz; mc.size=got[k].size; mc.level=(uint16_t)to.level;
             out.push_back(mc); } }
-    if(H5Dclose(d)<0&&s.ok()) s=Status(Code::WriteFailed,"cannot close a re-chunked dataset");
+    if(!d.close()&&s.ok()) s=Status(Code::WriteFailed,"cannot close a re-chunked dataset");
     return s;
 }
 // ---------------- float32 parts: the histograms ImarisWriter stored, copied ----------------
@@ -472,12 +469,12 @@ Status rechunkLevel(int fd,hid_t g,const MonoIdxLevel& from,const MonoIdxLevel& 
 // level's Histogram / Histogram1024 with their HistogramMin/Max texts (written into the file unchanged) and the
 // part's ColorRange (written unchanged when the file has one timepoint).
 std::string floatHistText(const std::vector<PartLevel>& lv,const std::string& colorRange){
-    nlohmann::ordered_json j; j["colorRange"]=colorRange; nlohmann::ordered_json a=nlohmann::ordered_json::array();
-    for(const PartLevel& L:lv){ const PartHist& h=L.hist; nlohmann::ordered_json e;
+    nlohmann::ordered_json j=imscore::jsonObject(); const imscore::JsonGuard<nlohmann::ordered_json> guard(j); j["colorRange"]=colorRange; nlohmann::ordered_json a=nlohmann::ordered_json::array(); const imscore::JsonGuard<nlohmann::ordered_json> guardA(a);
+    for(const PartLevel& L:lv){ const PartHist& h=L.hist; nlohmann::ordered_json e=imscore::jsonObject(); const imscore::JsonGuard<nlohmann::ordered_json> guardE(e);
         e["min"]=h.min; e["max"]=h.max; e["bins"]=h.bins;
         if(h.has1024){ e["min1024"]=h.min1024; e["max1024"]=h.max1024; e["bins1024"]=h.bins1024; }
-        a.push_back(e); }
-    j["levels"]=a; return j.dump()+"\n";
+        a.push_back(std::move(e)); }
+    j["levels"]=std::move(a); return j.dump()+"\n";
 }
 // A level's histograms must count every voxel of the level once.
 bool countsLevel(const std::vector<uint64_t>& b,const MonoIdxLevel& g){ uint64_t n=0; for(uint64_t v:b) n+=v; return !b.empty()&&n==voxelsOf(g); }
@@ -486,7 +483,7 @@ Status readFloatHist(const std::string& p,const std::vector<MonoIdxLevel>& geo,s
     if(!exists(p)) return Status(Code::NotFound,"missing histograms "+p);
     if(!mono_read_file(p,b,&e)) return Status(Code::ReadFailed,e);
     try{
-        nlohmann::json j=nlohmann::json::parse(b.begin(),b.end());
+        nlohmann::json j; const imscore::JsonGuard<nlohmann::json> guard(j); imscore::parseJson(b,j);
         colorRange=j.at("colorRange").get<std::string>();
         for(auto& x:j.at("levels")){ PartHist v; v.present=true;
             v.min=x.at("min").get<std::string>(); v.max=x.at("max").get<std::string>(); v.bins=x.at("bins").get<std::vector<uint64_t> >();
@@ -565,7 +562,7 @@ Status monoInit(const MonoInitOptions& o) noexcept{
             if(same) return Status();
             return Status(Code::InvalidArgument,p+" already exists with other values"+(s.ok()?std::string():" ("+s.message+")")+"; use a new workdir");
         }
-        nlohmann::ordered_json j;
+        nlohmann::ordered_json j=imscore::jsonObject(); const imscore::JsonGuard<nlohmann::ordered_json> guard(j);
         j["timepoints"]=o.timepoints; j["channels"]=o.channels;
         j["voxel"]={imscore::voxClean(o.voxelSize[0]),imscore::voxClean(o.voxelSize[1]),imscore::voxClean(o.voxelSize[2])};
         if(!o.outputFile.empty()) j["output"]=o.outputFile;
@@ -636,8 +633,8 @@ Status monoPlace(const MonoPlaceOptions& o,MonoPlaceResult* result) noexcept{
         MonoClaim rec;
         if(!claims.claim(res.owner,total,rec,&e)) return Status(Code::WriteFailed,e);
         res.claimOffset=rec.offset; res.claimSize=rec.size;
-        int fd=open(o.partFile.c_str(),O_RDONLY);
-        if(fd<0) return Status(Code::ReadFailed,"cannot open part "+o.partFile+": "+strerror(errno));
+        FdGuard fd(open(o.partFile.c_str(),O_RDONLY));
+        if(fd.fd<0) return Status(Code::ReadFailed,"cannot open part "+o.partFile+": "+strerror(errno));
         std::vector<std::vector<uint64_t> > hist((size_t)T,std::vector<uint64_t>(lv.size()*65536,0));
         std::vector<std::vector<uint8_t> > scratch((size_t)T);
         std::vector<uint8_t> buf[2]; buf[0].resize(maxBatch); buf[1].resize(batches.size()>1?maxBatch:0);
@@ -649,7 +646,7 @@ Status monoPlace(const MonoPlaceOptions& o,MonoPlaceResult* result) noexcept{
                     size_t k=next.fetch_add(1); if(k>=B.end||fe.set) break;
                     const Item& it=order[k]; const PartChunk& pc=lv[it.level].chunks[it.idx];
                     uint8_t* p=dst+(blobOff[k]-blobOff[B.first]);
-                    int re=preadAll(fd,p,pc.size,pc.addr); std::string why;
+                    int re=preadAll(fd.fd,p,pc.size,pc.addr); std::string why;
                     if(re) why=std::string("cannot read it from the part: ")+strerror(re);
                     else { imscore::Status cs=countChunk(p,pc.size,pc.cx,pc.cy,pc.cz,li[it.level],sh.data(),hist[(size_t)w].data()+(size_t)it.level*65536); if(!cs.ok()) why=cs.message; }
                     if(!why.empty()){ fe.put("part "+o.partFile+", level "+u64s(it.level)+" chunk ("+u64s(pc.cx)+","+u64s(pc.cy)+","+u64s(pc.cz)+"): "+why); break; }
@@ -664,12 +661,12 @@ Status monoPlace(const MonoPlaceOptions& o,MonoPlaceResult* result) noexcept{
         for(size_t b=1;err.empty()&&b<=batches.size();b++){
             bool appended=true; std::string appendErr; const uint8_t* src=buf[(b-1)%2].data(); size_t n=(size_t)batches[b-1].bytes;
             std::thread app([&writer,&appended,&appendErr,src,n](){
-                try{ appended=writer.append(src,n,&appendErr); }catch(const std::exception& x){ appended=false; appendErr=x.what(); } });
+                try{ appended=writer.append(src,n,&appendErr); }catch(...){ appended=false; appendErr="out of memory"; } });   // a text short enough to need none
+            struct Join { std::thread& t; ~Join(){ if(t.joinable()) t.join(); } } joined={app}; (void)joined;   // also when decodeBatch throws
             if(b<batches.size()){ double a=seconds(); err=decodeBatch(batches[b],buf[b%2].data()); tDecode+=seconds()-a; }
             app.join();
             if(!appended&&err.empty()) err=appendErr;
         }
-        close(fd);
         if(err.empty()&&!writer.finish(&e)) err=e;
         if(!err.empty()) return Status(Code::WriteFailed,err+" (nothing was committed; run monoplace again)");
         res.decodeSeconds=tDecode; res.direct=writer.direct();
@@ -741,8 +738,9 @@ Status monoStatus(const std::string& workdir,MonoProgress& p) noexcept{
             imscore::Manifest im; s=readTileManifest(wd,im); if(!s.ok()) return s;
             p.tiles=true; p.levels=(int)im.lev.size();
             const std::vector<TileId> all=allTiles(im); std::vector<char> have(all.size(),0); std::atomic<size_t> next(0);
-            runThreads(16,[&](int){ for(;;){ size_t i=next.fetch_add(1); if(i>=all.size()) break; const TileId& x=all[i];
+            const std::string x=runThreads(16,[&](int){ for(;;){ size_t i=next.fetch_add(1); if(i>=all.size()) break; const TileId& x=all[i];
                 have[i]=exists(imscore::tileIdxName(wd+"/chunks",x.r,x.c,x.t,x.tile)); } });
+            if(!x.empty()) return Status(Code::Internal,x);   // else a tile nobody looked for would count as missing
             for(size_t i=0;i<all.size();i++) (have[i]?p.placed:p.missing).push_back(imscore::tileOwner(all[i].r,all[i].c,all[i].t,all[i].tile));
         }
         else for(int t=0;t<m.nT;t++) for(int c=0;c<m.nC;c++) (exists(idxPath(wd,t,c))?p.placed:p.missing).push_back(ownerOf(t,c));

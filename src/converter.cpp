@@ -1332,6 +1332,7 @@ Status listFolder(const std::string& aFolder, const std::string& aReader,
         }
         return Status(Code::ReadFailed, "Could not open input folder \"" + aFolder + "\": " + strerror(vErrno) + ".");
     }
+    const std::unique_ptr<DIR, int(*)(DIR*)> vClose(dir, closedir);
     struct dirent* dp;
     // (readdir gives NULL at the end and on an error, which only errno tells apart)
     while (errno = 0, (dp = readdir(dir)) != NULL)
@@ -1343,7 +1344,6 @@ Status listFolder(const std::string& aFolder, const std::string& aReader,
         aEntries.push_back(std::make_pair(std::string(dp->d_name), detail::joinPath(aFolder, dp->d_name)));
     }
     const int vErrno = errno;
-    closedir(dir);
     if(vErrno) return Status(Code::ReadFailed, "Could not read input folder \"" + aFolder + "\": " + strerror(vErrno) + ".");
     return Status();
 }

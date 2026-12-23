@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <sys/stat.h>
@@ -117,7 +118,7 @@ std::vector<piw::ClusterStage> tileStages(const imscore::Manifest& m,long perTas
 }
 ordered_json stagesJson(const std::vector<piw::ClusterStage>& v){
     ordered_json a=ordered_json::array();
-    for(const piw::ClusterStage& s:v){ ordered_json e; e["name"]=s.name; e["tasks"]=s.tasks; e["after"]=s.after; a.push_back(e); }
+    for(const piw::ClusterStage& s:v){ ordered_json e; e["name"]=s.name; e["tasks"]=s.tasks; e["after"]=s.after; a.push_back(std::move(e)); }
     return a;
 }
 bool getU64s(const nlohmann::json& j,const char* k,size_t n,uint64_t* v){
@@ -130,7 +131,7 @@ Status readPlanFile(const std::string& workdir,PlanFile& pf){
     const std::string p=pf.wd+"/manifest.json"; std::vector<uint8_t> b;
     if(!imscore::readFileBytes(p,b)) return Status(Code::NotFound,"cannot read "+p+" (run plan first)");
     try{
-        nlohmann::json j=nlohmann::json::parse(b.begin(),b.end());
+        nlohmann::json j; const imscore::JsonGuard<nlohmann::json> guard(j); imscore::parseJson(b,j);
         pf.kind=j.value("kind",std::string()); pf.fromPlan=!pf.kind.empty();
         pf.store=j.value("store",std::string()); pf.output=j.value("output",std::string());
         const bool setup=j.contains("level")&&j.contains("zarrs");
@@ -187,12 +188,16 @@ std::string tileOwnerOf(const imscore::Manifest& m,int r,long i){
 }
 // Runs fn(i) for i in [0, n) on a few threads (many small files on a shared filesystem).
 template<class Fn> void forEachIndex(size_t n,int threads,Fn fn){
-    std::atomic<size_t> next(0); std::vector<std::thread> th;
-    auto body=[&](){ for(;;){ size_t i=next.fetch_add(1); if(i>=n) break; fn(i); } };
+    std::atomic<size_t> next(0); std::vector<std::thread> th; std::mutex mu; std::exception_ptr thrown;
+    auto body=[&](){
+        try{ for(;;){ size_t i=next.fetch_add(1); if(i>=n) break; fn(i); } }
+        catch(...){ std::lock_guard<std::mutex> g(mu); if(!thrown) thrown=std::current_exception(); } };
     const int k=(int)std::min<size_t>(n,(size_t)std::max(1,threads));
-    for(int w=1;w<k;w++) th.push_back(std::thread(body));
+    th.reserve((size_t)k);   // a push_back that throws would destroy a running thread, which ends the program
+    try{ for(int w=1;w<k;w++) th.push_back(std::thread(body)); }catch(...){}   // fewer threads
     body();
     for(size_t i=0;i<th.size();i++) th[i].join();
+    if(thrown) std::rethrow_exception(thrown);
 }
 // The missing tasks of every stage, and the owners (parts or tiles) not placed.
 void missingTasks(const PlanFile& pf,std::vector<piw::ClusterStageStatus>& out,std::vector<std::string>* owners){
@@ -261,12 +266,12 @@ const char* const SHM_PREFIX="piw_part_";
 void removeStaleShm(){
 #if defined(__linux__)
     DIR* d=opendir("/dev/shm"); if(!d) return;
+    const std::unique_ptr<DIR,int(*)(DIR*)> close(d,closedir);
     const size_t pl=strlen(SHM_PREFIX); struct dirent* e; std::vector<std::string> stale;
     while((e=readdir(d))){ const char* n=e->d_name; if(strncmp(n,SHM_PREFIX,pl)) continue;
         char* end=NULL; long pid=strtol(n+pl,&end,10); if(end==n+pl||*end!='_'||pid<=0) continue;
         std::string p=std::string("/dev/shm/")+n; struct stat st;
         if(stat(p.c_str(),&st)==0&&st.st_uid==getuid()&&kill((pid_t)pid,0)!=0&&errno==ESRCH) stale.push_back(p); }
-    closedir(d);
     for(const std::string& p:stale) unlink(p.c_str());
 #endif
 }
@@ -307,6 +312,8 @@ Status seriesTask(const PlanFile& pf,long index,const piw::ClusterTaskOptions& o
     // a unique name: the same task may run twice at once (also on two nodes, in a shared folder)
     auto partIn=[&](){ return dir+"/piw_part_"+mono_process_tag()+"_t"+std::to_string(t)+"_c"+std::to_string(c)+".ims"; };
     std::string part=res.memoryStage?dir+"/"+name:partIn();
+    struct Staged { const std::string& file; ~Staged(){ unlink(file.c_str()); } } staged={part};   // removed on every way out
+    (void)staged;
     co.outputFile=res.part=part;
     const double t0=seconds();
     s=piw::convert(co,o.callbacks);
@@ -317,12 +324,11 @@ Status seriesTask(const PlanFile& pf,long index,const piw::ClusterTaskOptions& o
         s=piw::convert(co,o.callbacks);
     }
     res.convertSeconds=seconds()-t0;
-    if(!s.ok()){ unlink(part.c_str()); return Status(s.code,"converting (t="+std::to_string(t)+", c="+std::to_string(c)+"): "+s.message); }
+    if(!s.ok()) return Status(s.code,"converting (t="+std::to_string(t)+", c="+std::to_string(c)+"): "+s.message);
     const double tp=seconds();
     piw::MonoPlaceOptions po; po.workdir=pf.wd; po.timepoint=t; po.channel=c; po.partFile=part; po.numThreads=T;
     s=piw::monoPlace(po,&res.place);
     res.placeSeconds=seconds()-tp;
-    unlink(part.c_str());
     return s;
 #endif
 }
@@ -347,7 +353,7 @@ Status tilesTask(const PlanFile& pf,int r,long index,const piw::ClusterTaskOptio
 // ---------------- plan ----------------
 // The text of a series plan's manifest.
 std::string seriesManifest(const piw::ConvertOptions& co,const uint64_t size[3],piw::DataType type,int levels,const imsmeta::Metadata& md,const std::vector<piw::ClusterStage>& stages){
-    ordered_json j;
+    ordered_json j=imscore::jsonObject(); const imscore::JsonGuard<ordered_json> guard(j);
     const int nC=(int)co.files.size(), nT=(int)co.files[0].size();
     const bool zyx=co.inputAxes==piw::InputAxes::ZYX;   // the image's y, x, z: input axes 0, 1, 2 (zyx: 1, 2, 0)
     const int iy=zyx?1:0, ix=zyx?2:1, iz=zyx?0:2;
@@ -358,18 +364,18 @@ std::string seriesManifest(const piw::ConvertOptions& co,const uint64_t size[3],
     j["output"]=co.outputFile;
     j["size"]={(unsigned long long)size[0],(unsigned long long)size[1],(unsigned long long)size[2]};
     j["dataType"]=typeName(type); j["levels"]=levels; j["taskIndex"]="timepoint * channels + channel";
-    ordered_json c;
+    ordered_json c=imscore::jsonObject(); const imscore::JsonGuard<ordered_json> guardC(c);
     c["reader"]=co.reader;
     c["voxelSize"]={imscore::floatExact(co.voxelSize[0]),imscore::floatExact(co.voxelSize[1]),imscore::floatExact(co.voxelSize[2])};
-    if(co.hasBoundingBox){ ordered_json b=ordered_json::array(); for(int i=0;i<6;i++) b.push_back((unsigned long long)co.boundingBox[i]); c["boundingBox"]=b; }
+    if(co.hasBoundingBox){ ordered_json b=ordered_json::array(); for(int i=0;i<6;i++) b.push_back((unsigned long long)co.boundingBox[i]); c["boundingBox"]=std::move(b); }
     if(co.hasBlockSize) c["blockSize"]={(unsigned long long)co.blockSize[0],(unsigned long long)co.blockSize[1],(unsigned long long)co.blockSize[2]};
     if(co.hasProcessBlock) c["processBlock"]={(unsigned long long)co.processBlock[0],(unsigned long long)co.processBlock[1],(unsigned long long)co.processBlock[2]};
     c["xOnImarisX"]=co.xOnImarisX;
     if(zyx) c["inputAxes"]="zyx";   // (absent: yxz, as the plans written before it)
-    ordered_json fs=ordered_json::array();
-    for(const std::vector<std::string>& ch:co.files){ ordered_json a=ordered_json::array(); for(const std::string& f:ch) a.push_back(f); fs.push_back(a); }
-    c["files"]=fs;
-    j["convert"]=c;
+    ordered_json fs=ordered_json::array(); const imscore::JsonGuard<ordered_json> guardFs(fs);
+    for(const std::vector<std::string>& ch:co.files){ ordered_json a=ordered_json::array(); const imscore::JsonGuard<ordered_json> guardA(a); for(const std::string& f:ch) a.push_back(f); fs.push_back(std::move(a)); }
+    c["files"]=std::move(fs);
+    j["convert"]=std::move(c);
     j["metadata"]=imscore::metadataJson(md);
     return j.dump(2)+"\n";
 }
@@ -423,7 +429,7 @@ Status planValidated(const piw::ClusterPlanOptions& o,piw::ClusterPlan* plan){
         const uint64_t cb=o.chunkBytes?o.chunkBytes:imscore::chunkBudgetBytes();
         m.lev=imscore::makeLevels(m.X,m.Y,m.Z,m.elem,m.cap,(imscore::bpSize)cb,(imscore::bpSize)nT);
         levels=(int)m.lev.size(); perTask=o.tilesPerTask; stages=tileStages(m,perTask);
-        ordered_json extra; extra["kind"]="tiles"; extra["stages"]=stagesJson(stages); extra["tilesPerTask"]=perTask;
+        ordered_json extra=imscore::jsonObject(); const imscore::JsonGuard<ordered_json> guard(extra); extra["kind"]="tiles"; extra["stages"]=stagesJson(stages); extra["tilesPerTask"]=perTask;
         extra["output"]=co.outputFile; extra["chunkBytes"]=(unsigned long long)cb;
         text=imscore::manifestText(m,&extra);
     }
@@ -534,7 +540,9 @@ Status clusterFinish(const std::string& workdir,const std::string& outputFile,co
             if(s.ok()&&!res.alreadyFinished){ std::string sd=pf.wd+"/stage";   // parts that killed tasks left in the workdir
 #ifndef _WIN32
                 DIR* d=opendir(sd.c_str()); struct dirent* e;
-                if(d){ while((e=readdir(d))) if(!strncmp(e->d_name,"piw_part_",9)) unlink((sd+"/"+e->d_name).c_str()); closedir(d); rmdir(sd.c_str()); }
+                if(d){ const std::unique_ptr<DIR,int(*)(DIR*)> close(d,closedir);
+                    while((e=readdir(d))) if(!strncmp(e->d_name,"piw_part_",9)) unlink((sd+"/"+e->d_name).c_str());
+                    rmdir(sd.c_str()); }
 #endif
             }
         }

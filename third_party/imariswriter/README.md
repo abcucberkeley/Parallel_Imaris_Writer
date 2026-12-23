@@ -79,6 +79,23 @@ call) and `bpImageConverterC_Finish` report it through `bpImageConverterC_GetLas
     cannot be created end with the reason from HDF5's error stack (for a failed system call only
     the system's message, such as "No space left on device").
 
+### Nothing stays open when memory runs out
+
+A failed allocation in the first two places left the file open for as long as the process ran, and in the
+third it ended the process.
+
+- `c/bpImageConverterC.cxx`
+  - `bpImageConverterC_Create` destroys the converter, which has the file open, when it ends with an
+    exception (no memory to note the thread's error text).
+- `writer/bpWriterHDF5.cxx`
+  - `WriteHistogramImpl` copies the counts before it creates the dataset, not while that is open.
+- `writer/bpMultiresolutionImsImage.cxx`
+  - The destructor stops the threads without a message text (`bpPipelineState::Stop`): it made one, and an
+    exception must not leave a destructor.
+- `writer/bpMemoryManager.cxx`
+  - `GetMemory` frees the block's memory when the clean-up that would return it cannot be made, and
+    `ReturnMemory`, which destructors call, frees it when the list of free memory cannot grow.
+
 ### Destroy at any point
 
 `bpImageConverterC_Destroy` may be called at any time: before the first block, part-way (the
