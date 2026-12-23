@@ -1,4 +1,4 @@
-// A call that runs out of memory: readIms, writeVolumes (with ImarisWriter), clusterPlan, clusterTask, monoPlace,
+// A call that runs out of memory: readIms, writeVolumes and convert (with the direct engine and with ImarisWriter), clusterPlan, clusterTask, monoPlace,
 // clusterStatus, monoStatus, clusterFinish, the commands combineone, link and linkparts, the single file's claims and
 // writer, and ImarisWriter's memory manager and thread pool, with one memory allocation after the other failing (the
 // first, the second, ... of the call, on whichever thread it is, until the call gets by without it), and then with every
@@ -9,7 +9,7 @@
 //   - leave no file descriptor, no HDF5 object, no thread, no large piece of memory, no staged part and no incomplete
 //     file behind;
 //   - do its work when it is called again, in the same work folder, and write the same file as a run in which nothing
-//     failed.
+//     failed. (ImarisWriter's histograms of float32 above level 0 may differ; the direct engine's may not.)
 // The cluster steps go through a uint16 and a float32 series and through tiles in both stores.
 // Every part runs in a process of its own (not on Windows, where only the parts that take one run, in this one): one
 // that ends or hangs is a failure of that part alone.
@@ -31,6 +31,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 #ifndef _WIN32
 #include <dirent.h>
@@ -103,6 +104,20 @@ static void* allocate(std::size_t n, const void* caller){
 #endif
     return p;
 }
+#ifndef _WIN32
+// The direct engine's buffers for its writes past the page cache come from here, whole pages. Others (OpenMP's, for
+// instance) ask for less and always get it.
+extern "C" REPLACED int posix_memalign(void** p, std::size_t alignment, std::size_t n) noexcept {
+    if(alignment == 4096 && gFailAllocation.load(std::memory_order_relaxed) > 0 && counted(CALLER)){
+        if(gFail == LASTING){ if(++gLargeOnes >= gFailAllocation) return ENOMEM; }
+        else if(gFail == ONE && gFailAllocation.fetch_sub(1) == 1) return ENOMEM;
+    }
+    void* got = aligned_alloc(alignment, (n + alignment - 1)/alignment*alignment);
+    if(!got) return ENOMEM;
+    *p = got;
+    return 0;
+}
+#endif
 static void release(void* p){
 #ifdef __linux__
     if(p && malloc_usable_size(p) >= LARGE) gLargeHeld.fetch_sub(1, std::memory_order_relaxed);
@@ -215,8 +230,16 @@ static void sweep(const Sweep& s){
     sweep(s, LASTING);
 }
 
+static bool byImarisWriter(){
+#ifdef _WIN32
+    return true;
+#else
+    const char* set = std::getenv("PIW_ENGINE");
+    return set && std::strcmp(set, "iw") == 0;
+#endif
+}
 // Whether out is the reference ("" = yes). For float32, ImarisWriter's histograms of the levels above 0 depend on the
-// order in which its threads finish: they, and nothing else, may differ.
+// order in which its threads finish: they, and nothing else, may differ, and only in files that it wrote.
 static std::string otherFile(const fs::path& reference, const fs::path& out, bool isFloat){
     ImsCompareReport report;
     ImsCompareOptions compare;
@@ -225,7 +248,7 @@ static std::string otherFile(const fs::path& reference, const fs::path& out, boo
     if(!report.error.empty() || report.datasets == 0) return "not compared with the reference: " + report.error;
     for(const std::string& d : report.differences){
         const size_t level = d.find("ResolutionLevel ");
-        const bool allowed = isFloat && d.find("Histogram") != std::string::npos && level != std::string::npos && std::atoi(d.c_str() + level + 16) >= 1;
+        const bool allowed = isFloat && byImarisWriter() && d.find("Histogram") != std::string::npos && level != std::string::npos && std::atoi(d.c_str() + level + 16) >= 1;
         if(!allowed) return "not the file of a run without failures: " + d;
     }
     return report.thumbnail.empty() ? "" : "not the file of a run without failures: " + report.thumbnail[0];
@@ -372,25 +395,30 @@ static void partsOfImarisWriter(){
     if(std::string("thread pool").compare(0, gOnly.size(), gOnly) == 0) poolPart();
 }
 
-// float32 images, which ImarisWriter writes. small: one chunk a level, so that every allocation is soon through; else
-// some chunks a level, handed over in many pieces: many tasks for the thread pools.
-static void writePart(const fs::path& work, bool small){
+// float32 and uint32 images, with the direct engine or ImarisWriter (PIW_ENGINE). small: one chunk a level, so that
+// every allocation is soon through, and two time points of small values, whose ColorRange comes from both; else some
+// chunks a level, handed over in many pieces: many tasks for ImarisWriter's thread pools.
+template<class T> static void writePart(const fs::path& work, bool small){
     const uint64_t size[3] = {small ? 40u : 128u, small ? 36u : 128u, small ? 20u : 36u};
-    const std::vector<float> v = volume<float>(0);
+    const bool isFloat = std::is_same<T, float>::value;
+    std::vector<T> v = volume<T>(0);
+    if(small && isFloat) for(T& e : v) e = (T)(e/(T)1024);
     const fs::path out = work/"write.ims", reference = work/"reference.ims";
     piw::WriteOptions o;
-    o.outputFile = out.string(); o.dataType = piw::DataType::Float32; o.numThreads = 2;
+    o.outputFile = out.string(); o.dataType = isFloat ? piw::DataType::Float32 : piw::DataType::UInt32; o.numThreads = 2;
+    if(small) o.timepoints = 2;
     o.startTime = "2026-01-01 00:00:00";   // else the clock's
     piw::Volume x;
     x.data = v.data(); x.stride[0] = 1; x.stride[1] = X; x.stride[2] = X*Y;
     for(int a = 0; a < 3; ++a) o.size[a] = size[a];
     if(!small){ o.hasBlockSize = true; for(int a = 0; a < 3; ++a) o.blockSize[a] = 16; }
-    const std::vector<piw::Volume> volumes(1, x);
+    std::vector<piw::Volume> volumes(o.timepoints, x);
+    if(small) volumes[1].data = v.data() + 1000;
     mustBeOk(piw::writeVolumes(o, volumes), "writeVolumes");
     fs::rename(out, reference);
     bool ok = false;
     Sweep s;
-    s.name = "writeVolumes"; s.least = 50; s.nodes = !small;
+    s.name = "writeVolumes"; s.least = 50; s.nodes = !small && byImarisWriter();
     if(!small && !gLong) s.every = 100;
     s.call = [&]{ const piw::Status r = piw::writeVolumes(o, volumes); ok = r.ok(); return r; };
     s.after = [&]{
@@ -403,6 +431,33 @@ static void writePart(const fs::path& work, bool small){
     const std::string wrong = otherFile(reference, out, true);
     check(wrong.empty(), "writeVolumes after the failures: " + wrong);
 }
+#ifndef _WIN32
+// The direct engine with a float32 Zarr in processing blocks that cut the chunks: these have buffers that wait for the
+// next block, and are counted from them.
+static void blocksPart(const fs::path& work){
+    const fs::path out = work/"blocks.ims", reference = work/"reference.ims", in = work/"in.zarr";
+    writeZarr(in, volume<float>(0), "<f4");
+    piw::ConvertOptions o;
+    o.reader = "zarr"; o.files = {{in.string()}}; o.outputFile = out.string(); o.numThreads = 2; o.startTime = "2026-01-01 00:00:00";
+    o.hasBlockSize = o.hasProcessBlock = true;
+    for(int a = 0; a < 3; ++a){ o.voxelSize[a] = 1; o.blockSize[a] = 10; o.processBlock[a] = 50; }
+    mustBeOk(piw::convert(o), "convert");
+    fs::rename(out, reference);
+    bool ok = false;
+    Sweep s;
+    s.name = "convert"; s.least = 50; s.every = gLong ? EACH : 100;
+    s.call = [&]{ const piw::Status r = piw::convert(o); ok = r.ok(); return r; };
+    s.after = [&]{
+        if(!ok) return std::string(fs::exists(out) || fs::exists(out.string() + ".partial") ? "a file left" : "");
+        const std::string wrong = gGotBy ? otherFile(reference, out, true) : "";
+        fs::remove(out);
+        return wrong; };
+    sweep(s);
+    mustBeOk(piw::convert(o), "convert after the failures");
+    const std::string wrong = otherFile(reference, out, true);
+    check(wrong.empty(), "convert after the failures: " + wrong);
+}
+#endif
 
 #ifndef _WIN32
 // C stdio, not iostreams or std::filesystem copies (macOS: see tests/monotest.cpp)
@@ -642,7 +697,7 @@ static void clusterPart(const fs::path& work, const std::string& kind, const std
 }
 #endif
 
-struct Part { const char* name; std::function<void(const fs::path&)> run; };
+struct Part { const char* name; std::function<void(const fs::path&)> run; bool imarisWriter = false; };   // imarisWriter: it writes
 
 int main(int argc, char** argv){
     const fs::path work = fs::absolute(argc > 2 ? argv[2] : "memory_work");
@@ -651,9 +706,14 @@ int main(int argc, char** argv){
     if(const char* e = std::getenv("PIW_MEMORYTEST_LONG")) gLong = std::strcmp(e, "1") == 0;
     const std::vector<Part> parts = {
         {"read", readPart},
-        {"write", [](const fs::path& w){ writePart(w, true); }},
-        {"write many", [](const fs::path& w){ writePart(w, false); partsOfImarisWriter(); }},
+        {"write", [](const fs::path& w){ writePart<float>(w, true); }},
+        {"write many", [](const fs::path& w){ writePart<float>(w, false); }},
+        {"write uint32", [](const fs::path& w){ writePart<uint32_t>(w, true); }},
+        {"parts of ImarisWriter", [](const fs::path&){ partsOfImarisWriter(); }},
 #ifndef _WIN32
+        {"write, ImarisWriter", [](const fs::path& w){ writePart<float>(w, true); }, true},
+        {"write many, ImarisWriter", [](const fs::path& w){ writePart<float>(w, false); }, true},
+        {"write blocks", blocksPart},
         {"series uint16", [](const fs::path& w){ clusterPart(w, "series", "", false); }},
         {"series float32", [](const fs::path& w){ clusterPart(w, "series", "", true); }},
         {"tiles mono", [](const fs::path& w){ clusterPart(w, "tiles", "mono", false); }},
@@ -675,6 +735,7 @@ int main(int argc, char** argv){
         const pid_t child = fork();   // this process has no threads yet
         if(child == 0){
             alarm(240);               // a call that hangs
+            if(p.imarisWriter) setenv("PIW_ENGINE", "iw", 1);
             std::set_terminate(terminated);
             omp_set_num_threads(2);   // the same everywhere, so that OpenMP keeps as many threads after every call
             p.run(work);

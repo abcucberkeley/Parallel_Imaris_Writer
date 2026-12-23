@@ -589,6 +589,8 @@ static void localeTests(const fs::path& work){
     writeZarr(dir/"CamA_t0000.zarr", volume(7));
     std::vector<float> f(X*Y*Z);
     for(size_t i = 0; i < f.size(); ++i) f[i] = (float)(i%977)*0.37f + 0.125f;
+    std::vector<float> small(f.size() + 1);
+    for(size_t i = 0; i < small.size(); ++i) small[i] = (float)(i%977)/1000.0f + 0.0125f;
     std::string texts[2][3];
     // For linkparts: two channels' parts. The thumbnail's shape comes from their extents, all below 1, and its values
     // from their ColorRange.
@@ -625,6 +627,13 @@ static void localeTests(const fs::path& work){
         v.data = f.data(); v.stride[0] = 1; v.stride[1] = X; v.stride[2] = X*Y;
         check(piw::writeVolumes(o, {v}).ok(), std::string(what) + "a float32 file");
 
+        // two time points of small values: their ColorRange is computed from the limits as the file has them
+        piw::WriteOptions two = o;
+        two.outputFile = native(work/("loc_small_" + n + ".ims")); two.timepoints = 2;
+        piw::Volume a0 = v, a1 = v;
+        a0.data = small.data(); a1.data = small.data() + 1;
+        check(piw::writeVolumes(two, {a0, a1}).ok(), std::string(what) + "a float32 file of 0 to 1");
+
         std::vector<std::string> s = {"setup", native(dir), "CamA", native(work/("loc_wd_" + n)), "64,64,64", "0.5,0.25,1.5", "--store", "packs"};
         s.insert(s.end(), meta.begin(), meta.end());
         check(run(s) == 0, std::string(what) + "setup with the voxel size 0.5,0.25,1.5");
@@ -642,6 +651,7 @@ static void localeTests(const fs::path& work){
     }
     same(work/"loc_point"/"u16.ims", work/"loc_comma"/"u16.ims", "the conversions' files are the same");
     same(work/"loc_f32_point.ims", work/"loc_f32_comma.ims", "the float32 files are the same");
+    same(work/"loc_small_point.ims", work/"loc_small_comma.ims", "the float32 files of 0 to 1 are the same");
     same(link/"point.ims", link/"comma.ims", "linkparts' files are the same, with their thumbnails");
     check(texts[0][0] == texts[1][0] && !texts[0][0].empty(), "setup's manifests are the same");
     check(texts[0][1] == texts[1][1], "monoinit's manifests are the same");

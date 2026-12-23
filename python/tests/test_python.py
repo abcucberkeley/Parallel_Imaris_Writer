@@ -157,8 +157,8 @@ def smooth(shape, seed=0):
 
 def crcs(path, dtype=np.uint16):
     # The CRCs of every dataset (data and histograms) and of the thumbnail. uint32/float32 levels
-    # above 0 have histograms that vary from run to run (ImarisWriter's adaptive 32-bit
-    # histograms depend on the resample threads' order): their histograms are left out.
+    # above 0 have histograms whose bins follow the order of the chunks, which ImarisWriter's
+    # threads (on Windows, PIW_ENGINE=iw) or process_block_size change: they are left out.
     info = piw.ims_info(path, checksums=True)
     vary = np.dtype(dtype) in (np.dtype(np.uint32), np.dtype(np.float32))
     return [(d['resolution_level'], d['timepoint'], d['channel'], d['shape'], d['chunks'], d['crc'],

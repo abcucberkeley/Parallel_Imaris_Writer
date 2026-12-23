@@ -19,7 +19,7 @@
 //      and leaves an existing complete output.ims as it was; the next run replaces both.
 //      The next run writes a new file, not into the leftover one: the kernel may hold a write error for that.
 //   5. a full disk that is told only after the write: at the close, or after it (tests/failshim.cpp and
-//      failshim_macos.cpp play the kernel; PIW_FAILTEST_SHIM is the library's path), with each writer. No file is left either.
+//      failshim_macos.cpp play the kernel; PIW_FAILTEST_SHIM is the library's path), with each writer; and 2 and 5 for float32 and uint32. No file is left either.
 //   6. the same for every file of the cluster steps (macOS: of the packs store; the single file needs hard links, which
 //      its SMB mounts do not have), and the same step again on what a killed run left, whose error nobody was told: it succeeds.
 // Then the same inputs convert without a limit: exit code 0, and level 0 equals the input.
@@ -74,16 +74,16 @@ static std::vector<uint16_t> makeVolume(uint64_t seed){
 }
 
 // <dir>/<name>.zarr: F order, uncompressed 128x128x64 chunks.
-static bool writeZarr(const fs::path& dir, const std::string& name, const std::vector<uint16_t>& v){
+template<class T> static bool writeZarr(const fs::path& dir, const std::string& name, const std::vector<T>& v, const char* dtype = "<u2"){
     fs::create_directories(dir);
     std::vector<uint64_t> shape = {X, Y, Z}, chunks = {128, 128, 64};
     zarr Zw;
     Zw.set_fileName((dir/(name + ".zarr")).string());
     Zw.set_cname("none"); Zw.set_order("F");
-    Zw.set_chunks(chunks); Zw.set_dimension_separator("."); Zw.set_dtype("<u2"); Zw.set_shape(shape);
+    Zw.set_chunks(chunks); Zw.set_dimension_separator("."); Zw.set_dtype(dtype); Zw.set_shape(shape);
     Zw.write_zarray();
     Zw.set_chunkInfo({0, 0, 0}, shape);
-    if(parallelWriteZarr(Zw, (void*)v.data(), {0, 0, 0}, shape, shape, 16, false, false, false)){
+    if(parallelWriteZarr(Zw, (void*)v.data(), {0, 0, 0}, shape, shape, 8*sizeof(T), false, false, false)){
         std::printf("  FAIL: Zarr write of %s failed: %s\n", name.c_str(), Zw.get_errString().c_str());
         return false;
     }
@@ -276,9 +276,9 @@ static void expectWriteFailure(const std::string& what, const std::string& exe, 
 }
 
 // A run without a limit: exit 0 and (one timepoint) level 0 equal to the input. Returns the file size.
-static uintmax_t expectSuccess(const std::string& what, const std::string& exe, const fs::path& in,
+template<class T = uint16_t> static uintmax_t expectSuccess(const std::string& what, const std::string& exe, const fs::path& in,
                                const fs::path& out, const std::vector<std::string>& extra, int threads,
-                               const std::vector<const std::vector<uint16_t>*>& inputs){
+                               const std::vector<const std::vector<T>*>& inputs){
     std::printf("[%s]\n", what.c_str());
     const int before = gFailures;
     fs::remove_all(out); fs::create_directories(out);
@@ -292,7 +292,7 @@ static uintmax_t expectSuccess(const std::string& what, const std::string& exe, 
         for(size_t t = 0; t < inputs.size(); t++){
             ImsVolumeInfo info;
             std::vector<uint8_t> got = imsReadVolume(ims, 0, (int)t, 0, info);
-            check(got.size() == inputs[t]->size()*2 && std::memcmp(got.data(), inputs[t]->data(), got.size()) == 0,
+            check(got.size() == inputs[t]->size()*sizeof(T) && std::memcmp(got.data(), inputs[t]->data(), got.size()) == 0,
                   "timepoint " + std::to_string(t) + ": level 0 differs from the input" +
                   (info.error.empty() ? "" : " (" + info.error + ")"));
         }
@@ -317,6 +317,28 @@ struct Shim {
     }
     ~Shim(){ unsetenv(kPreload); unsetenv("PIW_FAILSHIM"); unsetenv("PIW_FAILSHIM_SMB"); }
 };
+
+// 2 and 5 for another sample type (dtype: the Zarr's name of it), with each writer: the limit one byte below the complete
+// file, and the faults of the disk. PIW_ENGINE is left set.
+struct Fault { const char* writer; const char* fault; const char* smb; };
+template<class T> static void otherType(const std::string& name, const char* dtype, const std::string& exe, const std::string& shim,
+                                        const std::vector<uint16_t>& v0, const std::vector<Fault>& faults, const fs::path& work){
+    const std::vector<T> v(v0.begin(), v0.end());
+    const fs::path in = work/("in_" + name);
+    if(!writeZarr(in, "CamA_t0000", v, dtype)){ ++gFailures; return; }
+    for(const char* writer : {"", "iw"}){
+        setenv("PIW_ENGINE", writer, 1);
+        const std::string what = ", one thread, " + name + (*writer ? ", ImarisWriter" : "");
+        const uintmax_t full = expectSuccess<T>("no limit" + what, exe, in, work/("out_full_" + name), {}, 1, {&v});
+        if(full > 1) expectWriteFailure("file-size limit of the complete size - 1" + what, exe, in, work/("out_short_" + name), {}, (rlim_t)(full - 1), 1);
+    }
+    for(const Fault& f : faults){
+        setenv("PIW_ENGINE", f.writer, 1);
+        const Shim on(shim, std::string(f.fault) + ":.ims.partial", f.smb);
+        expectWriteFailure(std::string("full disk told late, or a file that cannot be asked about, ") + f.fault + (*f.smb ? ", as on SMB" : "") + ", " + name + (*f.writer ? ", ImarisWriter" : ""),
+                           exe, in, work/("out_late_" + name), {}, 0, 0);
+    }
+}
 
 // 6. The cluster steps. Each file they write is asked about; each question has a case here. lost: the step fails and says
 // why. again: the same step on the file that is there, with an error of an earlier run that nobody was told: it succeeds.
@@ -500,7 +522,7 @@ int main(int argc, char** argv){
         // The second close is the last: the engine closes the file after the chunks and after the structure; ImarisWriter
         // creates the file, closes it and opens it again. smb: the error comes so many ms after the close, too late for
         // the question before the check of the file, and in time for the one after it.
-        const struct { const char* writer; const char* fault; const char* smb; } cases[] = {
+        const std::vector<Fault> cases = {
 #ifdef __APPLE__
             {"", "late:2", ""}, {"iw", "late:2", ""}, {"iw", "refuse:1", ""}};
 #else
@@ -513,6 +535,8 @@ int main(int argc, char** argv){
             expectWriteFailure(std::string("full disk told late, or a file that cannot be asked about, ") + c.fault + (*c.smb ? ", as on SMB" : "") + (*c.writer ? ", ImarisWriter" : ""),
                                exe, one, work/"out_late", {}, 0, 0);
         }
+        otherType<float>("float32", "<f4", exe, shim, v0, cases, work);
+        otherType<uint32_t>("uint32", "<u4", exe, shim, v0, cases, work);
         if(set) setenv("PIW_ENGINE", engine.c_str(), 1);
         else unsetenv("PIW_ENGINE");
         clusterSteps(exe, shim, one, work);

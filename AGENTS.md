@@ -175,7 +175,7 @@ libuuid step calls make). Without the two `PIW_` options it builds only the prog
 ```sh
 ctest --test-dir build -N  # lists the tests; -R <name> runs one
 ctest --test-dir build -R roundtrip --output-on-failure  # quick: seconds
-ctest --test-dir build --output-on-failure  # the suite: about 2 min on 8 cores
+ctest --test-dir build --output-on-failure  # the suite: about 4 min on 8 cores
 ctest --test-dir build -R runtimeIsolation -V --no-tests=error  # what each binary binds to the readers
 ```
 
