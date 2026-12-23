@@ -567,6 +567,7 @@ Status pipelineOf(hid_t aDataset, const std::string& aPath, Pipeline& aPipeline)
     if(!vPlist.valid()) return Status(Code::ReadFailed, "could not read the creation properties of " + aPath);
     if(H5Pget_layout(vPlist) != H5D_CHUNKED) return Status(Code::Unsupported, aPath + " is not chunked.");
     const int vCount = H5Pget_nfilters(vPlist);
+    if(vCount < 0) return Status(Code::ReadFailed, "could not read the filters of " + aPath);
     for(int i = 0; i < vCount; ++i){
         unsigned vFlags = 0, vConfig = 0;
         size_t vNValues = 8;
@@ -1028,6 +1029,20 @@ Status datasetLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepo
     return dataTypeOf(vData, vPath, aType);
 }
 
+// The stored size of the chunk at aOffset (z, y, x), 0 for one that was never written: HDF5 finds that without an error
+// and gives no address. A failure is a chunk index that cannot be read, which does not say whether the chunk is there.
+Status lookUpChunk(hid_t aDataset, const std::string& aPath, const hsize_t aOffset[3], hsize_t& aStored){
+    unsigned vMask = 0;
+    haddr_t vAddress = HADDR_UNDEF;
+    aStored = 0;
+    if(H5Dget_chunk_info_by_coord(aDataset, aOffset, &vMask, &vAddress, &aStored) < 0){
+        return Status(Code::ReadFailed, "could not look up a chunk of " + aPath + " at (x, y, z) " + std::to_string(aOffset[2]) + "," +
+                      std::to_string(aOffset[1]) + "," + std::to_string(aOffset[0]) + ": its chunk index is damaged or cannot be read");
+    }
+    if(vAddress == HADDR_UNDEF) aStored = 0;
+    return Status();
+}
+
 Status readLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepoint, unsigned aChannel,
                   const uint64_t aStart[3], const uint64_t aEnd[3], DataType aType, void* aOut,
                   const int64_t aStride[3], int aThreads){
@@ -1136,8 +1151,6 @@ Status readLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepoint
         for(uint64_t vY = vFirst[1]; vY <= vLast[1] && vError.empty(); ++vY){
             for(uint64_t vX = vFirst[0]; vX <= vLast[0]; ++vX){
                 hsize_t vOffset[3] = {vZ*vChunk[2], vY*vChunk[1], vX*vChunk[0]};
-                unsigned vMask = 0;
-                haddr_t vAddress = HADDR_UNDEF;
                 hsize_t vStored = 0;
                 vBatch.push_back(Raw());
                 Raw& vRaw = vBatch.back();
@@ -1145,8 +1158,9 @@ Status readLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepoint
                 vRaw.origin[1] = vOffset[1];
                 vRaw.origin[2] = vOffset[0];
                 vRaw.mask = 0;
-                vRaw.stored = H5Dget_chunk_info_by_coord(vData, vOffset, &vMask, &vAddress, &vStored) >= 0 &&
-                              vAddress != HADDR_UNDEF && vStored > 0;
+                vStatus = lookUpChunk(vData, vPath, vOffset, vStored);
+                if(!vStatus.ok()) return vStatus;
+                vRaw.stored = vStored > 0;
                 if(vRaw.stored){
                     vRaw.bytes.resize((size_t)vStored);
                     uint32_t vReadMask = 0;

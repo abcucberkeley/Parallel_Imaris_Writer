@@ -856,6 +856,12 @@ if(PIW_BUILD_TESTS)
     target_include_directories(memoryTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
     set_tests_properties(memory PROPERTIES TIMEOUT 600)
 
+    # Reads of a file with a damaged chunk index (an error, never zeros) and of one with chunks never written (zeros).
+    # Links the core like apiEquivalence.
+    piw_add_test(readError tests/readerrortest.cpp LIBS ${PIW_LINK_LIBRARIES})
+    target_sources(readErrorTest PRIVATE $<TARGET_OBJECTS:piw_core>)
+    target_include_directories(readErrorTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
+
     # imscompare: compares two .ims files chunk by chunk (--all: also the metadata),
     # --map (t,c) pairs between files, or checks one (--deep). A test and validation
     # tool (HDF5 + lz4 only): staged next to the test binaries, never released.

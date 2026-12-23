@@ -47,7 +47,8 @@ Sections:
               on Windows the rename waits for a target held 0.3 s, and fails after about 2 s (the
               temporary file kept and named) for one held 3 s
   h5py        with h5py and hdf5plugin installed: every level read through h5py equals read_ims;
-              ims_info of a file whose linked part is missing (an error), read_ims of big-endian data
+              ims_info of a file whose linked part is missing (an error), read_ims of big-endian data,
+              a file with a damaged chunk index raises, chunks never written read as zeros
   importorder with scipy, cpp-zarr and cpp-tiff installed: this package imported and used after
               numpy, scipy, cppzarr and cpptiff were used, and before (fresh processes)
   fork        (Linux, macOS) after a write, a write in a child made by os.fork() ends within 60 s;
@@ -1590,6 +1591,27 @@ def test_h5py(tmp):
             del group['Data']
             group.create_dataset('Data', data=data.astype(data.dtype.newbyteorder('>')), chunks=chunks, **hdf5plugin.LZ4())
         check(np.array_equal(piw.read_ims(f), a), f'read_ims of big-endian {np.dtype(dtype).name} data')
+    # A damaged chunk index is an error, not zeros; chunks that were never written are zeros (tests/readerrortest.cpp)
+    a = 1 + np.arange(32*64*64, dtype=np.uint32).reshape(32, 64, 64) % 60000
+    for every, name in ((1, 'damaged'), (2, 'sparse')):
+        f, expected = os.path.join(tmp, name + '.ims'), np.zeros(a.shape, np.uint16)
+        with h5py.File(f, 'w', libver=('v108', 'v108')) as h:
+            g = h.create_group('DataSet/ResolutionLevel 0/TimePoint 0/Channel 0')
+            for axis, n in zip('XYZ', (64, 64, 32)):
+                g.attrs.create('ImageSize' + axis, np.array([c.encode() for c in str(n)], dtype='S1'))
+            d = g.create_dataset('Data', a.shape, '<u2', chunks=(4, 4, 4))
+            for z in range(0, 32, 4*every):
+                d[z:z + 4] = expected[z:z + 4] = a[z:z + 4]
+        same = np.array_equal(piw.read_ims(f, order='F'), np.transpose(expected, (2, 1, 0)))
+        check(same, f'a file of 4 x 4 x 4 chunks, 1 of {every} layers of them written: read_ims gives them, and zeros elsewhere')
+        if name == 'damaged':
+            with open(f, 'r+b') as h:
+                data = h.read()
+                at = [m.start() for m in re.finditer(rb'TREE\x01\x00', data)]     # the leaves; a key's z is 32 bytes behind
+                at = max(at, key=lambda p: int.from_bytes(data[p + 32:p + 40], 'little'))
+                h.seek(at)
+                h.write(b'XXXX')
+            raises(RuntimeError, lambda: piw.read_ims(f), 'read_ims of a file with a damaged chunk index')
 
 
 # ---- importorder
