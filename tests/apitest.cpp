@@ -1445,6 +1445,7 @@ struct Timed {
     int cancelAt = 0;          // 0: never
     int sleepMs = 0;           // per poll, so that the conversion lasts long enough for the helper to run
     bool sawHelper = false;
+    int looks = 0;             // for the helper, in all polls
     int timingCalls = 0;
     double read = -1, feed = -1, finish = -1, verify = -1;
 };
@@ -1482,7 +1483,15 @@ static int onTimedCancel(void* user){
     Timed* t = (Timed*)user;
     const int n = ++t->polls;
     if(t->sleepMs) std::this_thread::sleep_for(std::chrono::milliseconds(t->sleepMs));
-    if(helperThreads() > 0) t->sawHelper = true;
+#if defined(__linux__)
+    // One look can miss a thread that runs: a listing of /proc/self/task skips entries when other threads end meanwhile.
+    // The helper runs until it is stopped, so more looks find it, and none finds one that never started.
+    while(!t->sawHelper && t->looks < 500){
+        ++t->looks;
+        t->sawHelper = helperThreads() > 0;
+        if(!t->sawHelper) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+#endif
     return t->cancelAt > 0 && n >= t->cancelAt;
 }
 static void onTiming(double read, double feed, double finish, double verify, void* user){

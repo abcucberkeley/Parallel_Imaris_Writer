@@ -500,6 +500,14 @@ static void setupTests(const std::string& exe, const fs::path& work){
         check(rc == 1 && text.find("ERROR: ") != std::string::npos && text.find(k.want) != std::string::npos && text.find(named) != std::string::npos &&
               !fs::exists(in/"wd"/"manifest.json"), std::string(k.name) + (odd ? ", the second" : ", the first") + ": refused (" + text + ")");
     }
+    // a name that matches two patterns, as in the converter
+    const fs::path in = dir/"patterns";
+    fs::create_directories(in);
+    for(int t = 0; t < 2; ++t) writeInput(in/("CamA_t" + std::to_string(t)), image("uint16", 40, 50, 12, 1), "zarr");
+    const int rc = runExe(exe, "setup \"" + native(in) + "\" CamA,Cam \"" + native(in/"wd") + "\" 64,64,64 --store packs", in/"setup.log");
+    const std::string text = readText(in/"setup.log");
+    check(rc == 1 && text.find("matches both pattern \"CamA\" and pattern \"Cam\"") != std::string::npos && !fs::exists(in/"wd"/"manifest.json"),
+          "a name that matches two patterns: refused (" + text + ")");
 }
 
 static void folderTests(const std::string& exe, const fs::path& work){

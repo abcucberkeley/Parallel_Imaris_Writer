@@ -200,7 +200,7 @@ static void twoPlansTests(const fs::path& work){
     for(int s = 0; s < 2; ++s){ in[s] = work/("set" + std::to_string(s) + ".zarr"); writeZarr(in[s], data[s]); }
     const int rounds = 40;
     for(const std::string& stage : {std::string(), (work/"stage").string()}){
-        int right = 0, failed = 0, memory = 0;
+        int right = 0, failed = 0, memory = 0, sameName = 0;
         for(int r = 0; r < rounds; ++r){
             fs::path wd[2]; piw::Status s[2]; piw::ClusterTaskResult res[2];
             for(int i = 0; i < 2; ++i){
@@ -214,6 +214,7 @@ static void twoPlansTests(const fs::path& work){
             together([&]{ task(0); }, [&]{ task(1); });
             for(int i = 0; i < 2; ++i){
                 memory += res[i].memoryStage;
+                if(i && s[0].ok() && s[1].ok()) sameName += res[0].part == res[1].part;
                 if(s[i].ok()) s[i] = piw::clusterFinish(wd[i].string(), "");
                 if(!s[i].ok()){ if(!failed++) std::printf("  %s\n", s[i].message.c_str()); continue; }
                 right += holds(wd[i]/"output.ims", data[i]);
@@ -222,6 +223,7 @@ static void twoPlansTests(const fs::path& work){
         check(right == 2*rounds, (stage.empty() ? "staged where the task decides (" + std::to_string(memory) + " in memory): "
                                                 : std::string("staged in one folder: ")) + std::to_string(right) + " of " + std::to_string(2*rounds) +
               " files hold their own dataset, " + std::to_string(failed) + " failed");
+        check(!sameName, "the two tasks' parts have names of their own (" + std::to_string(sameName) + " times the same)");
     }
     check(fs::is_empty(work/"stage"), "no staged part is left");
 

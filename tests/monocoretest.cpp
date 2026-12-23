@@ -49,6 +49,7 @@ int main(){ std::printf("monoCoreTest: skipped (the single-file cluster output i
 #include <thread>
 #include <vector>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <ftw.h>
 #include <sys/resource.h>
@@ -428,17 +429,41 @@ static int claimsCheck(const std::string& dir,const std::string& resdir,uint64_t
         (unsigned long long)endOff,(int)sealed,ok?"OK":"FAILED");
     return ok?0:1;
 }
+#if defined(__linux__) && defined(F_OFD_GETLK)
+// This program's close, in place of the C library's, which it calls. Closing any descriptor of a file gives up the
+// process's fcntl locks on it, so no thread may close the journal (gJournal) while another one has it locked. A lock of
+// the open file (OFD) conflicts with those of the process too: asking for one shows whether there is one.
+static std::atomic<uint64_t> gJournal(0), gCloses(0), gLost(0);
+extern "C" __attribute__((visibility("default"))) int close(int fd){
+    struct stat st;
+    if(gJournal&&fstat(fd,&st)==0&&(uint64_t)st.st_ino==gJournal){
+        struct flock fl; memset(&fl,0,sizeof fl); fl.l_type=F_WRLCK; fl.l_whence=SEEK_SET;
+        gCloses++;
+        if(fcntl(fd,F_OFD_GETLK,&fl)==0&&fl.l_type!=F_UNLCK) gLost++;
+    }
+    return ((int (*)(int))dlsym(RTLD_NEXT,"close"))(fd);
+}
+static void watchJournal(const std::string& path){ struct stat st; gJournal=!path.empty()&&stat(path.c_str(),&st)==0?(uint64_t)st.st_ino:0; }
+#endif
 // Threads of one process claim at once (fcntl's locks belong to the process), each with an object of its own that it
 // closes and opens again: every range is its owner's alone.
 static void testThreadClaims(const std::string& work,const std::string& mode){
     const int NT=4, NCLAIMS=60;
     const std::string dir=work+"/thread_claims_"+mode+"/mono"; std::string e;
     std::vector<std::string> errs((size_t)NT); std::vector<std::thread> th; std::atomic<int> ready(0);
+#if defined(__linux__) && defined(F_OFD_GETLK)
+    { MonoClaims first; CHECK(first.open(dir,mode,&e),"open %s: %s",mode.c_str(),e.c_str()); }
+    gCloses=0; gLost=0; if(mode=="fcntl") watchJournal(dir+"/claims.journal");
+#endif
     for(int w=0;w<NT;w++) th.push_back(std::thread([&,w](){
         ready++; while(ready<NT) std::this_thread::yield();
         for(int i=0;i<NCLAIMS&&errs[(size_t)w].empty();i++){ MonoClaims cl; MonoClaim c; std::string x;
             if(!cl.open(dir,mode,&x)||!cl.claim(ownerName((uint64_t)w,(uint64_t)i),claimBytes((uint64_t)w,(uint64_t)i),c,&x)) errs[(size_t)w]=x; } }));
     for(std::thread& t:th) t.join();
+#if defined(__linux__) && defined(F_OFD_GETLK)
+    watchJournal("");
+    CHECK(gLost==0&&(mode!="fcntl"||gCloses==(uint64_t)(NT*NCLAIMS)),"the journal closed %llu times, %llu while another thread had its lock",(unsigned long long)gCloses,(unsigned long long)gLost);
+#endif
     for(const std::string& x:errs) CHECK(x.empty(),"%s claims of %d threads: %s",mode.c_str(),NT,x.c_str());
     MonoClaims cl; std::vector<MonoClaim> all; bool sealed=false;
     CHECK(cl.open(dir,"",&e)&&cl.list(all,&sealed,&e)&&all.size()==(size_t)(NT*NCLAIMS),"%s claims of %d threads: %zu records of %d (%s)",mode.c_str(),NT,all.size(),NT*NCLAIMS,e.c_str());
