@@ -484,6 +484,17 @@ static void claimsPart(const std::string& claims, const fs::path& blob){
         return gGotBy && !same ? std::string("other claims") : std::string(); };
     sweep(s);
 
+    // fcntl claims: the same object works after a call that ran out of memory while it had the journal's lock
+    MonoClaims journal;
+    MonoClaim one;
+    mustBeOk(asStatus([&](std::string* e){ return journal.open(blob.string() + "_claims", "fcntl", e) && journal.claim("a", 4096, one, e) && journal.claim("b", 8192, one, e); }), "the journal's claims");
+    s = Sweep();
+    s.name = "journal"; s.least = 1; s.leastLarge = 0;
+    s.begin = [&]{ list.clear(); };
+    s.call = [&]{ return asStatus([&](std::string* e){ bool sealed; return journal.list(list, &sealed, e); }); };
+    s.after = [&]{ return std::string(gGotBy && (list.size() != 2 || list[1].owner != "b") ? "other claims" : ""); };
+    sweep(s);
+
     std::vector<uint8_t> data(200000);
     for(size_t i = 0; i < data.size(); ++i) data[i] = (uint8_t)(i*7 + i/251);
     s = Sweep();

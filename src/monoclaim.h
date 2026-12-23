@@ -84,7 +84,8 @@ private:
     bool readHeader(uint64_t* count, uint64_t* endOffset, bool* sealed, std::string* err);
     std::string dir_, mode_;
     int jfd_;
-    uint64_t tailHint_, seq_;
+    uint64_t tailHint_;
+    std::unique_lock<std::mutex> held_;   // fcntl: the process's own lock (lockJournal)
 };
 
 // Writes one blob (the bytes appended, in order) at offset into a claimed range of capacity bytes.

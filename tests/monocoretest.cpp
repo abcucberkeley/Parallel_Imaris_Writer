@@ -14,6 +14,7 @@
 //   claims    : both mechanisms (link, fcntl): 8 forked processes x 200 claims -> a gap-free journal holding
 //               every process's claims once; idempotent re-claims, a size mismatch, a claimer that died before
 //               writing its receipt, find() without a receipt, the seal (idempotent; later claims fail).
+//               And 4 threads of one process that claim at once, each with its own object.
 //
 //   usage: monoCoreTest <workdir>
 //          monoCoreTest --bench <file> <cz,cy,cx> [-v] <count:nz,ny,nx>...   index-pass benchmark: count
@@ -35,6 +36,7 @@ int main(){ std::printf("monoCoreTest: skipped (the single-file cluster output i
 #include "hdf5.h"
 #include <lz4.h>
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -44,6 +46,7 @@ int main(){ std::printf("monoCoreTest: skipped (the single-file cluster output i
 #include <map>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 #include <dirent.h>
 #include <fcntl.h>
@@ -425,6 +428,21 @@ static int claimsCheck(const std::string& dir,const std::string& resdir,uint64_t
         (unsigned long long)endOff,(int)sealed,ok?"OK":"FAILED");
     return ok?0:1;
 }
+// Threads of one process claim at once (fcntl's locks belong to the process), each with an object of its own that it
+// closes and opens again: every range is its owner's alone.
+static void testThreadClaims(const std::string& work,const std::string& mode){
+    const int NT=4, NCLAIMS=60;
+    const std::string dir=work+"/thread_claims_"+mode+"/mono"; std::string e;
+    std::vector<std::string> errs((size_t)NT); std::vector<std::thread> th; std::atomic<int> ready(0);
+    for(int w=0;w<NT;w++) th.push_back(std::thread([&,w](){
+        ready++; while(ready<NT) std::this_thread::yield();
+        for(int i=0;i<NCLAIMS&&errs[(size_t)w].empty();i++){ MonoClaims cl; MonoClaim c; std::string x;
+            if(!cl.open(dir,mode,&x)||!cl.claim(ownerName((uint64_t)w,(uint64_t)i),claimBytes((uint64_t)w,(uint64_t)i),c,&x)) errs[(size_t)w]=x; } }));
+    for(std::thread& t:th) t.join();
+    for(const std::string& x:errs) CHECK(x.empty(),"%s claims of %d threads: %s",mode.c_str(),NT,x.c_str());
+    MonoClaims cl; std::vector<MonoClaim> all; bool sealed=false;
+    CHECK(cl.open(dir,"",&e)&&cl.list(all,&sealed,&e)&&all.size()==(size_t)(NT*NCLAIMS),"%s claims of %d threads: %zu records of %d (%s)",mode.c_str(),NT,all.size(),NT*NCLAIMS,e.c_str());
+}
 static void testClaims(const std::string& work,const std::string& mode){
     const int NPROC=8; const uint64_t NCLAIMS=200;
     std::printf("[claims %s] %d processes x %llu claims\n",mode.c_str(),NPROC,(unsigned long long)NCLAIMS);
@@ -561,6 +579,8 @@ int main(int argc,char** argv){
     testNegative(work);
     testClaims(work,"link");
     testClaims(work,"fcntl");
+    testThreadClaims(work,"link");
+    testThreadClaims(work,"fcntl");
     std::printf("monocoretest %s (%d failures, %.1f s)\n",gFail?"FAILED":"PASSED",gFail,secs()-t0);
     if(!gFail) rmrf(work);
     return gFail?1:0;

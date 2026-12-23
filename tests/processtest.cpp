@@ -1,14 +1,22 @@
 // Calls of the library that share one process: what one does must not reach into another. Links the core objects like
 // apitest, and makes its own data.
+//   two plans   : tasks of two series plans of the same shape run at the same time in two threads, staged in memory
+//                 (/dev/shm, where the machine has room) and in one shared folder, many times: each finished file holds
+//                 its own dataset's voxels; and the same tile of a packs plan twice at once: both calls succeed (Linux
+//                 and macOS)
+//   stale parts : a task removes from /dev/shm the parts of killed processes, under the names of 1.4.0 too, and
+//                 leaves those of running ones and of another container's processes (Linux, when it stages there)
 //   setup       : no thread can be started: the calling thread reads the inputs (Linux and macOS)
 //   forkomp     : setup in a child of a process that has used OpenMP (a region of its own, a conversion, setup, a worker)
 //                 ends (Linux and macOS)
-//   usage: processTest <parallelimariswriter> [workdir [setup|forkomp]]
+//   usage: processTest <parallelimariswriter> [workdir]
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -18,9 +26,11 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <utime.h>
 #include <omp.h>
 #endif
 #include "parallelimariswriter.h"
+#include "parallel.h"
 #include "imsutil.h"
 #include "zarr.h"
 #include "parallelwritezarr.h"
@@ -34,8 +44,8 @@ static bool check(bool ok, const std::string& what){
     std::fflush(stdout);
     return ok;
 }
+static std::string native(const fs::path& p){ return fs::path(p).make_preferred().string(); }
 
-#ifndef _WIN32
 static const uint64_t X = 60, Y = 50, Z = 40;
 static std::vector<uint16_t> volume(int seed, uint64_t nx = X, uint64_t ny = Y, uint64_t nz = Z){
     std::vector<uint16_t> v(nx*ny*nz);
@@ -52,6 +62,19 @@ static void writeZarr(const fs::path& path, const std::vector<uint16_t>& buf, ui
     if(parallelWriteZarr(Zw, (void*)buf.data(), {0, 0, 0}, shape, shape, 16, false, false, false)){
         std::fprintf(stderr, "Zarr write failed: %s\n", Zw.get_errString().c_str()); std::exit(1); }
 }
+static bool holds(const fs::path& ims, const std::vector<uint16_t>& v){
+    ImsVolumeInfo info;
+    const std::vector<uint8_t> b = imsReadVolume(ims, 0, 0, 0, info);
+    return b.size() == v.size()*2 && !std::memcmp(b.data(), v.data(), b.size());
+}
+// Calls aFirst and aSecond in two threads that start together.
+template<class A, class B> static void together(A aFirst, B aSecond){
+    std::atomic<int> ready(0);
+    auto start = [&]{ ++ready; while(ready < 2) std::this_thread::yield(); };
+    std::thread t([&]{ start(); aFirst(); });
+    start(); aSecond();
+    t.join();
+}
 
 // The command line in this process
 static int run(std::vector<std::string> args){
@@ -62,6 +85,7 @@ static int run(std::vector<std::string> args){
     return piw::runCli((int)args.size(), argv.data());
 }
 
+#ifndef _WIN32
 // A child's exit code; -1 when it did not end within aSeconds (it is killed).
 static int waitChild(pid_t aChild, double aSeconds){
     int status = 0;
@@ -131,20 +155,108 @@ static void forkOmpTests(const fs::path& work){
     }
 }
 
+static piw::ClusterPlanOptions planOptions(const fs::path& wd, const fs::path& zarrFile){
+    piw::ClusterPlanOptions o;
+    o.workdir = wd.string();
+    o.convert.reader = "zarr"; o.convert.files = {{zarrFile.string()}};
+    o.convert.startTime = "2021-03-04 05:06:07";
+    return o;
+}
+static void twoPlansTests(const fs::path& work){
+    std::printf("[tasks of two plans in two threads]\n");
+    const std::vector<uint16_t> data[2] = {volume(0), volume(1)};
+    fs::path in[2];
+    for(int s = 0; s < 2; ++s){ in[s] = work/("set" + std::to_string(s) + ".zarr"); writeZarr(in[s], data[s]); }
+    const int rounds = 40;
+    for(const std::string& stage : {std::string(), (work/"stage").string()}){
+        int right = 0, failed = 0, memory = 0;
+        for(int r = 0; r < rounds; ++r){
+            fs::path wd[2]; piw::Status s[2]; piw::ClusterTaskResult res[2];
+            for(int i = 0; i < 2; ++i){
+                wd[i] = work/("plan" + std::to_string(i));
+                fs::remove_all(wd[i]);
+                s[i] = piw::clusterPlan(planOptions(wd[i], in[i]));
+            }
+            auto task = [&](int i){
+                piw::ClusterTaskOptions o; o.numThreads = 1; o.stageDir = stage;
+                if(s[i].ok()) s[i] = piw::clusterTask(wd[i].string(), "convert", 0, o, &res[i]); };
+            together([&]{ task(0); }, [&]{ task(1); });
+            for(int i = 0; i < 2; ++i){
+                memory += res[i].memoryStage;
+                if(s[i].ok()) s[i] = piw::clusterFinish(wd[i].string(), "");
+                if(!s[i].ok()){ if(!failed++) std::printf("  %s\n", s[i].message.c_str()); continue; }
+                right += holds(wd[i]/"output.ims", data[i]);
+            }
+        }
+        check(right == 2*rounds, (stage.empty() ? "staged where the task decides (" + std::to_string(memory) + " in memory): "
+                                                : std::string("staged in one folder: ")) + std::to_string(right) + " of " + std::to_string(2*rounds) +
+              " files hold their own dataset, " + std::to_string(failed) + " failed");
+    }
+    check(fs::is_empty(work/"stage"), "no staged part is left");
+
+    // the same tile twice at once
+    int bad = 0;
+    for(int r = 0; r < 3*rounds; ++r){
+        const fs::path wd = work/"tiles";
+        fs::remove_all(wd);
+        piw::ClusterPlanOptions o = planOptions(wd, in[0]);
+        o.kind = "tiles"; o.store = "packs"; for(uint64_t& n : o.tileSize) n = 64;
+        piw::Status s = piw::clusterPlan(o), s1, s2;
+        piw::ClusterTaskOptions to; to.numThreads = 1;
+        together([&]{ s1 = piw::clusterTask(wd.string(), "level0", 0, to); }, [&]{ s2 = piw::clusterTask(wd.string(), "level0", 0, to); });
+        for(const piw::Status& x : {s, s1, s2}) if(!x.ok()){ if(!bad++) std::printf("  %s\n", x.message.c_str()); }
+        if(s.ok() && s1.ok() && s2.ok() && r%20 == 0) bad += !piw::clusterFinish(wd.string(), "").ok() || !holds(wd/"output.ims", data[0]);
+    }
+    check(!bad, "the same tile of a packs plan twice at once: " + std::to_string(bad) + " failures");
+}
+
+static void stalePartTests(const fs::path& work){
+#ifdef __linux__
+    std::printf("[parts of other processes in /dev/shm]\n");
+    const pid_t child = fork();
+    if(child == 0) _exit(0);
+    int status = 0; waitpid(child, &status, 0);          // a process id that no longer runs
+    struct stat ns;
+    if(stat("/proc/self/ns/pid", &ns) != 0){ std::printf("  skip: no /proc/self/ns/pid\n"); return; }
+    const std::string own = std::to_string((unsigned long long)ns.st_ino), other = std::to_string((unsigned long long)ns.st_ino + 1),
+                      dead = "/dev/shm/piw_part_" + std::to_string((long)child), live = "/dev/shm/piw_part_" + std::to_string((long)getpid());
+    struct Part { std::string path; bool old, stays; const char* what; };
+    const std::vector<Part> parts = {
+        {dead + "_t7_c0.ims", false, false, "1.4.0's name, a process that ended"},
+        {live + "_t7_c0.ims", false, true, "1.4.0's name, a running process"},
+        {dead + "_" + own + "_test_t7_c0.ims.partial", false, false, "a process that ended"},
+        {live + "_" + own + "_test_t7_c0.ims", true, true, "a running process, 2 days old"},
+        {dead + "_" + other + "_test_t7_c0.ims", false, true, "another container's process"},
+        {dead + "_" + other + "_old_t7_c0.ims", true, false, "another container's process, 2 days old"}};
+    for(const Part& p : parts){
+        std::ofstream(p.path) << "x";
+        if(p.old){ struct utimbuf t; t.actime = t.modtime = time(NULL) - 2*86400; utime(p.path.c_str(), &t); }
+    }
+    writeZarr(work/"stale.zarr", volume(3));
+    piw::Status s = piw::clusterPlan(planOptions(work/"stale", work/"stale.zarr"));
+    piw::ClusterTaskResult res;
+    if(s.ok()) s = piw::clusterTask((work/"stale").string(), "convert", 0, piw::ClusterTaskOptions(), &res);
+    check(s.ok(), "a task (" + s.message + ")");
+    if(!res.memoryStage) std::printf("  skip: this machine has no room to stage in memory\n");
+    else for(const Part& p : parts) check(fs::exists(p.path) == p.stays, std::string(p.what) + ": the part " + (p.stays ? "stays" : "is removed"));
+    for(const Part& p : parts) unlink(p.path.c_str());
+#else
+    (void)work;
+#endif
+}
 #endif
 
 int main(int argc, char** argv){
     if(argc < 2){ std::fprintf(stderr, "usage: %s <parallelimariswriter> [workdir]\n", argv[0]); return 2; }
     const fs::path work = argc > 2 ? fs::path(argv[2]) : fs::temp_directory_path()/"piw_processtest";
     fs::remove_all(work); fs::create_directories(work);
-    const std::string only = argc > 3 ? argv[3] : "";
-    auto wanted = [&](const char* name){ return only.empty() || only == name; };
 #ifndef _WIN32
-    if(wanted("setup")) setupThreadTests(work);
-    if(wanted("forkomp")) forkOmpTests(work);
-#else
-    (void)wanted;
-    std::printf("  skip: no fork on Windows\n");
+    twoPlansTests(work);
+    stalePartTests(work);
+#endif
+#ifndef _WIN32
+    setupThreadTests(work);
+    forkOmpTests(work);
 #endif
     if(gFailures == 0){ std::printf("processtest PASSED\n"); fs::remove_all(work); return 0; }
     std::printf("processtest FAILED (%d checks)\n", gFailures);

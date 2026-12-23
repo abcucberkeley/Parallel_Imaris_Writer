@@ -369,14 +369,12 @@ static void clusterSteps(const std::string& exe, const std::string& shim, const 
         }
     };
     const std::vector<std::string> packs = {"--tiles", "512,512,128", "--store", "packs"};
-    const fs::path wdp = work/"wd_packs", outp = work/"packs.ims", pack = wdp/"chunks"/"L0_C0_T0_0.pack";
+    const fs::path wdp = work/"wd_packs", outp = work/"packs.ims";
     lost("packs: the manifest", plan(wdp, packs), "late:1:manifest.json.tmp", "10");             // writeFileAtomic
-    leave(wdp/"manifest.json.tmp");
-    again("packs: the manifest", plan(wdp, packs), "manifest.json.tmp");
+    step("packs: the manifest", plan(wdp, packs), "", "", false);
     lost("packs: a tile's chunks", task(wdp, "level0"), "late:1:.pack.tmp", "10");                // storePack
     step("packs: a tile's chunks that cannot be asked about", task(wdp, "level0"), "refuse:1:.pack.tmp", "", true, "Too many open files");
-    leave(pack.string() + ".tmp");
-    again("packs: a tile's chunks", task(wdp, "level0"), ".pack.tmp");
+    step("packs: a tile's chunks", task(wdp, "level0"), "", "", false);
     others(wdp);
     lost("packs: the output", finish(wdp, outp), "late:1:packs.ims", "60");                       // closeOutput
     check(!fs::exists(outp), "the output of a failed finish was left");

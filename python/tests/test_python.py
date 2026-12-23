@@ -53,7 +53,7 @@ Sections:
               of convert_to_ims of the same inputs and options, and of the same steps through the
               command line; (z, y, x) Zarrs, also with x_on_imaris_x; Ctrl-C stops a task, leaving
               nothing staged; tile plans (single file: every task a process, also through the command
-              line; another chunk_bytes; the packs store); errors
+              line; another chunk_bytes; the packs store); errors; tasks of two plans in two threads
 
 Only NumPy is needed; h5py + hdf5plugin, scipy, cpp-zarr and cpp-tiff are used when installed (a
 line says when a part is skipped). Exits non-zero on any failure.
@@ -75,6 +75,7 @@ import tempfile
 import threading
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import numpy as np
@@ -1834,6 +1835,22 @@ def test_cluster(tmp):
     raises(FileNotFoundError, lambda: piw.cluster_plan(e, folders=inputs, channel_patterns='CamC'),
            'a pattern without a match')
     check(not os.path.exists(e), 'no workdir made by the refused plans')
+
+    # Tasks of two plans of one shape at once in two threads (each file once held the other's voxels in half the runs)
+    vols = [sample((16, 60, 50), np.uint16, seed=70 + i) for i in range(2)]
+    for i in range(2):
+        write_zarr(os.path.join(tmp, f'two{i}.zarr'), np.transpose(vols[i], (1, 2, 0)))
+
+    def series(r, i):
+        wd = os.path.join(tmp, f'two_{r}_{i}')
+        piw.cluster_plan(wd, files=os.path.join(tmp, f'two{i}.zarr'))
+        ready.wait(60)
+        piw.cluster_task(wd, 'convert', 0, num_threads=1)
+        return bool(np.array_equal(piw.read_ims(piw.cluster_finish(wd)['file_name']), vols[i]))
+    ready = threading.Barrier(2)
+    with ThreadPoolExecutor(2) as pool:
+        right = [sum(pool.map(series, (r, r), (0, 1))) for r in range(20)]
+    check(sum(right) == 40, f'tasks of two plans in two threads: {sum(right)} of 40 files hold their own voxels')
 
 
 SECTIONS = [('cli', test_cli), ('convert', test_convert), ('dataset', test_dataset), ('roundtrip', test_roundtrip),

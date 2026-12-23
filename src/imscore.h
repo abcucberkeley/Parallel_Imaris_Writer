@@ -16,6 +16,7 @@
 #include <nlohmann/json.hpp>
 #include "bpDeriche.h"
 #include "imsmeta.h"
+#include "monoidx.h"      // mono_unique_tag
 #include <vector>
 #include <array>
 #include <cmath>
@@ -287,9 +288,9 @@ inline Status makeDirs(const std::string& path){
     if(!isDir(p)) return Status::fail("cannot create directory "+path);
     return Status();
 }
-// write p.tmp, then rename it to p: readers see the old file or the whole new one
+// write a temporary file of its own beside p, then rename it to p: readers see the old file or the whole new one
 inline Status writeFileAtomic(const std::string& p,const void* d,size_t n){
-    std::string t=p+".tmp"; piw::detail::LostWrites::dropOld(t); FILE* f=fopen(t.c_str(),"wb");
+    std::string t=p+".tmp."+mono_unique_tag(); FILE* f=fopen(t.c_str(),"wb");
     if(!f) return Status::fail("cannot create "+t+": "+strerror(errno));
     bool ok=(n==0||fwrite(d,1,n,f)==n); int e=errno; ok=(fclose(f)==0)&&ok;
     if(ok){ e=piw::detail::LostWrites::in(t); ok=e==0; }

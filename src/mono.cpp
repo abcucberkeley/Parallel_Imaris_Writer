@@ -186,7 +186,7 @@ Status checkLayout(const std::string& wd,const std::vector<MonoIdxLevel>& lv,con
             Status s=readLayout(wd,have); if(!s.ok()) return s;
             return compareLayout(have,lv,p,"part "+part);
         }
-        std::string text=layoutText(lv), tmp=monoDir(wd)+"/tmp/layout."+mono_process_tag();
+        std::string text=layoutText(lv), tmp=monoDir(wd)+"/tmp/layout."+mono_unique_tag();
         int fd=open(tmp.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0666);
         if(fd<0) return Status(Code::WriteFailed,"cannot create "+tmp+": "+strerror(errno));
         piw::detail::dropOldErrors(fd);

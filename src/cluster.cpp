@@ -15,12 +15,14 @@
 #include "piwfile.h"
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -262,17 +264,27 @@ double shmFree(){
 #endif
 }
 const char* const SHM_PREFIX="piw_part_";
-// Removes the parts that killed tasks of this user on this machine left in /dev/shm: piw_part_<pid>_... of a pid
-// that no longer runs.
+// The namespace of this process's id (0: unknown): containers on one machine can share /dev/shm, not their ids.
+unsigned long long pidNamespace(){ struct stat st; return stat("/proc/self/ns/pid",&st)==0?(unsigned long long)st.st_ino:0; }
+// A part's name there: piw_part_<pid>_<pid namespace>_<a tag of its own>_t<t>_c<c>.ims (1.4.0 and older:
+// piw_part_<pid>_t<t>_c<c>.ims, so two calls of one process for the same t and c shared it).
+std::string shmPartName(int t,int c){
+    return SHM_PREFIX+std::to_string((long)getpid())+"_"+std::to_string(pidNamespace())+"_"+mono_unique_tag()+"_t"+std::to_string(t)+"_c"+std::to_string(c)+".ims";
+}
+// Removes the parts that killed tasks of this user on this machine left in /dev/shm: those of a pid that no longer
+// runs. A pid of another namespace says nothing here: its part goes once it is a day old (a part is written until it
+// is whole, and placed at once). A task whose part is removed all the same fails, and can be run again.
 void removeStaleShm(){
 #if defined(__linux__)
     DIR* d=opendir("/dev/shm"); if(!d) return;
     const std::unique_ptr<DIR,int(*)(DIR*)> close(d,closedir);
-    const size_t pl=strlen(SHM_PREFIX); struct dirent* e; std::vector<std::string> stale;
+    const size_t pl=strlen(SHM_PREFIX); struct dirent* e; std::vector<std::string> stale; const unsigned long long own=pidNamespace();
     while((e=readdir(d))){ const char* n=e->d_name; if(strncmp(n,SHM_PREFIX,pl)) continue;
         char* end=NULL; long pid=strtol(n+pl,&end,10); if(end==n+pl||*end!='_'||pid<=0) continue;
+        char* nsEnd=NULL; const unsigned long long ns=isdigit((unsigned char)end[1])?strtoull(end+1,&nsEnd,10):own;
         std::string p=std::string("/dev/shm/")+n; struct stat st;
-        if(stat(p.c_str(),&st)==0&&st.st_uid==getuid()&&kill((pid_t)pid,0)!=0&&errno==ESRCH) stale.push_back(p); }
+        if(stat(p.c_str(),&st)!=0||st.st_uid!=getuid()) continue;
+        if(ns!=own?difftime(time(NULL),st.st_mtime)>86400:kill((pid_t)pid,0)!=0&&errno==ESRCH) stale.push_back(p); }
     for(const std::string& p:stale) unlink(p.c_str());
 #endif
 }
@@ -295,7 +307,6 @@ Status seriesTask(const PlanFile& pf,long index,const piw::ClusterTaskOptions& o
     co.files.assign(1,std::vector<std::string>(1,pf.convert.files[(size_t)c][(size_t)t]));
     co.numThreads=T;
     if(o.hasProcessBlock){ co.hasProcessBlock=true; for(int a=0;a<3;a++) co.processBlock[a]=o.processBlock[a]; }
-    char name[160]; snprintf(name,sizeof name,"%s%ld_t%d_c%d.ims",SHM_PREFIX,(long)getpid(),t,c);
     std::string dir=o.stageDir;
     if(dir.empty()){
         const double eb=pf.type==piw::DataType::UInt8?1.0:pf.type==piw::DataType::UInt16?2.0:4.0;
@@ -311,8 +322,8 @@ Status seriesTask(const PlanFile& pf,long index,const piw::ClusterTaskOptions& o
     if(dir.empty()){ s=inWorkdir(); if(!s.ok()) return s; }
     else if(!res.memoryStage){ imscore::Status ms=imscore::makeDirs(dir); if(!ms.ok()) return Status(Code::WriteFailed,ms.message); }
     // a unique name: the same task may run twice at once (also on two nodes, in a shared folder)
-    auto partIn=[&](){ return dir+"/piw_part_"+mono_process_tag()+"_t"+std::to_string(t)+"_c"+std::to_string(c)+".ims"; };
-    std::string part=res.memoryStage?dir+"/"+name:partIn();
+    auto partIn=[&](){ return dir+"/piw_part_"+mono_unique_tag()+"_t"+std::to_string(t)+"_c"+std::to_string(c)+".ims"; };
+    std::string part=res.memoryStage?dir+"/"+shmPartName(t,c):partIn();
     struct Staged { const std::string& file; ~Staged(){ unlink(file.c_str()); } } staged={part};   // removed on every way out
     (void)staged;
     co.outputFile=res.part=part;

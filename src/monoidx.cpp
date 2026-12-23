@@ -2,12 +2,17 @@
 #include "monoidx.h"
 #include "piwfile.h"
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <cctype>
+#include <cstdlib>
 #include <memory>
-#ifndef _WIN32
+#include <random>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -149,21 +154,29 @@ bool mono_read_file(const std::string& path,std::vector<uint8_t>& out,std::strin
     return ok?true:bad(err,"cannot read "+path);
 }
 
+std::string mono_unique_tag(){
+    static std::atomic<uint64_t> calls(0);
+    char h[256]={0};
 #ifdef _WIN32
-std::string mono_process_tag(){ return "local"; }
+    const char* n=getenv("COMPUTERNAME"); if(n) strncpy(h,n,sizeof h-1);
+    const uint64_t pid=(uint64_t)_getpid();
+#else
+    if(gethostname(h,sizeof h-1)!=0) h[0]=0;
+    const uint64_t pid=(uint64_t)getpid();
+#endif
+    std::string t;
+    for(const char* c=h;*c&&t.size()<64;c++) t+=(isalnum((unsigned char)*c)||*c=='-'||*c=='_')?*c:'_';
+    if(t.empty()) t="host";
+    std::random_device rd; const unsigned a=rd(), b=rd(); char r[32]; snprintf(r,sizeof r,"%08x%08x",a,b);
+    return t+"."+u64s(pid)+"."+u64s(++calls)+"."+r;
+}
+#ifdef _WIN32
 bool mono_write_atomic(const std::string& path,const void*,size_t,std::string* err){
     return bad(err,"cannot write "+path+": the single-file cluster output is not supported on this platform");
 }
 #else
-std::string mono_process_tag(){
-    char h[256]={0}; if(gethostname(h,sizeof h-1)!=0) strcpy(h,"host");
-    std::string t;
-    for(const char* c=h;*c&&t.size()<64;c++) t+=(isalnum((unsigned char)*c)||*c=='-'||*c=='_')?*c:'_';
-    if(t.empty()) t="host";
-    return t+"."+u64s((uint64_t)getpid());
-}
 bool mono_write_atomic(const std::string& path,const void* data,size_t n,std::string* err){
-    std::string tmp=path+".tmp."+mono_process_tag();
+    std::string tmp=path+".tmp."+mono_unique_tag();
     int fd=open(tmp.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0666);
     if(fd<0) return bad(err,"cannot create "+tmp+": "+strerror(errno));
     piw::detail::dropOldErrors(fd);

@@ -287,7 +287,7 @@ template<class T> static Status encodeTile(const T* tile,const bpSize td[3],cons
 // packs store: every chunk of the tile in ONE file (body, then the index, then the count), then its histogram;
 // the pack's name is the commit point the monitor waits for.
 static Status storePack(const std::string& cd,int r,int c,int t,long ti,const bpSize cb0[3],const bpSize cb1[3],const TileChunks& o){
-    const std::string pp=packName(cd,r,c,t,ti), ptmp=pp+".tmp"; piw::detail::LostWrites::dropOld(ptmp); FILE* pf=fopen(ptmp.c_str(),"wb");
+    const std::string pp=packName(cd,r,c,t,ti), ptmp=pp+".tmp."+mono_unique_tag(); FILE* pf=fopen(ptmp.c_str(),"wb");
     if(!pf) return Status::fail("cannot create "+ptmp+": "+strerror(errno));
     struct Pack { FILE* f; const std::string& tmp; ~Pack(){ if(f){ fclose(f); removeFileQuiet(tmp); } } } pack={pf,ptmp};   // when something below throws
     std::vector<uint64_t> pidx; bool wok=true; size_t k=0;

@@ -47,13 +47,14 @@ bool mono_idx_read(const std::string& path, MonoIdx& x, std::string* err);
 // The Data dataset geometry of one level.
 MonoGeom mono_idx_geom(const MonoIdxLevel& l);
 
-// Writes a whole file atomically: <path>.tmp.<host>.<pid>, fsync, rename over <path>.
+// Writes a whole file atomically: <path>.tmp.<mono_unique_tag()>, fsync, rename over <path>.
 bool mono_write_atomic(const std::string& path, const void* data, size_t n, std::string* err);
 // Reads a whole file.
 bool mono_read_file(const std::string& path, std::vector<uint8_t>& out, std::string* err);
 // FNV-1a 64 (sidecar, claim and receipt checksums).
 uint64_t mono_fnv1a(const void* data, size_t n, uint64_t h = 14695981039346656037ull);
-// "<host>.<pid>" (file-name safe), to name temporary files uniquely across nodes.
-std::string mono_process_tag();
+// A name of its own for every call, "<host>.<pid>.<n>.<random>" (file-name safe): for temporary files that several
+// threads, processes, containers (which can share a host name and process ids) or nodes make in one folder.
+std::string mono_unique_tag();
 
 #endif

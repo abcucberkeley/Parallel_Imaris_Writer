@@ -3,6 +3,7 @@
 #include "monoidx.h"
 #include "monovfd.h"
 #include "piwfile.h"
+#include "processlock.h"
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -30,7 +31,7 @@ bool bad(std::string* err,const std::string& m){ if(err) *err=m; return false; }
 #ifdef _WIN32
 // ---------------- Windows: not supported ----------------
 namespace { const char* NOSUP="the single-file cluster output is not supported on this platform"; }
-MonoClaims::MonoClaims():jfd_(-1),tailHint_(0),seq_(0){}
+MonoClaims::MonoClaims():jfd_(-1),tailHint_(0){}
 MonoClaims::~MonoClaims(){}
 bool MonoClaims::open(const std::string&,const std::string&,std::string* err){ return bad(err,NOSUP); }
 bool MonoClaims::claim(const std::string&,uint64_t,MonoClaim&,std::string* err){ return bad(err,NOSUP); }
@@ -172,8 +173,15 @@ bool nodeLocalLocks(const std::string& dir,std::string& why){
 }  // namespace
 
 
-MonoClaims::MonoClaims():jfd_(-1),tailHint_(0),seq_(0){}
-MonoClaims::~MonoClaims(){ if(jfd_>=0) close(jfd_); }
+MonoClaims::MonoClaims():jfd_(-1),tailHint_(0){}
+// fcntl locks belong to the process: two threads of one process both get one, and closing any descriptor of the journal
+// gives the process's lock up. So a thread holds this lock too, and takes it to close its descriptor.
+static piw::detail::ProcessLock& journalLock(){ static piw::detail::ProcessLock lock; return lock; }
+MonoClaims::~MonoClaims(){
+    if(jfd_<0) return;
+    try{ if(!held_.owns_lock()) held_=std::unique_lock<std::mutex>(journalLock().mutex()); }catch(...){}   // after a fork: nothing to wait for
+    close(jfd_);
+}
 
 bool MonoClaims::open(const std::string& dir,const std::string& mode,std::string* err){
     if(!mode_.empty()) return bad(err,"claims: already open");
@@ -186,8 +194,7 @@ bool MonoClaims::open(const std::string& dir,const std::string& mode,std::string
     // The run's mechanism is recorded once; publishing it with link() means nobody reads a partial file.
     std::string mf=d+"/claims.mode", got;
     if(!readText(mf,got)){
-        std::string tmp=d+"/tmp/mode."+mono_process_tag();
-        piw::detail::LostWrites::dropOld(tmp);
+        std::string tmp=d+"/tmp/mode."+mono_unique_tag();
         FILE* f=fopen(tmp.c_str(),"wb");
         bool wrote=f&&fprintf(f,"%s\n",req.c_str())>0; int e=errno;
         if(f&&fclose(f)!=0&&wrote){ wrote=false; e=errno; }
@@ -228,12 +235,14 @@ uint64_t MonoClaims::findTail(uint64_t hint){
 }
 
 bool MonoClaims::lockJournal(bool write,std::string* err){
+    if(held_.owns_lock()) unlockJournal();   // an exception (no memory) left the last user of the lock before it gave it up
+    try{ held_=std::unique_lock<std::mutex>(journalLock().mutex()); }catch(const std::exception& e){ return bad(err,std::string("claims: ")+e.what()); }
     struct flock fl; memset(&fl,0,sizeof fl); fl.l_type=write?F_WRLCK:F_RDLCK; fl.l_whence=SEEK_SET; fl.l_start=0; fl.l_len=0;
     while(fcntl(jfd_,F_SETLKW,&fl)<0){
-        if(errno!=EINTR) return bad(err,"claims: cannot lock "+dir_+"/claims.journal: "+strerror(errno)+" (use the default link claims)"); }
+        if(errno!=EINTR){ const int e=errno; held_.unlock(); return bad(err,"claims: cannot lock "+dir_+"/claims.journal: "+strerror(e)+" (use the default link claims)"); } }
     return true;
 }
-void MonoClaims::unlockJournal(){ struct flock fl; memset(&fl,0,sizeof fl); fl.l_type=F_UNLCK; fl.l_whence=SEEK_SET; fcntl(jfd_,F_SETLK,&fl); }
+void MonoClaims::unlockJournal(){ struct flock fl; memset(&fl,0,sizeof fl); fl.l_type=F_UNLCK; fl.l_whence=SEEK_SET; fcntl(jfd_,F_SETLK,&fl); held_.unlock(); }
 
 // fcntl journal: a 128-byte header {"PIWJRN01", count, end, sealed, ..., checksum}, then record n at
 // 128*(n+1). Call with the lock held. A header that fails its checksum is rebuilt from the records.
@@ -373,7 +382,7 @@ bool MonoClaims::appendLink(const std::string& owner,uint64_t size,uint64_t nonc
         uint8_t b[REC]; encodeRec(r,seal?KIND_SEAL:KIND_CLAIM,b);
         const bool fresh=fd<0;
         if(fresh){                   // one temporary file per claim, rewritten for each slot tried
-            tmp=dir_+"/tmp/"+(seal?std::string("SEAL"):owner)+"."+mono_process_tag()+"."+u64s(++seq_);
+            tmp=dir_+"/tmp/"+(seal?std::string("SEAL"):owner)+"."+mono_unique_tag();
             fd=::open(tmp.c_str(),O_RDWR|O_CREAT|O_EXCL|O_DSYNC,0666);
             if(fd<0) return bad(err,"claims: cannot create "+tmp+": "+strerror(errno));
         }
