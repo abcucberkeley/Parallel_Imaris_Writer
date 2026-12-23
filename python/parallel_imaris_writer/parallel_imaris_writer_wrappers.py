@@ -1165,8 +1165,9 @@ def cluster_finish(workdir, file_name=None, verify=False, num_threads=None):
 
     FileNotFoundError, naming the tasks not done per stage, while any task is not done (run them,
     then this again). file_name: the .ims to write instead of the plan's. verify: also read and
-    decode every chunk of the file again (store='packs': not on Windows). Running it again after it finished does nothing
-    (already_finished). num_threads as cluster_task's.
+    decode every chunk of the file again (store='packs': not on Windows). Running it again after
+    it finished does nothing (already_finished), or raises when that file is gone or another
+    file_name is asked for (store='packs': it merges again). num_threads as cluster_task's.
 
     Returns a dict: file_name, already_finished, timepoints, channels, resolution_levels, chunks
     (placed by the tasks), file_bytes, total_seconds.

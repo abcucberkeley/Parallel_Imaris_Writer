@@ -13,6 +13,7 @@
 //            system that takes O_DIRECT at open and refuses the writes; a blob that is missing can be written again.
 //   packs  : finish --verify finds a changed byte of a pack; two runs of one task, one of them killed; a write of the
 //            merge that fails, each in turn: never 0 with a wrong file.
+//   ended  : finish of a finished workdir whose file is gone, or with another output: fails and names the file it wrote.
 //
 //   usage: finishTest <parallelimariswriter (not used)> <workdir> [part ...]
 // The program runs itself for each step (piw::runCli), on Linux with a hook in the calls that touch files. Exit 0 = pass,
@@ -387,6 +388,24 @@ static void packs(){
     check(failed >= 10, "packs: only " + std::to_string(failed) + " failed writes");
 #endif
 }
+static void ended(){
+    const Kind k = makeKind("series"); const fs::path wd = gWork / "wd"; std::string o; copyTree(k.done, wd); must(finishArgs(wd));
+    int rc = step(finishArgs(wd), &o); check(rc == 0 && has(o, "already finished"), "finish again: " + o);
+    rc = step({"finish", wd.string(), (wd / "output.ims").string()}, &o); check(rc == 0 && has(o, "already finished"), "finish again with the same output: " + o);
+    for(const char* cmd : {"finish", "monofinish"}){
+        rc = step({cmd, wd.string(), (wd / "other.ims").string()}, &o); check(rc == 1 && has(o, "output.ims") && has(o, "other.ims"), std::string(cmd) + " to another output of a finished workdir returns " + std::to_string(rc) + ": " + o);
+    }
+    fs::rename(wd / "output.ims", gWork / "moved.ims");
+    for(const char* cmd : {"finish", "monofinish"}){ rc = step({cmd, wd.string()}, &o); check(rc == 1 && has(o, (wd / "output.ims").string()), std::string(cmd) + " after its file was moved returns " + std::to_string(rc) + ": " + o); }
+    fs::rename(gWork / "moved.ims", wd / "output.ims"); writeBytes(wd / "mono" / "finished", "relative.ims");   // 1.4.0 recorded a relative output as it was given
+    rc = step(finishArgs(wd), &o); check(rc == 1 && has(o, "relative.ims") && has(o, "folder"), "a record of 1.4.0 that is relative to another folder: " + o);
+    // HDF5 locks the files it opens when this tells it to: not against the finish's own lock
+    for(const std::string& name : {std::string("series"), std::string("tiles"), std::string("packs")}){ const Kind q = makeKind(name);
+        for(const char* e : {"TRUE", "BEST_EFFORT"}) for(const bool verify : {false, true}){
+            const fs::path w = gWork / "wd_env"; std::string why; copyTree(q.done, w); setenv("HDF5_USE_FILE_LOCKING", e, 1);
+            rc = step(finishArgs(w, verify), &o); unsetenv("HDF5_USE_FILE_LOCKING");
+            check(rc == 0 && same(q.ref, w / "output.ims", &why), name + ": finish" + (verify ? " --verify" : "") + " with HDF5_USE_FILE_LOCKING=" + e + " returns " + std::to_string(rc) + ": " + o + why); } }
+}
 
 int main(int argc, char** argv){
     if(argc > 1 && !std::strcmp(argv[1], "--step")){
@@ -402,7 +421,7 @@ int main(int argc, char** argv){
 #ifdef __linux__
         {"races", races}, {"probe", probe},
 #endif
-        {"missing", missing}, {"inputs", inputs}, {"types", types}, {"packs", packs}};
+        {"missing", missing}, {"inputs", inputs}, {"types", types}, {"packs", packs}, {"ended", ended}};
     for(const auto& p : parts){
         bool wanted = argc == 3; for(int i = 3; i < argc; i++) wanted = wanted || p.first == argv[i];
         if(!wanted) continue;

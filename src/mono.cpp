@@ -1190,11 +1190,18 @@ Status holdPartial(detail::OwnFile& own,const std::string& wd,const std::string&
     return Status(s.code,"another finish of "+wd+" is running, or "+partial+" cannot be written: "+s.message
                   +" (if none is running, the lock of one that ended with its machine may remain, on NFS 3 until that machine is up again: see Restarting in the README)");
 }
-// For a workdir without its single file: whether a finish has renamed it, and then what a finish now returns.
-bool finishedBefore(const std::string& wd,MonoFinishResult& res,Status& s){
-    std::vector<uint8_t> b; struct stat x;
+// For a workdir without its single file: whether a finish has renamed it, and then what a finish now returns. asked: the
+// output that was asked for, if any.
+bool finishedBefore(const std::string& wd,const std::string& asked,MonoFinishResult& res,Status& s){
+    std::vector<uint8_t> b; struct stat x, y;
     if(!isThere(finishedPath(wd),x)||!mono_read_file(finishedPath(wd),b,NULL)) return false;
-    res.alreadyFinished=true; res.outputFile.assign(b.begin(),b.end()); s=Status();
+    const std::string made(b.begin(),b.end()), wrote=wd+" is finished: it wrote "+made;
+    if(!isThere(made,x)){ const int se=errno;
+        s=Status(Code::NotFound,wrote+", which cannot be found now ("+strerror(se)+(made[0]=='/'?")":"; the path is relative to the folder that finish ran in)")
+                                +"; to make it again, plan in a new workdir"); }
+    else if(!asked.empty()&&!(isThere(asked,y)&&x.st_dev==y.st_dev&&x.st_ino==y.st_ino))
+        s=Status(Code::InvalidArgument,wrote+", not "+asked+" (rename or copy that file)");
+    else{ res.alreadyFinished=true; res.outputFile=made; s=Status(); }
     return true;
 }
 // The file's size and times as the server has them: opened, since a network file system answers a stat from its cache.
@@ -1225,8 +1232,10 @@ Status finishFile(const detail::FileSpec& s,detail::OwnFile& own,uint64_t rawEnd
     struct stat now;
     if(verify&&!(known&&statNow(s.partial,now)&&now.st_size==built.st_size&&changeTime(now)==changeTime(built))){ MonoFinishResult again; st=detail::checkFile(s,vfd,again,detail::Library::Take); if(!st.ok()) return st; }
     std::string e; const std::string& out=res.outputFile;
+    std::string record=out;   // absolute: a later finish may run in another folder
+    if(out[0]!='/'){ std::vector<char> cwd(65536); if(getcwd(cwd.data(),cwd.size())) record=std::string(cwd.data())+"/"+out; }
     std::vector<uint8_t> before; if(exists(finishedPath(s.wd))) mono_read_file(finishedPath(s.wd),before,NULL);
-    if(!mono_write_atomic(finishedPath(s.wd),out.data(),out.size(),&e)) return Status(Code::WriteFailed,e);
+    if(!mono_write_atomic(finishedPath(s.wd),record.data(),record.size(),&e)) return Status(Code::WriteFailed,e);
     if(rename(s.partial.c_str(),out.c_str())!=0){ const int re=errno; lookAgainIn(s.wd);
         if(re==ENOENT&&!exists(s.partial)){   // another finish has renamed it: its record stays
             const std::string theirs(before.begin(),before.end());
@@ -1491,7 +1500,7 @@ Status monoFinish(const MonoFinishOptions& o,MonoFinishResult* result) noexcept{
         res.timepoints=m.nT; res.channels=m.nC;
         res.outputFile=!o.outputFile.empty()?o.outputFile:(!m.output.empty()?m.output:wd+"/output.ims");
         if(!exists(partial)){
-            if(finishedBefore(wd,res,s)){ if(result) *result=res; return s; }
+            if(finishedBefore(wd,o.outputFile,res,s)){ if(result) *result=res; return s; }
             return Status(Code::NotFound,"no "+partial+(tiles?": no tile was placed yet (run the workers first)":
                                                        undecidedWorkdir(wd,m)?": nothing was placed yet (run monoplace for the parts, or the tile workers)":
                                                        ": no part was placed yet (run monoplace first)"));
@@ -1500,7 +1509,7 @@ Status monoFinish(const MonoFinishOptions& o,MonoFinishResult* result) noexcept{
             return Status(Code::InvalidArgument,wd+" holds both parts (monoplace) and tiles (worker): its single file cannot be finished (use a new workdir)");
         s=tiles?finishTiles(o,wd,partial,T,t0,res):finishParts(o,m,wd,partial,T,t0,res);
         if(!s.ok()&&res.alreadyFinished){   // another finish has renamed the file, before this one wrote to it
-            res.alreadyFinished=false; finishedBefore(wd,res,s); }
+            res.alreadyFinished=false; finishedBefore(wd,o.outputFile,res,s); }
         if(result) *result=std::move(res);   // (needs no memory: the file has its name)
         return s;
 #endif

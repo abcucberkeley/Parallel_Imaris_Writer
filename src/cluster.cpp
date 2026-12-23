@@ -616,7 +616,7 @@ Status clusterFinish(const std::string& workdir,const std::string& outputFile,co
                 return Status(Code::NotFound,u64s(n)+" of "+u64s(all)+" tasks are not done yet: "+list+" (run them)"); }
         }
         if(singleFile(pf)){
-            MonoFinishOptions mo; mo.workdir=pf.wd; mo.outputFile=res.outputFile; mo.verify=options.verify; mo.numThreads=options.numThreads;
+            MonoFinishOptions mo; mo.workdir=pf.wd; mo.outputFile=finished?outputFile:res.outputFile; mo.verify=options.verify; mo.numThreads=options.numThreads;
             s=monoFinish(mo,&res);
             if(s.ok()&&!res.alreadyFinished) try{ std::string sd=pf.wd+"/stage";   // parts that killed tasks left in the workdir
 #ifndef _WIN32

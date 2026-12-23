@@ -925,7 +925,9 @@ static int doMonitor(const std::string& wd,const std::string& asked,const std::v
     }
     if(mono){   // monofinish <workdir> <out> [--verify] [--threads N]: it reports and returns like the command
         printf("all tiles placed -> finishing %s\n",out.c_str()); fflush(stdout);
-        std::vector<std::string> a={"parallelimariswriter","monofinish",wd,out}; a.insert(a.end(),finishArgs.begin(),finishArgs.end());
+        std::vector<std::string> a={"parallelimariswriter","monofinish",wd};
+        if(!asked.empty()||!fileExists(wd+"/mono/finished")) a.push_back(out);   // a finished one says where its file is
+        a.insert(a.end(),finishArgs.begin(),finishArgs.end());
         std::vector<char*> av; for(std::string& x:a) av.push_back(&x[0]);
         return runMono((int)av.size(),av.data());
     }
