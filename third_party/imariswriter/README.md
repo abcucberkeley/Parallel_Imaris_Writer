@@ -7,7 +7,7 @@ They are Apache-2.0 like the rest of ImarisWriter, keep the original copyright a
 and say at the top that they were modified; `NOTICE` says the same for the directory.
 
 The converter writes the images on Windows with it. On Linux and macOS `src/engine.cpp` writes them, which
-must give the same chunks, histograms, metadata and thumbnail: the test `engine` compares
+must give the same chunks, histograms, metadata and thumbnail: the tests `engine` and `engineFloat` compare
 the two (`PIW_ENGINE=iw` sends every image here; float32 and uint32: see `src/enginechains.h` for the
 histograms, which copy the order in which `bpImsImage3D` counts, and for what may differ). It
 takes the pyramid and the chunk sizes from `src/imscore.h`, and the thumbnail from ImarisWriter's builder,

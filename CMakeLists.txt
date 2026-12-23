@@ -834,9 +834,14 @@ if(PIW_BUILD_TESTS)
     target_sources(engineTest PRIVATE $<TARGET_OBJECTS:piw_core>)
     target_include_directories(engineTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
     set_tests_properties(engine PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
-    # The order in which the histograms of float32 and uint32 are counted (every platform).
+    # Its float32 and uint32 files: the order in which the histograms are counted (every platform), and
+    # random files against ImarisWriter's (skipped on Windows).
     piw_add_test(engineChains tests/enginechainstest.cpp LIBS ${PIW_LINK_LIBRARIES})
     target_include_directories(engineChainsTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
+    piw_add_test(engineFloat tests/enginefloattest.cpp LIBS ${PIW_LINK_LIBRARIES})
+    target_sources(engineFloatTest PRIVATE $<TARGET_OBJECTS:piw_core>)
+    target_include_directories(engineFloatTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
+    set_tests_properties(engineFloat PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
     # No chunk is stored with exactly its raw size, which HDF5's LZ4 filter reads as not compressed: the
     # engine, ImarisWriter and a tile plan's tasks (not on Windows); and readIms of files that have one.

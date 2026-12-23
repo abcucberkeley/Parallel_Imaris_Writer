@@ -20,6 +20,7 @@
 //     the final name; one that a killed conversion left is replaced;
 //   - the ways of writing (PIW_ENGINE_IO: through the page cache, past it, and with the first direct write refused)
 //     give equal files; a cancel at any poll and a failed write in each end at once, with no file and no thread left.
+// The whole files are uint8 and uint16; enginefloattest.cpp has those of float32 and uint32.
 // PIW_ENGINETEST_LONG=1 runs the long matrix (several times the time): uint8 through every image too, larger Zarr
 // inputs, more thread counts, more chunks held up, more failed allocations, 10^8 averages of each kind of box.
 // Reports "skipped" (exit status 77) on Windows, where the engine is not built.
@@ -40,6 +41,7 @@ int main(){ std::printf("the direct engine is not built on Windows: skipped\n");
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <new>
 #include <random>
 #include <string>
@@ -75,6 +77,8 @@ static void check(bool ok, const std::string& what){
 
 template<class T> static const char* typeName(){ return sizeof(T) == 1 ? "uint8" : "uint16"; }
 template<class T> static piw::DataType typeOf(){ return sizeof(T) == 1 ? piw::DataType::UInt8 : piw::DataType::UInt16; }
+template<> const char* typeName<float>(){ return "float32"; }
+template<> piw::DataType typeOf<float>(){ return piw::DataType::Float32; }
 
 // ---------------- a clock that stands still, allocations that fail ----------------
 // These replace the C library's and the C++ library's in this program (HDF5 and the converter are linked into it).
@@ -399,7 +403,7 @@ static const char* const kDataNames[] = {"camera-like", "noise", "zero", "consta
 template<class T> static std::vector<T> makeVolume(const Dims& d, Data kind, unsigned seed){
     std::vector<T> v((size_t)(d[0]*d[1]*d[2]), (T)0);
     std::mt19937 rng(seed);
-    if(kind == Data::Constant) std::fill(v.begin(), v.end(), (T)~(T)0);
+    if(kind == Data::Constant) std::fill(v.begin(), v.end(), std::numeric_limits<T>::max());
     else if(kind == Data::Noise) for(T& x : v) x = (T)rng();
     else if(kind != Data::Zero){
         size_t i = 0;
@@ -934,10 +938,10 @@ static int openDescriptors(){
 static bool outOfMemory(const piw::Status& s){
     return s.message.find("bad_alloc") != std::string::npos || s.message.find("The written file is not complete: ") == 0;
 }
-static void allocationTests(const fs::path& work){
-    std::printf("[failed allocations]\n");
+// Each allocation of the engine's threads, one a conversion. float32 has the histograms' chains (enginechains.h) too.
+template<class T> static void threadAllocationTests(const fs::path& work){
     const Dims d = {{500, 400, 90}};
-    const std::vector<uint16_t> v = makeVolume<uint16_t>(d, Data::Noise, 3);
+    const std::vector<T> v = makeVolume<T>(d, Data::Noise, 3);
     const fs::path out = work/"alloc.ims", partial = work/"alloc.ims.partial";
     for(const std::string mode : {"buffered", "direct"}){
         setenv("PIW_ENGINE_IO", mode.c_str(), 1);
@@ -950,7 +954,7 @@ static void allocationTests(const fs::path& work){
             cb.cancel = volumeBegins;
             tMayFail = false;
             gFailAllocation = n;
-            const piw::Status s = writeSame<uint16_t>(out.string(), d, 1, 1, {{64, 64, 64}}, v.data(), cb);
+            const piw::Status s = writeSame<T>(out.string(), d, 1, 1, {{64, 64, 64}}, v.data(), cb);
             const bool threw = gFailAllocation <= 0;
             gFailAllocation = 0;
             tMayFail = true;
@@ -961,10 +965,16 @@ static void allocationTests(const fs::path& work){
             check(openDescriptors() == descriptors, mode + ", allocation " + std::to_string(n) + ": " + std::to_string(openDescriptors() - descriptors) + " files left open");
             fs::remove(out);
         }
-        std::printf("  %s: %d conversions ended by a failed allocation\n", mode.c_str(), failed);
+        std::printf("  %s, %s: %d conversions ended by a failed allocation\n", typeName<T>(), mode.c_str(), failed);
         check(failed > 20, mode + ": too few failed allocations");
     }
     unsetenv("PIW_ENGINE_IO");
+}
+static void allocationTests(const fs::path& work){
+    std::printf("[failed allocations]\n");
+    threadAllocationTests<uint16_t>(work);
+    threadAllocationTests<float>(work);
+    const fs::path out = work/"alloc.ims", partial = work/"alloc.ims.partial";
     // the end by itself: the structure, the check, the rename. Nothing stays open in HDF5, which would write to the
     // file again at the exit.
     // Enough chunks for an index of two levels, which the check reads ahead with threads of its own.
