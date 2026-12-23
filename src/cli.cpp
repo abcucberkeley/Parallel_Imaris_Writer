@@ -22,6 +22,7 @@
 #include "parallel.h"
 #include "mono.h"
 #include "piwfile.h"
+#include "processlock.h"
 #include <getopt.h>
 #include <stdio.h>
 #include <string.h>
@@ -39,6 +40,7 @@
 #include <algorithm>
 #include <cmath>
 #include <exception>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -275,6 +277,14 @@ int badValue(char aOption, const char* aText, const char* aExpected)
     return cliError(std::string("Could not read -") + aOption + " \"" + aText + "\": expected " + aExpected + ".");
 }
 
+// getopt's position and argument are variables of the process: one command line is read at a time (runCli can be
+// called from several threads).
+std::mutex& getoptMutex()
+{
+    static piw::detail::ProcessLock vLock;
+    return vLock.mutex();
+}
+
 // getopt keeps its position between calls: start over so runCli can run more than once.
 void resetGetopt()
 {
@@ -332,6 +342,7 @@ int readConversion(int argc, char** argv, ConversionArgs& aArgs, const std::vect
     vLongOptions.push_back(vHelp);
     struct option vEnd = {NULL, 0, NULL, 0};
     vLongOptions.push_back(vEnd);
+    std::unique_lock<std::mutex> vGetopt(getoptMutex());
     resetGetopt();
     while (( option_index = getopt_long(argc, argv, ":hc:P:t:F:o:r:v:n:b:B:C:", vLongOptions.data(), NULL)) != -1){
         if(option_index >= kMetadataBase && option_index < kMetadataBase + (int)vMetadataOptions.size()){
@@ -400,6 +411,7 @@ int readConversion(int argc, char** argv, ConversionArgs& aArgs, const std::vect
         }
     }
     if(optind < argc) return cliError(std::string("Unexpected argument \"") + argv[optind] + "\". Run with -h for the options.");
+    vGetopt.unlock();
 
     // Tilde expansion item by item (a leading ~ only), then the folders without empty items
     std::vector<std::string>& folders = aArgs.folders;

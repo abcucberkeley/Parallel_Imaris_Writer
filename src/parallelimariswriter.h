@@ -238,7 +238,7 @@ PIW_API Status readIms(const std::string& file, unsigned level, unsigned timepoi
                        void* out, const int64_t stride[3], int numThreads = 0) noexcept;
 
 // The whole command line, cluster subcommands included; returns the process exit code. Can be
-// called more than once in a process.
+// called more than once in a process, from several threads too (conversions run one at a time).
 PIW_API int runCli(int argc, char** argv) noexcept;
 
 PIW_API const char* version() noexcept;                 // the CMake project version

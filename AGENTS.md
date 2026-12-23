@@ -112,7 +112,7 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
 
 - `num_threads` (Python) and `--threads N` (`task`, `finish`, `monoplace`, `monofinish`, `monitor`) set one call's
   threads. `worker` takes `OMP_NUM_THREADS` only.
-- One conversion runs at a time in a process (other calls wait); Python releases the GIL. Convert
+- One conversion runs at a time in a process (other calls wait; never fork meanwhile); Python releases the GIL. Convert
   several files at once in separate processes, each with its share of the CPUs.
 - Without `-C` (`process_block_size`) a whole time point is held in memory, plus what waits to be
   written: about 0.6 GB (uint8, uint16; Linux, macOS), else at least 2 GB. `task` stages each part in `/dev/shm`

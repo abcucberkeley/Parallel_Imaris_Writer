@@ -33,6 +33,7 @@
 #include "parallel.h"
 
 using namespace imscore;
+namespace piw { namespace detail { std::mutex& libraryMutex(); } }   // src/converter.cpp: held over every HDF5 call
 
 static int fail(const std::string& msg){ fprintf(stderr,"ERROR: %s\n",msg.c_str()); return 1; }
 static int fail(const Status& s){ return fail(s.message); }
@@ -808,6 +809,7 @@ static int doMonitor(const std::string& wd,const std::string& out,const std::vec
     if(!finishArgs.empty()) return fail("monitor: --verify and --threads are for the single-file store");
     s=checkPacks(m,wd); if(!s.ok()) return fail(s);
     printf("all tiles present -> merging %s\n",out.c_str());
+    std::lock_guard<std::mutex> lock(piw::detail::libraryMutex());
     return doCombine(m,wd,out);
 }
 
@@ -932,7 +934,6 @@ static int doSetup(int argc,char** argv){
 
 // ===================== the tile steps as library calls (src/cluster.cpp) =====================
 namespace piw { namespace detail {
-std::mutex& libraryMutex();   // src/converter.cpp
 piw::Status tileTask(const std::string& wd,int level,long index,long count,int threads,std::vector<std::string>* lines) noexcept{
     try{
         Manifest m; imscore::Status s=readManifest(wd,m); if(!s.ok()) return piw::Status(piw::Code::InvalidArgument,s.message);
@@ -976,7 +977,7 @@ static bool monitorArgs(int argc,char** argv,std::vector<std::string>& pos,std::
     return true;
 }
 int runParallel(int argc,char** argv){
-    if(!registerLZ4()) return fail("cannot register the LZ4 filter id with HDF5");
+    { std::lock_guard<std::mutex> lock(piw::detail::libraryMutex()); if(!registerLZ4()) return fail("cannot register the LZ4 filter id with HDF5"); }
     std::string cmd=argc>=2?argv[1]:"";
     if(cmd=="layout"&&argc>=5){ Vec3 img{(bpSize)atoll(argv[2]),(bpSize)atoll(argv[3]),(bpSize)atoll(argv[4])}; bpSize e=argc>5?atoll(argv[5]):2, nT=argc>6?atoll(argv[6]):1;
         if(!img[0]||!img[1]||!img[2]||(e!=1&&e!=2&&e!=4)||nT<1) return fail("layout needs X Y Z > 0, elemSize 1, 2 or 4 and timepoints >= 1");
@@ -987,6 +988,8 @@ int runParallel(int argc,char** argv){
     if(cmd=="monitor"){ std::vector<std::string> pos, fa;
         if(!monitorArgs(argc,argv,pos,fa)||pos.empty()||pos.size()>2) return usage("monitor <workdir> [out.ims] [--verify] [--threads N]");
         return doMonitor(pos[0],pos.size()>1?pos[1]:pos[0]+"/output.ims",fa); }
+    std::unique_lock<std::mutex> lock(piw::detail::libraryMutex(),std::defer_lock);
+    if(cmd=="combineone"||cmd=="link"||cmd=="linkparts") lock.lock();   // these write through HDF5 themselves
     if(cmd=="combineone"&&argc>=6){ long t,c; if(!parseLong(argv[3],t)||!parseLong(argv[4],c)) return fail("combineone needs a numeric timepoint and channel");
         return combineOne(argv[2],(int)t,(int)c,argv[5]); }
     if(cmd=="link"&&argc>=5) return buildLink(argv[2],argv[3],argv[4]);

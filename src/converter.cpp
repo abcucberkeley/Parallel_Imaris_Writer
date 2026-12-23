@@ -29,6 +29,7 @@
 #include "h5plugins.h"
 #include "blockcopy.h"
 #include "engine.h"
+#include "processlock.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -65,11 +66,11 @@ namespace piw {
 namespace detail {
 // HDF5 in this build is not thread-safe, and every Imaris writer has its own HDF5-calling thread:
 // one library call (conversion, write or read) at a time per process (src/imsread.cpp and the single-file
-// cluster steps in src/mono.cpp take it too).
+// cluster steps in src/mono.cpp and src/parallel.cpp take it too). Throws in a child forked during such a call.
 std::mutex& libraryMutex();
 std::mutex& libraryMutex(){
-    static std::mutex vMutex;
-    return vMutex;
+    static ProcessLock vLock;
+    return vLock.mutex();
 }
 Status verifyImsLocked(const std::string& aFile, ImsVerifyResult& aResult);   // src/imsread.cpp
 }

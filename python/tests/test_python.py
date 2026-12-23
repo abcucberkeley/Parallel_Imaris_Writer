@@ -33,7 +33,7 @@ Sections:
               do not change the file; the same memory read as order='F' gives another file
   golden      CRCs of one small 2-channel uint16 file, computed on Linux: the same on every platform
   threads     num_threads changes no default thread count; other Python threads run during a write
-              (the GIL is released); two threads writing at once
+              (the GIL is released); two threads writing at once; run_cli in 4 threads at once
   progress    progress values never decrease and end at 1.0; a callback that raises stops the write
               and leaves no file; Ctrl-C (simulated) likewise; verbose prints the messages, the steps
               of the file's end (finishing, checking, renaming) last
@@ -47,7 +47,8 @@ Sections:
               ims_info of a file whose linked part is missing (an error), read_ims of big-endian data
   importorder with scipy, cpp-zarr and cpp-tiff installed: this package imported and used after
               numpy, scipy, cppzarr and cpptiff were used, and before (fresh processes)
-  fork        (Linux, macOS) after a write, a write in a child made by os.fork() ends within 60 s
+  fork        (Linux, macOS) after a write, a write in a child made by os.fork() ends within 60 s;
+              in a child forked while another thread writes, calls raise RuntimeError at once
   sigint      (Linux, macOS) SIGINT 1 s into a long write ends it with KeyboardInterrupt within 15 s
               (that Ctrl-C works, not how fast: a loaded node took 7.5 s), leaving no file
   cluster     (Linux, macOS) the cluster steps on two channels and two time points of (y, x, z) Zarrs:
@@ -1147,6 +1148,36 @@ def default_threads_of_siblings():
     return counts
 
 
+CLI_THREADS = r'''
+import concurrent.futures, json, os, sys
+import parallel_imaris_writer as piw
+folder = sys.argv[1]
+def call(i):
+    i, n = i % 4, i
+    wd = os.path.join(folder, 'wd%d' % n)           # plan: it holds no lock of the library, so the calls overlap
+    rc = piw.run_cli((['plan', wd] if os.name == 'posix' else []) + [
+                      '-P', 'Cam%d' % i, '-F', os.path.join(folder, 'in%d' % i), '-o', os.path.join(folder, 'o%d' % n), '-n', 'n%d' % i, '-r', 'zarr', '-v', '%d.5,1,1' % i, '--channel-names', 'name%d' % i])
+    if os.name == 'posix' and rc == 0:
+        with open(os.path.join(wd, 'manifest.json')) as f:
+            text = f.read()
+        m = json.loads(text)
+        return '"name%d"' % i in text and abs(m['voxel'][0] - i - 0.5) < 1e-4 and m['output'].endswith('n%d.ims' % i)
+    info = piw.ims_info(os.path.join(folder, 'o%d' % n, 'n%d.ims' % i)) if rc == 0 else {}
+    return rc == 0 and info['channel_names'] == ['name%d' % i] and abs(info['voxel_size'][1] - i - 0.5) < 1e-4
+for i in range(4):
+    d = os.path.join(folder, 'in%d' % i, 'Cam%d.zarr' % i)
+    os.makedirs(d)
+    with open(os.path.join(d, '.zarray'), 'w') as f:
+        json.dump({'zarr_format': 2, 'shape': [20, 18, 6], 'chunks': [20, 18, 6], 'dtype': '<u2', 'order': 'F',
+                   'compressor': None, 'fill_value': 0, 'filters': None, 'dimension_separator': '.'}, f)
+    with open(os.path.join(d, '0.0.0'), 'wb') as f:
+        f.write(bytes([i, 1]) * (20 * 18 * 6))
+with concurrent.futures.ThreadPoolExecutor(4) as pool:
+    right = sum(pool.map(call, range(800)))
+print('RIGHT', right, 'of 800')
+'''
+
+
 def test_threads(tmp):
     a = smooth((64, 512, 400))
     long = [[a]] * 8                    # 8 time points of one volume: a write of about 0.3 s or more
@@ -1190,6 +1221,12 @@ def test_threads(tmp):
         t.join()
     check(not errors and np.array_equal(piw.read_ims(os.path.join(tmp, 'w1.ims')), a) and
           np.array_equal(piw.read_ims(os.path.join(tmp, 'w2.ims')), b), f'two threads writing at once {errors}')
+
+    # run_cli in 4 threads at once, in a process of its own (options once mixed, or crashed Python)
+    r = subprocess.run([sys.executable, '-c', CLI_THREADS, tmp], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       universal_newlines=True, timeout=300)
+    check(r.returncode == 0 and 'RIGHT 800 of 800' in r.stdout,
+          f'run_cli in 4 threads at once: every call its own options (exit {r.returncode}): {r.stdout.strip()[-300:]}')
 
 
 # ---- progress
@@ -1574,6 +1611,45 @@ sys.exit(1)
 '''
 
 
+# The fork happens while another thread writes (its progress callback waits for the fork)
+FORK_BUSY = FORK[:FORK.index('pid = os.fork()')] + r'''
+import threading
+writing, forked = threading.Event(), threading.Event()
+def hold(fraction, written):
+    writing.set()
+    if fraction < 1:
+        forked.wait(100)
+f = os.path.join(folder, 'busy.ims')
+t = threading.Thread(target=piw.write_ims, args=(f, [[a]] * 300), kwargs=dict(num_threads=4, progress=hold))
+t.start()
+writing.wait(100)
+pid = os.fork()
+if pid == 0:
+    code = 1
+    try:
+        for call in (lambda: piw.write_ims(os.path.join(folder, 'lost.ims'), a), lambda: piw.ims_info(f)):
+            try:
+                call()
+                code = 2
+            except RuntimeError as e:
+                code = 0 if 'forked' in str(e) and code != 2 else 3
+    finally:
+        os._exit(code)
+t0 = time.monotonic()
+done = 0
+while not done and time.monotonic() - t0 < 60:
+    done, status = os.waitpid(pid, os.WNOHANG)
+    time.sleep(0.05)
+if not done:
+    os.kill(pid, 9)
+    os.waitpid(pid, 0)
+forked.set()
+t.join()
+print('CHILD', os.waitstatus_to_exitcode(status) if done else 'HUNG', 'after %.2f s' % (time.monotonic() - t0))
+print('PARENT', np.array_equal(piw.read_ims(f, timepoint=299), a))
+'''
+
+
 def test_fork(tmp):
     if not hasattr(os, 'fork'):
         skip('fork: no os.fork here')
@@ -1582,6 +1658,10 @@ def test_fork(tmp):
                        universal_newlines=True, timeout=180)
     check(r.returncode == 0 and 'CHILD 0 ' in r.stdout,
           f'fork after a write: a write in the child ends: {r.stdout.strip()[-2000:]}')
+    r = subprocess.run([sys.executable, '-c', FORK_BUSY, tmp], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       universal_newlines=True, timeout=180)
+    check(r.returncode == 0 and 'CHILD 0 ' in r.stdout and 'PARENT True' in r.stdout,
+          f'fork during a write of another thread: an error in the child: {r.stdout.strip()[-2000:]}')
 
 
 # ---- sigint

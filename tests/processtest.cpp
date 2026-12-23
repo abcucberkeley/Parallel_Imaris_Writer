@@ -4,6 +4,9 @@
 //                 (/dev/shm, where the machine has room) and in one shared folder, many times: each finished file holds
 //                 its own dataset's voxels; and the same tile of a packs plan twice at once: both calls succeed (Linux
 //                 and macOS)
+//   command     : runCli in 4 threads at once, each with its own options: every plan and file is its own command line's
+//   fork        : a child forked while another thread converts gets errors, in place of waiting for ever; one forked
+//                 while nothing runs converts (Linux and macOS)
 //   stale parts : a task removes from /dev/shm the parts of killed processes, under the names of 1.4.0 too, and
 //                 leaves those of running ones and of another container's processes (Linux, when it stages there)
 //   setup       : no thread can be started: the calling thread reads the inputs (Linux and macOS)
@@ -11,6 +14,7 @@
 //                 ends (Linux and macOS)
 //   usage: processTest <parallelimariswriter> [workdir]
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -210,6 +214,41 @@ static void twoPlansTests(const fs::path& work){
     check(!bad, "the same tile of a packs plan twice at once: " + std::to_string(bad) + " failures");
 }
 
+static void forkTests(const fs::path& work){
+    std::printf("[fork]\n");
+    const std::vector<uint16_t> data = volume(5);
+    writeZarr(work/"fork.zarr", data);
+    piw::ConvertOptions o;
+    o.reader = "zarr"; o.files = {{(work/"fork.zarr").string()}}; o.numThreads = 2;
+    auto options = [&](const char* name){ piw::ConvertOptions c = o; c.outputFile = (work/name).string(); return c; };
+    check(piw::convert(options("fork_parent.ims")).ok(), "a conversion before the fork");
+    std::fflush(stdout);
+    pid_t child = fork();
+    if(child == 0) _exit(piw::convert(options("fork_child.ims")).ok() ? 0 : 1);
+    int code = waitChild(child, 60);
+    check(code == 0 && holds(work/"fork_child.ims", data), "a child forked while nothing runs converts (" + std::to_string(code) + ")");
+
+    std::atomic<bool> in(false), forked(false);
+    piw::Callbacks cb;
+    struct Hold { std::atomic<bool>&in, &forked; } hold = {in, forked};
+    cb.user = &hold;
+    cb.progress = [](float, unsigned long long, void* user){ Hold& h = *(Hold*)user; h.in = true; while(!h.forked) usleep(1000); };
+    piw::Status s;
+    std::thread t([&]{ s = piw::convert(options("fork_busy.ims"), cb); in = true; });
+    while(!in) usleep(1000);
+    std::fflush(stdout);
+    child = fork();
+    if(child == 0){
+        piw::ImsInfo info;
+        const piw::Status a = piw::convert(options("fork_lost.ims")), b = piw::imsInfo((work/"fork_parent.ims").string(), info);
+        _exit(a.ok() || b.ok() || a.message.find("forked") == std::string::npos ? 1 : 0);
+    }
+    code = waitChild(child, 60);
+    forked = true; t.join();
+    check(code == 0, "a child forked during another thread's conversion: errors" + std::string(code == -1 ? ", but it hung" : "") + " (" + std::to_string(code) + ")");
+    check(s.ok() && holds(work/"fork_busy.ims", data), "that conversion ends right");
+}
+
 static void stalePartTests(const fs::path& work){
 #ifdef __linux__
     std::printf("[parts of other processes in /dev/shm]\n");
@@ -246,6 +285,45 @@ static void stalePartTests(const fs::path& work){
 }
 #endif
 
+static void commandTests(const fs::path& work){
+    std::printf("[runCli in several threads]\n");
+    const int NT = 4, plans = 100, files = 5;
+    std::vector<std::vector<uint16_t> > data;
+    for(int w = 0; w < NT; ++w){
+        data.push_back(volume(10 + w, X + 3*w));
+        const fs::path dir = work/("cmd" + std::to_string(w));
+        fs::create_directories(dir);
+        writeZarr(dir/("Cam" + std::to_string(w) + "_t0000.zarr"), data.back(), X + 3*w);
+    }
+    std::atomic<int> ready(0), bad(0), wrong(0);
+    std::vector<std::thread> threads;
+    for(int w = 0; w < NT; ++w) threads.push_back(std::thread([&, w]{
+        const std::string n = std::to_string(w), dir = native(work/("cmd" + n)), name = "out" + n, wd = native(work/("cmdwd" + n));
+        const std::vector<std::string> args = {"-P", "Cam" + n, "-F", dir, "-o", dir, "-n", name, "-r", "zarr", "-v", n + ".5,1,2"};
+        std::vector<std::string> plan = {"plan", wd};
+        plan.insert(plan.end(), args.begin(), args.end());
+        ++ready; while(ready < NT) std::this_thread::yield();
+#ifndef _WIN32
+        for(int i = 0; i < plans; ++i){
+            std::error_code ec; fs::remove_all(wd, ec);
+            piw::ClusterPlan p;
+            if(run(plan) != 0 || !piw::clusterReadPlan(wd, p).ok()){ ++bad; continue; }
+            wrong += p.size[0] != X + 3*(uint64_t)w || fs::path(p.outputFile).filename() != name + ".ims";
+        }
+#endif
+        for(int i = 0; i < files; ++i) if(run(args) != 0) ++bad;
+    }));
+    for(std::thread& t : threads) t.join();
+    for(int w = 0; w < NT; ++w){
+        const fs::path ims = work/("cmd" + std::to_string(w))/("out" + std::to_string(w) + ".ims");
+        piw::ImsInfo info;
+        const bool ok = piw::imsInfo(ims.string(), info).ok() && std::fabs(info.voxelSize[0] - ((float)w + 0.5f)) < 1e-5f;
+        wrong += !ok || !holds(ims, data[(size_t)w]);
+    }
+    check(!bad && !wrong, std::to_string(NT) + " threads x (" + std::to_string(plans) + " plans, " + std::to_string(files) + " conversions): " +
+          std::to_string(bad) + " refused, " + std::to_string(wrong) + " with another thread's options");
+}
+
 int main(int argc, char** argv){
     if(argc < 2){ std::fprintf(stderr, "usage: %s <parallelimariswriter> [workdir]\n", argv[0]); return 2; }
     const fs::path work = argc > 2 ? fs::path(argv[2]) : fs::temp_directory_path()/"piw_processtest";
@@ -253,7 +331,9 @@ int main(int argc, char** argv){
 #ifndef _WIN32
     twoPlansTests(work);
     stalePartTests(work);
+    forkTests(work);
 #endif
+    commandTests(work);
 #ifndef _WIN32
     setupThreadTests(work);
     forkOmpTests(work);
