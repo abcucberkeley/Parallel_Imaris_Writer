@@ -495,9 +495,9 @@ public:
     StopSignals(){ std::lock_guard<std::mutex> g(mutex()); seen=gStops; if(count()++) return;
         for(int i=0;i<2;i++){
 #ifdef _WIN32
-            old()[i]=signal(SIGNALS[i],onSignal);
+            old()[i]=signal(signalOf(i),onSignal);
 #else
-            sigaction(SIGNALS[i],NULL,&old()[i]); signal(SIGNALS[i],onSignal);
+            sigaction(signalOf(i),NULL,&old()[i]); signal(signalOf(i),onSignal);
 #endif
         } }
     ~StopSignals(){ std::lock_guard<std::mutex> g(mutex()); if(--count()) return;
@@ -505,10 +505,10 @@ public:
 #ifdef _WIN32
             if(old()[i]==SIG_ERR) continue;
             // (SIG_DFL: the signal came, and Windows took onSignal away before it called it)
-            const Handler now=signal(SIGNALS[i],old()[i]); if(now!=onSignal&&now!=SIG_ERR&&now!=SIG_DFL) signal(SIGNALS[i],now);
+            const Handler now=signal(signalOf(i),old()[i]); if(now!=onSignal&&now!=SIG_ERR&&now!=SIG_DFL) signal(signalOf(i),now);
 #else
             struct sigaction now;
-            if(sigaction(SIGNALS[i],NULL,&now)==0&&!(now.sa_flags&SA_SIGINFO)&&now.sa_handler==onSignal) sigaction(SIGNALS[i],&old()[i],NULL);
+            if(sigaction(signalOf(i),NULL,&now)==0&&!(now.sa_flags&SA_SIGINFO)&&now.sa_handler==onSignal) sigaction(signalOf(i),&old()[i],NULL);
 #endif
         } }
     StopSignals(const StopSignals&)=delete; StopSignals& operator=(const StopSignals&)=delete;
@@ -518,7 +518,7 @@ private:
 #else
     typedef struct sigaction Handler;
 #endif
-    static constexpr int SIGNALS[2]={SIGTERM,SIGINT};
+    static int signalOf(int i){ return i?SIGINT:SIGTERM; }   // (a constexpr array would need a definition outside the class in C++11)
     static std::mutex& mutex(){ static std::mutex m; return m; }
     static int& count(){ static int n=0; return n; }
     static Handler* old(){ static Handler h[2]; return h; }
