@@ -204,6 +204,7 @@ struct ImsInfo {
     std::vector<std::pair<std::string, std::string> > attributes;
 };
 
+// checksums reads every stored chunk, on as many threads as the calling thread's OpenMP default.
 PIW_API Status imsInfo(const std::string& file, ImsInfo& info, bool checksums = false) noexcept;
 
 // The size (ImageSizeX/Y/Z) and sample type of one dataset, cheap for a file of any size (imsInfo

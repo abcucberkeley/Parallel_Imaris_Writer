@@ -1,4 +1,4 @@
-// A call that runs out of memory: readIms, writeVolumes and convert (with the direct engine and with ImarisWriter), clusterPlan, clusterTask, monoPlace,
+// A call that runs out of memory: readIms and imsInfo, writeVolumes and convert (with the direct engine and with ImarisWriter), clusterPlan, clusterTask, monoPlace,
 // clusterStatus, monoStatus, clusterFinish, the commands setup, combineone, link and linkparts, the single file's claims and
 // writer, and ImarisWriter's memory manager and thread pool, with one memory allocation after the other failing (the
 // first, the second, ... of the call, on whichever thread it is, until the call gets by without it), and then with every
@@ -475,6 +475,30 @@ static void readPart(const fs::path& work){
         sweep(s);
         mustBeOk(read(), "readIms after the failures");
         check(out == v, "readIms after the failures: other voxels than the file's");
+
+        piw::ImsInfo info0;
+        mustBeOk(piw::imsInfo(file, info0, true), "imsInfo");
+        bool same = false, left = false;            // the call's result: that of a run in which nothing failed; something beside an error
+        const auto info = [&]{                      // (compared without an allocation, and gone at the end of the call)
+            piw::ImsInfo i;
+            const piw::Status st = piw::imsInfo(file, i, true);
+            left = !st.ok() && !(i.datasets.empty() && i.attributes.empty());
+            same = i.thumbnailCrc == info0.thumbnailCrc && i.attributes == info0.attributes && i.datasets.size() == info0.datasets.size();
+            for(size_t k = 0; same && k < i.datasets.size(); ++k){
+                const piw::ImsDataset& a = i.datasets[k];
+                const piw::ImsDataset& b = info0.datasets[k];
+                same = a.chunks == b.chunks && a.crc == b.crc && a.histogramCrc == b.histogramCrc;
+            }
+            return st;
+        };
+        Sweep c;
+        c.name = "imsInfo with checksums" + as; c.least = 10; c.leastGotBy = 1;
+        c.begin = [&]{ same = left = false; };
+        c.call = [&]{ return r = info(); };
+        c.after = [&]{ return left ? std::string("a part of the result beside an error") : wrongRead(file, r, same); };
+        sweep(c);
+        mustBeOk(info(), "imsInfo after the failures");
+        check(same, "imsInfo after the failures: other checksums or attributes");
 
         const uint64_t cube[3] = {CUBE, CUBE, CUBE}, first[3] = {8, 24, 32}, one[3] = {16, 32, 40}, two[3] = {24, 32, 40};
         readOther(other, "readIms, another program's file" + as, start, cube);

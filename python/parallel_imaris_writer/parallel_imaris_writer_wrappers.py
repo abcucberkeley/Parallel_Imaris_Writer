@@ -908,6 +908,7 @@ def ims_info(file_name, checksums=False, order='C', x_on_imaris_x=False):
     checksums=True also computes the CRCs (else None): crc of a dataset's stored chunks (their
     positions and compressed bytes), histogram_crc of its histograms and attributes, and
     thumbnail_crc of /Thumbnail, so that two files can be compared with these and attributes.
+    That reads every stored chunk, on OMP_NUM_THREADS threads (by default one for every CPU).
     Without checksums it still counts every dataset's stored chunks: about half a second per
     dataset of 80,000 chunks (read_ims does not need this).
     A file that is being written, or was changed meanwhile, is an error as in read_ims.

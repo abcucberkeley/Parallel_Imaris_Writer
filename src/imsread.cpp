@@ -945,6 +945,83 @@ void scatterChunk(size_t aBytes, const void* aData, const uint64_t aChunk[3], co
 
 // --- stored chunks ---
 
+std::string chunkAt(const std::string& aPath, const uint64_t aOrigin[3]){
+    return "a chunk of " + aPath + " at (x, y, z) " + std::to_string(aOrigin[0]) + "," + std::to_string(aOrigin[1]) + "," + std::to_string(aOrigin[2]);
+}
+
+// An index that cannot be read, which does not say whether a chunk is there; so is a record with only an address or only
+// a size.
+Status noLookUp(const std::string& aPath, const uint64_t aOrigin[3]){
+    return Status(Code::ReadFailed, "could not look up " + chunkAt(aPath, aOrigin) + ": its chunk index is damaged or cannot be read");
+}
+
+// The records of a chunk index in the order in which H5Dchunk_iter gives them. A version-1 B-tree, the index of every .ims
+// file and the only one without checksums of its own, holds them in the order of their offsets (z, y, x and, in units
+// of the samples' bytes, a 0), all inside the dataset: another one is damaged.
+struct IndexOrder {
+    const bool ordered;          // a version-1 B-tree
+    bool disorder;               // from the first record on that is out of order
+    uint64_t count;              // the records
+    hsize_t last[3], extent[3];  // the offsets of the last one in order; the dataset's dims
+    IndexOrder(hid_t aDataset, const hsize_t aExtent[3]) : ordered(isBtree(aDataset)), disorder(false), count(0) {
+        std::copy(aExtent, aExtent + 3, extent);
+        std::fill(last, last + 3, 0);
+    }
+    static bool isBtree(hid_t aDataset){
+        H5D_chunk_index_t vIndex;
+        return H5Dget_chunk_index_type(aDataset, &vIndex) >= 0 && vIndex == H5D_CHUNK_IDX_BTREE;
+    }
+    bool behindLast(const hsize_t aOffset[3]) const { return !count || std::lexicographical_compare(last, last + 3, aOffset, aOffset + 3); }
+    bool add(const hsize_t* aOffset){   // whether all is in order up to this record
+        if(ordered && !disorder){
+            disorder = !behindLast(aOffset) || aOffset[3] != 0;
+            for(int a = 0; a < 3; ++a) disorder = disorder || aOffset[a] >= extent[a];
+            if(!disorder) std::copy(aOffset, aOffset + 3, last);
+        }
+        ++count;
+        return !disorder;
+    }
+};
+
+// Whether two of the chunks, sorted by their address, share bytes of the file.
+template<class Chunk> bool overlap(const std::vector<Chunk>& aChunks){
+    for(size_t i = 1; i < aChunks.size(); ++i) if(aChunks[i].address - aChunks[i - 1].address < aChunks[i - 1].size) return true;
+    return false;
+}
+Status onEachOther(const std::string& aPath){
+    return Status(Code::ReadFailed, "two chunks of " + aPath + " lie on each other in the file: its chunk index is damaged");
+}
+
+// Whether HDF5's walk through the index may give wrong offsets: an extensible array whose growing dimension is not the
+// first one. It stores the chunks with that dimension first, and H5Dchunk_iter (2.3.0) does not turn the offsets back.
+// The calls that look one chunk up by its offset (H5Dget_chunk_storage_size, H5Dread_chunk) do.
+bool turnedIndex(hid_t aDataset){
+    H5D_chunk_index_t vIndex;
+    hsize_t vDims[3], vMost[3];
+    Hid vSpace(H5Dget_space(aDataset), H5Sclose);
+    return H5Dget_chunk_index_type(aDataset, &vIndex) >= 0 && vIndex == H5D_CHUNK_IDX_EARRAY && vSpace.valid() &&
+           H5Sget_simple_extent_ndims(vSpace) == 3 && H5Sget_simple_extent_dims(vSpace, vDims, vMost) == 3 && vMost[0] != H5S_UNLIMITED;
+}
+
+// Looks the chunks 0 to aPlaces - 1 up one after the other, until all that the index holds are found: aOffset(i, offset)
+// gives chunk i's offset (z, y, x), aFound(i, size) takes the stored ones. HDF5 does not say whether a chunk that it does
+// not find is not stored or cannot be looked up; but all of the index can be read if its chunks can be counted, and that
+// is done first. aCount: the chunks it holds. False if they cannot be counted.
+template<class Offset, class Found> bool lookUpEach(hid_t aDataset, uint64_t aPlaces, const Offset& aOffset, const Found& aFound, uint64_t& aCount){
+    hsize_t vCount = 0;
+    if(H5Dget_num_chunks(aDataset, H5S_ALL, &vCount) < 0) return false;
+    aCount = vCount;
+    uint64_t vFound = 0;
+    for(uint64_t i = 0; i < aPlaces && vFound < vCount; ++i){
+        hsize_t vOffset[3], vSize = 0;
+        aOffset(i, vOffset);
+        if(H5Dget_chunk_storage_size(aDataset, vOffset, &vSize) < 0 || !vSize) continue;
+        aFound(i, vSize);
+        ++vFound;
+    }
+    return true;
+}
+
 // The descriptor of the file that holds a dataset's chunks (a link file's are in another one) at the addresses HDF5
 // gives for them, or -1: with another driver than HDF5's default one or the one that watches the file, with a user block
 // in front of the file, and on Windows, HDF5 reads the chunks. Never the descriptor of the Prefetch driver, though HDF5
@@ -1029,19 +1106,27 @@ uLong crcBytes(uLong aCrc, const void* aData, size_t aSize){
     return aCrc;
 }
 
-struct StoredChunk { hsize_t offset[3]; haddr_t address; hsize_t size; uLong crc; };
+struct StoredChunk { hsize_t offset[3]; haddr_t address; hsize_t size; uint32_t crc; };
+
+struct ChunkList {
+    IndexOrder order;
+    std::vector<StoredChunk> chunks;
+    size_t bad;                  // the first chunk out of order
+    bool noMemory;
+    ChunkList(hid_t aDataset, const hsize_t aExtent[3]) : order(aDataset, aExtent), bad(0), noMemory(false) {}
+    void add(const hsize_t aOffset[3], haddr_t aAddress, hsize_t aSize){
+        const StoredChunk vChunk = {{aOffset[0], aOffset[1], aOffset[2]}, aAddress, aSize, 0};
+        chunks.push_back(vChunk);
+    }
+};
 
 int collectChunk(const hsize_t* aOffset, unsigned, haddr_t aAddress, hsize_t aSize, void* aUser){
-    StoredChunk vChunk;
-    vChunk.offset[0] = aOffset[0];
-    vChunk.offset[1] = aOffset[1];
-    vChunk.offset[2] = aOffset[2];
-    vChunk.address = aAddress;
-    vChunk.size = aSize;
-    vChunk.crc = 0;
-    try{ ((std::vector<StoredChunk>*)aUser)->push_back(vChunk); }
-    catch(...){ return -1; }   // called by HDF5: nothing may throw
-    return 0;
+    ChunkList& vList = *(ChunkList*)aUser;
+    try{ vList.add(aOffset, aAddress, aSize); }
+    catch(...){ vList.noMemory = true; return -1; }   // called by HDF5: nothing may throw
+    if(vList.order.add(aOffset)) return 0;
+    vList.bad = vList.chunks.size() - 1;
+    return 1;
 }
 
 bool byAddress(const StoredChunk& aA, const StoredChunk& aB){ return aA.address < aB.address; }
@@ -1049,27 +1134,62 @@ bool byOffset(const StoredChunk& aA, const StoredChunk& aB){
     return std::lexicographical_compare(aA.offset, aA.offset + 3, aB.offset, aB.offset + 3);
 }
 
-// The CRC of a Data dataset (see ImsDataset::crc). The chunks are read in file order and their
-// records' CRCs combined in offset order (crc32_combine), which gives the CRC of the records
-// concatenated in offset order.
-Status dataCrc(hid_t aDataset, const std::string& aPath, uint64_t& aChunks, uint32_t& aCrc){
-    std::vector<StoredChunk> vChunks;
-    if(H5Dchunk_iter(aDataset, H5P_DEFAULT, collectChunk, &vChunks) < 0) return Status(Code::ReadFailed, "could not list the chunks of " + aPath);
+// The CRC of a Data dataset (see ImsDataset::crc) of chunks of aChunk samples (z, y, x) of aSampleBytes bytes. A chunk index
+// that readIms finds damaged is an error here, too. The chunks are read in file order on several threads and their records' CRCs combined in offset order (crc32_combine),
+// which gives the CRC of the records concatenated in offset order.
+Status dataCrc(hid_t aDataset, const std::string& aPath, const hsize_t aChunk[3], size_t aSampleBytes, uint64_t& aChunks, uint32_t& aCrc){
+    Hid vSpace(H5Dget_space(aDataset), H5Sclose);
+    hsize_t vExtent[3];
+    if(!vSpace.valid() || H5Sget_simple_extent_dims(vSpace, vExtent, NULL) != 3) return Status(Code::ReadFailed, "could not read the size of " + aPath);
+    ChunkList vList(aDataset, vExtent);
+    const bool vTurned = turnedIndex(aDataset);
+    bool vListed;
+    if(vTurned){
+        hsize_t vCount[3];
+        for(int a = 0; a < 3; ++a) vCount[a] = (vExtent[a] + aChunk[a] - 1)/aChunk[a];
+        auto offsetOf = [&](uint64_t i, hsize_t aOffset[3]){
+            aOffset[2] = i%vCount[2]*aChunk[2];
+            aOffset[1] = i/vCount[2]%vCount[1]*aChunk[1];
+            aOffset[0] = i/vCount[2]/vCount[1]*aChunk[0];
+        };
+        uint64_t vHeld = 0;
+        vListed = lookUpEach(aDataset, vCount[0]*vCount[1]*vCount[2], offsetOf, [&](uint64_t i, hsize_t aSize){
+            hsize_t vOffset[3];
+            offsetOf(i, vOffset);
+            vList.add(vOffset, i, aSize);
+        }, vHeld) && vList.chunks.size() == vHeld;
+    }
+    else vListed = H5Dchunk_iter(aDataset, H5P_DEFAULT, collectChunk, &vList) >= 0;
+    if(vList.noMemory) throw std::bad_alloc();
+    if(!vListed) return Status(Code::ReadFailed, "could not list the chunks of " + aPath);
+    std::vector<StoredChunk>& vChunks = vList.chunks;
+    for(size_t i = 0; i < vChunks.size(); ++i){
+        const uint64_t vOrigin[3] = {vChunks[i].offset[2], vChunks[i].offset[1], vChunks[i].offset[0]};
+        if((vChunks[i].address == HADDR_UNDEF) != (vChunks[i].size == 0) || (vList.order.disorder && i == vList.bad)) return noLookUp(aPath, vOrigin);
+    }
     aChunks = vChunks.size();
     std::sort(vChunks.begin(), vChunks.end(), byAddress);
-    std::vector<uint8_t> vBytes;
-    for(size_t i = 0; i < vChunks.size(); ++i){
+    if(!vTurned && overlap(vChunks)) return onEachOther(aPath);
+    const uint64_t vChunkBytes = aChunk[0]*aChunk[1]*aChunk[2]*aSampleBytes;
+    const uint64_t vLimit = detail::storedLimit(vChunkBytes);
+    const int vThreads = detail::threadsFor(omp_get_max_threads(), vChunks.size(), vChunkBytes);
+    detail::ReadFailure vFailure;
+    auto crcOf = [&](size_t i, const uint8_t* aBytes){
         StoredChunk& vChunk = vChunks[i];
         uint8_t vHeader[32];
         for(int a = 0; a < 3; ++a) putLittleEndian(vHeader + 8*a, vChunk.offset[a]);
         putLittleEndian(vHeader + 24, vChunk.size);
-        vBytes.resize((size_t)vChunk.size);
-        uint32_t vMask = 0;
-        if(vChunk.size && piwReadRawChunk(aDataset, vChunk.offset, &vMask, vBytes.data(), vBytes.size()) < 0){
-            return Status(Code::ReadFailed, "could not read a chunk of " + aPath);
-        }
-        vChunk.crc = crcBytes(crcBytes(crc32(0L, Z_NULL, 0), vHeader, sizeof(vHeader)), vBytes.data(), vBytes.size());
-    }
+        vChunk.crc = (uint32_t)crcBytes(crcBytes(crc32(0L, Z_NULL, 0), vHeader, sizeof(vHeader)), aBytes, (size_t)vChunk.size);
+    };
+    auto sizeOf = [&](size_t i){ return (uint64_t)vChunks[i].size; };
+    const int vFd = vTurned ? -1 : chunkDescriptor(aDataset);
+    #ifndef _WIN32
+    if(vFd >= 0) detail::readChunks(vFd, vChunks.size(), vLimit, vThreads, [&](size_t i){ return (uint64_t)vChunks[i].address; }, sizeOf,
+                                    [&](int, size_t i, const uint8_t* aBytes, std::string&){ crcOf(i, aBytes); }, vFailure);
+    #endif
+    if(vFd < 0) readThroughHdf5(aDataset, vChunks.size(), vLimit, vThreads, [&](size_t i, hsize_t aOffset[3]){ std::copy(vChunks[i].offset, vChunks[i].offset + 3, aOffset); },
+                                sizeOf, [&](int, size_t i, const uint8_t* aBytes, size_t, uint32_t, std::string&){ crcOf(i, aBytes); }, vFailure);
+    if(vFailure.failed) return Status(Code::ReadFailed, "could not read a chunk of " + aPath);
     std::sort(vChunks.begin(), vChunks.end(), byOffset);
     uLong vCrc = crc32(0L, Z_NULL, 0);
     for(size_t i = 0; i < vChunks.size(); ++i) vCrc = crc32_combine(vCrc, vChunks[i].crc, (z_off_t)(32 + vChunks[i].size));
@@ -1179,7 +1299,7 @@ Status infoLocked(const std::string& aFile, ImsInfo& aInfo, bool aChecksums){
                 if(!vStatus.ok()) return vStatus;
                 if(!vL && !vT && !vC) vInfo.dataType = vType;
                 if(aChecksums){
-                    vStatus = dataCrc(vData, vPath, vSet.chunks, vSet.crc);
+                    vStatus = dataCrc(vData, vPath, vChunk, dataTypeBytes(vType), vSet.chunks, vSet.crc);
                     if(!vStatus.ok()) return vStatus;
                     vStatus = histogramCrc(vFile, vGroup, vSet.histogramCrc);
                     if(!vStatus.ok()) return vStatus;
@@ -1220,7 +1340,7 @@ Status infoLocked(const std::string& aFile, ImsInfo& aInfo, bool aChecksums){
     }
     vStatus = collectAttributes(vFile, "/", false, vInfo.attributes);
     if(!vStatus.ok()) return vStatus;
-    aInfo = vInfo;
+    std::swap(aInfo, vInfo);
     return Status();
 }
 
@@ -1387,77 +1507,6 @@ Status datasetLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepo
     return dataTypeOf(vData, vPath, aType);
 }
 
-std::string chunkAt(const std::string& aPath, const uint64_t aOrigin[3]){
-    return "a chunk of " + aPath + " at (x, y, z) " + std::to_string(aOrigin[0]) + "," + std::to_string(aOrigin[1]) + "," + std::to_string(aOrigin[2]);
-}
-
-// The records of a chunk index in the order in which H5Dchunk_iter gives them. A version-1 B-tree, the index of every .ims
-// file and the only one without checksums of its own, holds them in the order of their offsets (z, y, x and, in units
-// of the samples' bytes, a 0), all inside the dataset: another one is damaged.
-struct IndexOrder {
-    const bool ordered;          // a version-1 B-tree
-    bool disorder;               // from the first record on that is out of order
-    uint64_t count;              // the records
-    hsize_t last[3], extent[3];  // the offsets of the last one in order; the dataset's dims
-    IndexOrder(hid_t aDataset, const hsize_t aExtent[3]) : ordered(isBtree(aDataset)), disorder(false), count(0) {
-        std::copy(aExtent, aExtent + 3, extent);
-        std::fill(last, last + 3, 0);
-    }
-    static bool isBtree(hid_t aDataset){
-        H5D_chunk_index_t vIndex;
-        return H5Dget_chunk_index_type(aDataset, &vIndex) >= 0 && vIndex == H5D_CHUNK_IDX_BTREE;
-    }
-    bool behindLast(const hsize_t aOffset[3]) const { return !count || std::lexicographical_compare(last, last + 3, aOffset, aOffset + 3); }
-    bool add(const hsize_t* aOffset){   // whether all is in order up to this record
-        if(ordered && !disorder){
-            disorder = !behindLast(aOffset) || aOffset[3] != 0;
-            for(int a = 0; a < 3; ++a) disorder = disorder || aOffset[a] >= extent[a];
-            if(!disorder) std::copy(aOffset, aOffset + 3, last);
-        }
-        ++count;
-        return !disorder;
-    }
-};
-
-// Whether two of the chunks, sorted by their address, share bytes of the file.
-template<class Chunk> bool overlap(const std::vector<Chunk>& aChunks){
-    for(size_t i = 1; i < aChunks.size(); ++i) if(aChunks[i].address - aChunks[i - 1].address < aChunks[i - 1].size) return true;
-    return false;
-}
-Status onEachOther(const std::string& aPath){
-    return Status(Code::ReadFailed, "two chunks of " + aPath + " lie on each other in the file: its chunk index is damaged");
-}
-
-// Whether HDF5's walk through the index may give wrong offsets: an extensible array whose growing dimension is not the
-// first one. It stores the chunks with that dimension first, and H5Dchunk_iter (2.3.0) does not turn the offsets back.
-// The calls that look one chunk up by its offset (H5Dget_chunk_storage_size, H5Dread_chunk) do.
-bool turnedIndex(hid_t aDataset){
-    H5D_chunk_index_t vIndex;
-    hsize_t vDims[3], vMost[3];
-    Hid vSpace(H5Dget_space(aDataset), H5Sclose);
-    return H5Dget_chunk_index_type(aDataset, &vIndex) >= 0 && vIndex == H5D_CHUNK_IDX_EARRAY && vSpace.valid() &&
-           H5Sget_simple_extent_ndims(vSpace) == 3 && H5Sget_simple_extent_dims(vSpace, vDims, vMost) == 3 && vMost[0] != H5S_UNLIMITED;
-}
-
-// Looks the chunks 0 to aPlaces - 1 up one after the other, until all that the index holds are found: aOffset(i, offset)
-// gives chunk i's offset (z, y, x), aFound(i, size) takes the stored ones. HDF5 does not say whether a chunk that it does
-// not find is not stored or cannot be looked up; but all of the index can be read if its chunks can be counted, and that
-// is done first. aCount: the chunks it holds. False if they cannot be counted.
-template<class Offset, class Found> bool lookUpEach(hid_t aDataset, uint64_t aPlaces, const Offset& aOffset, const Found& aFound, uint64_t& aCount){
-    hsize_t vCount = 0;
-    if(H5Dget_num_chunks(aDataset, H5S_ALL, &vCount) < 0) return false;
-    aCount = vCount;
-    uint64_t vFound = 0;
-    for(uint64_t i = 0; i < aPlaces && vFound < vCount; ++i){
-        hsize_t vOffset[3], vSize = 0;
-        aOffset(i, vOffset);
-        if(H5Dget_chunk_storage_size(aDataset, vOffset, &vSize) < 0 || !vSize) continue;
-        aFound(i, vSize);
-        ++vFound;
-    }
-    return true;
-}
-
 // The chunks that hold a region, numbered with X running fastest.
 struct ChunkRegion {
     uint64_t chunk[3], first[3], count[3], total;   // a chunk's size; the first chunk's number and the chunks along X, Y, Z
@@ -1550,7 +1599,7 @@ Status walkRegion(hid_t aDataset, const std::string& aPath, bool aLookUp, Region
             if(vFull) return Status(Code::ReadFailed, "the chunk index of " + aPath + " is damaged: it holds " + std::to_string(aWalk.order.count) +
                                     " chunks, as many as the dataset has, but none at (x, y, z) " + std::to_string(vOrigin[0]) + "," +
                                     std::to_string(vOrigin[1]) + "," + std::to_string(vOrigin[2]));
-            return Status(Code::ReadFailed, "could not look up " + chunkAt(aPath, vOrigin) + ": its chunk index is damaged or cannot be read");
+            return noLookUp(aPath, vOrigin);
         }
     }
     std::vector<RegionChunk>& c = aWalk.found;

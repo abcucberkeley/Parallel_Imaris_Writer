@@ -257,7 +257,7 @@ static void forkReadTests(const fs::path& work){
         if(!piw::readIms(file, 0, 0, 0, start, end, piw::DataType::UInt16, out.data(), stride, 4).ok()) return 60;
         if(out != v) return 61;
         piw::ImsInfo info;
-        return !piw::imsInfo(file, info).ok() ? 62 : info.datasets.empty() || info.datasets[0].chunks < 4 ? 63 : 0;
+        return !piw::imsInfo(file, info, true).ok() ? 62 : info.datasets.empty() || info.datasets[0].chunks < 4 ? 63 : 0;
     };
     const int alone = waitChild(forkFresh([&]{
         const struct rlimit none = {0, 0};

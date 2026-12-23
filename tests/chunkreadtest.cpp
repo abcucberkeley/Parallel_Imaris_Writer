@@ -316,7 +316,7 @@ static void layouts(const fs::path& work){
 }
 
 static void grown(const fs::path& work){
-    const std::string file = (work/"grown.ims").string();
+    const std::string file = (work/"grown.ims").string(), same = (work/"same.ims").string();
     for(int grows = 0; grows < 3; ++grows) for(uint64_t gap : {0, 7}){
         const Image m = {{170, 120, 90}, {16, 10, 7}, piw::DataType::UInt16, gap, 1, gap ? 77u : 0u, false, grows};   // 11 x 12 x 13 chunks
         bool ok = writeFile(file, m);
@@ -326,6 +326,11 @@ static void grown(const fs::path& work){
             const Result got = read(file, m, r, threads, threads == 1 ? XYZ : YXZ);
             if(!got.status.ok() || got.wrong){ ok = false; what += ": " + text(got); }
         }
+        Image fixed = m;                     // the checksums are those of the same chunks in a dataset that cannot grow
+        fixed.grows = -1;
+        piw::ImsInfo a, b;
+        const bool sums = writeFile(same, fixed) && piw::imsInfo(file, a, true).ok() && piw::imsInfo(same, b, true).ok();
+        if(!sums || a.datasets[0].crc != b.datasets[0].crc || a.datasets[0].chunks != b.datasets[0].chunks){ ok = false; what += ": other checksums"; }
         check(ok, std::string("grown: a dataset that can grow along ") + "zyx"[grows] + (gap ? ", with gaps" : "") + what);
     }
 }
@@ -399,15 +404,23 @@ static void damaged(const fs::path& work){
     check(survives(with(e.at + 40, 0xffffffffffffff00ull, 8), e, true, false), "damaged: an address of nearly 2^64");
     check(survives(with(e.at + 40, 0xffffffffffffffffull, 8), e, true, false), "damaged: no address");
     check(survives(with(e.at + 32, 2, 8), e, true, false), "damaged: a fourth offset other than 0");
-    // Damage that leaves every record with a chunk that decodes. (A chunk alone cannot be told from another one.)
-    auto refused = [&](const std::string& b, const Image& of, const std::string& what){
+    // Records that the checksums could take for a chunk of no bytes, or for one they do not know. And damage that leaves
+    // every record with a chunk that decodes. (A chunk alone cannot be told from another one.)
+    // said: in the checksums' error; the chunk could not be read either, but nothing may be read at such a record.
+    auto refused = [&](const std::string& b, const Image& of, const std::string& what, const std::string& said = ""){
         writeBytes(bad, b);
         const Result r = read(bad, of, whole(of), 4, XYZ);
-        check(!r.status.ok(), "damaged: " + what + ": " + text(r));
+        piw::ImsInfo info;
+        const piw::Status sums = piw::imsInfo(bad, info, true);
+        check(!r.status.ok() && !sums.ok() && sums.message.find(said) != std::string::npos,
+              "damaged: " + what + ": " + text(r) + "; the checksums: " + (sums.ok() ? "no error" : sums.message));
     };
     auto copy = [&](std::string& b, const Entry& from, const Entry& to, size_t at, size_t n){   // bytes of a record
         std::copy(good.begin() + (std::ptrdiff_t)(from.at + at), good.begin() + (std::ptrdiff_t)(from.at + at + n), b.begin() + (std::ptrdiff_t)(to.at + at));
     };
+    refused(with(e.at, 0, 4), m, "only an address", "could not look up");
+    refused(with(e.at + 40, 0xffffffffffffffffull, 8), m, "only a size", "could not look up");
+    refused(with(e.at + 32, 2, 8), m, "a fourth offset other than 0");
     std::string b = good;
     copy(b, all[20], e, 0, 4);
     copy(b, all[20], e, 40, 8);
@@ -424,6 +437,7 @@ static void damaged(const fs::path& work){
             std::string longer = with(last.at, most + over, 4);
             longer.resize((size_t)(last.address + most + 4096), '\0');
             check(survives(longer, last, over != 0, false), over ? "damaged: a stored size one byte above the most" : "damaged: the largest stored size");
+            if(over) refused(longer, m, "the same");
         }
     }
     {   // A dataset with chunks not stored: one more missing is no damage, unless a record says it is outside.
