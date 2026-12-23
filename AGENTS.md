@@ -140,7 +140,7 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
 - Exit status: 0 done; 1 any error (one `ERROR:` line on stderr); 2 a subcommand's usage error (`usage:`,
   no `ERROR:`); 3 from `status`, `finish`, `monostatus`, `monofinish` while tasks are missing.
 - Python raises `TypeError` and `ValueError` (arguments, inputs), `FileNotFoundError`, `RuntimeError` (a failed
-  read or write, no memory left), `OSError` (the final rename) and `KeyboardInterrupt` (Ctrl-C).
+  read or write, no memory, a file changed meanwhile: not on Windows), `OSError` (the final rename) and `KeyboardInterrupt` (Ctrl-C).
 
 ## Work on it
 

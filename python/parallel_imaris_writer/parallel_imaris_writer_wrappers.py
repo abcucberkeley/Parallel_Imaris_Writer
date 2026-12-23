@@ -960,9 +960,9 @@ def read_ims(file_name, resolution_level=0, timepoint=0, channel=0, start_coords
     writeable, any layout with positive strides. It is returned.
     x_on_imaris_x: Imaris X is the image's x (for files written with x_on_imaris_x=True); by
     default its y, as write_ims and the command line write.
-    A file that another HDF5 program has open for writing is a RuntimeError; so is one on network
-    storage (NFS, on Linux) that another program changed while it was read: read it again when that
-    program is done.
+    A file that another HDF5 program has open for writing is a RuntimeError; so is, on
+    Linux and macOS, one that another program changed while it was read (told from its size and
+    times): read it again when that program is done.
     """
     order = _order(order)
     threads = _threads(num_threads)

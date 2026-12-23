@@ -394,7 +394,7 @@ static void writeOther(const std::string& path){
     }
     if(!ok){ std::printf("  FAIL: %s was not written\n", path.c_str()); std::fflush(stdout); std::exit(1); }
 }
-// How the reads open their files: as HDF5 does, or, on Linux, as on network storage: a file that was read before and not
+// How the reads open their files: as local ones, or, on Linux, as on NFS: a file that was read before and not
 // changed in the last seconds without a lock, another one with it.
 enum Opened { PLAIN, WATCHED_OLD, WATCHED_NEW };
 static void openAs(Opened how){
@@ -510,7 +510,7 @@ static void readPart(const fs::path& work){
 #ifdef __linux__
         const long asked = piw::detail::gReadWatchTest.asked, taken = piw::detail::gReadWatchTest.taken;
         const std::string locks = std::to_string(asked) + " locks asked for, " + std::to_string(taken) + " taken" + as;
-        if(gOnly.empty()) check(how == PLAIN ? !asked && !taken : how == WATCHED_OLD ? asked > 100 && taken <= 2 : !asked && taken > 100, locks);
+        if(gOnly.empty()) check(how == PLAIN ? !asked && taken > 100 : how == WATCHED_OLD ? asked > 100 && taken <= 2 : !asked && taken > 100, locks);
         std::printf("  %s\n", locks.c_str());
 #endif
     }

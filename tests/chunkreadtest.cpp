@@ -14,7 +14,11 @@
 //             in a chunk's data: an error, or other voxels in that chunk alone (the format has no checksum that could tell);
 //   changed : a file cut, or replaced by another one, while it is read: an error, or the right voxels;
 //   cut     : a file cut between the look-up of a few chunks and their reading: an error;
-//   watched : (Linux) a file treated as one on network storage, where a lock is taken when a file is read for the first
+//   compared: (not Windows) a file as it is here, on a local file system, and treated as one on NFS (Linux) and on another
+//             network file system: overwritten at each step of read_ims, ims_info, the size and verify, right after it was
+//             written, too (Linux): an error, or on another network file system the call again; and one that is written all
+//             the time: an error or the voxels of one version;
+//   watched : (Linux) a file treated as one on NFS, where a lock is taken when a file is read for the first
 //             time in a state, and only asked for after that, or taken always, as on mounts where none may be asked for: an
 //             error if it changed while it was read, or while another process has it locked for writing, none for a chmod
 //             or a hard link, the voxels of the first try when it was removed, renamed or replaced by another one, the
@@ -46,14 +50,17 @@
 #include "parallelimariswriter.h"
 #if defined(__linux__)
 #include <cstdarg>
-#include <cstdlib>
+#endif
+#ifndef _WIN32
 #include <fcntl.h>
+#include <unistd.h>
+#endif
+#if defined(__linux__)
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
-#include <unistd.h>
 #endif
 #include "readwatch.h"
 
@@ -527,33 +534,160 @@ static size_t gAt = 0;                          // the one that runs gChange (1:
 static std::function<void()> gChange;
 static void step(ReadStep s){ gSteps.push_back(s); if(gSteps.size() == gAt) gChange(); }
 
+// The clock of a file's times advances in steps of some milliseconds; a read waits for the next one after a change in this one.
+static void nextTick(){ std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
+
 static void cut(const fs::path& work){          // by HDF5, which gives zeros behind the end of a file
     const Image m = {{128, 128, 128}, {16, 16, 8}, piw::DataType::UInt16, 0, 3};     // every fifth chunk has no filters
     const std::string file = (work/"cut.ims").string();
     std::string good;
     check(writeFile(file, m) && readBytes(file, good), "cut: the file is written");
+    const std::vector<ReadStep> all = {ReadStep::Opened, ReadStep::LookedUp, ReadStep::Compared, ReadStep::Closed};
     Entry plain = {0, 0, {0, 0, 0}, 0};
     for(const Entry& e : entries(good)) if(e.size == 16*16*8*2 && e.address > plain.address) plain = e;
     const Region one = {{plain.origin[0], plain.origin[1], plain.origin[2]}, {plain.origin[0] + 16, plain.origin[1] + 16, plain.origin[2] + 8}};
     piw::detail::gReadWatchTest.step = step;
     gChange = [&]{ std::error_code ec; fs::resize_file(file, plain.address, ec); };
+    nextTick();                                  // (or the read has one step more)
     for(size_t at = 0; at < 2; ++at){
-        gAt = at; gSteps.clear();
+        gAt = at ? 2 : 0; gSteps.clear();
         const Result r = read(file, m, one, 1, XYZ);
-        const bool looked = gSteps == std::vector<ReadStep>{ReadStep::LookedUp};
-        check(looked && (at ? !r.status.ok() : r.status.ok() && !r.wrong), std::string("cut: a chunk without filters") + (at ? ", the file cut in front of it: " : ": ") + text(r));
+        const bool looked = gSteps == all;
+        check(looked && (at ? !r.status.ok() : r.status.ok() && !r.wrong), std::string("cut: a chunk without filters") + (at ? ", the file cut in front of it, " : ", ") + std::to_string(gSteps.size()) + " steps: " + text(r));
     }
     piw::detail::gReadWatchTest.step = NULL;
 }
 #endif
 
-#if defined(__linux__)
+#ifndef _WIN32
 static bool writeAt(const std::string& path, uint64_t at, const std::string& bytes){
     const int fd = open(path.c_str(), O_WRONLY);
     const bool ok = fd >= 0 && pwrite(fd, bytes.data(), bytes.size(), (off_t)at) == (ssize_t)bytes.size();
     if(fd >= 0) close(fd);
     return ok;
 }
+
+// A complete .ims file whose every voxel is value; small enough to be read within a few of the clock's ticks.
+static bool imsOf(const std::string& path, uint16_t value, std::string& bytes){
+    const std::vector<uint16_t> v(64*64*64, value);
+    piw::WriteOptions o;
+    o.outputFile = path;
+    o.startTime = "2021-03-04 05:06:07";
+    o.dataType = piw::DataType::UInt16;
+    piw::Volume in;
+    in.data = v.data();
+    for(int a = 0; a < 3; ++a){ o.size[a] = 64; in.stride[a] = a == 0 ? 1 : a == 1 ? 64 : 64*64; }
+    return piw::writeVolumes(o, std::vector<piw::Volume>(1, in)).ok() && readBytes(path, bytes);
+}
+#if defined(__linux__)
+static ReadStep gOn;                            // stepOn runs gChange at each of these steps
+static void stepOn(ReadStep s){ gSteps.push_back(s); if(s == gOn) gChange(); }
+#endif
+static void compared(const fs::path& work){
+    piw::detail::ReadWatchTest& t = piw::detail::gReadWatchTest;
+    const std::string file = (work/"compared.ims").string();
+    std::string v3, v5;
+    check(imsOf(file, 5, v5) && imsOf(file, 3, v3) && v3.size() == v5.size(), "compared: two versions of one size");
+    const uint64_t start[3] = {0, 0, 0}, end[3] = {64, 64, 64}, few[3] = {8, 8, 8};
+    const int64_t stride[3] = {1, 64, 64*64};
+    int voxel = 0;                               // of a read: the one value of all voxels, -1: of two versions
+    const auto call = [&](int which){            // 0: all voxels, 1: a few, 2: info, 3: info with checksums, 4: the size, 5: verify
+        piw::ImsInfo info;
+        uint64_t size[3];
+        piw::DataType type;
+        if(which == 5) return piw::verifyIms(file);
+        if(which == 4) return piw::imsDataset(file, 0, 0, 0, size, type);
+        if(which > 1) return piw::imsInfo(file, info, which == 3);
+        std::vector<uint16_t> out(64*64*64, 7);
+        const piw::Status r = piw::readIms(file, 0, 0, 0, start, which ? few : end, piw::DataType::UInt16, out.data(), stride, 2);
+        voxel = out[0];
+        for(size_t i = 0; i < out.size(); ++i) if(out[i] != voxel && (!which || (i%64 < 8 && i/64%64 < 8 && i/4096 < 8))) voxel = -1;
+        return r;
+    };
+    const auto isChange = [](const piw::Status& r){ return r.message.find("was changed by another program while it was read") != std::string::npos; };
+    static const char* const kinds[3] = {"local", "NFS", "another network file system"};
+    t.step = step;
+    for(int kind = 0; kind < 3; ++kind) for(int which = 0; which < 6; ++which){
+#if !defined(__linux__)
+        if(kind == 1) continue;
+#endif
+        t.everyFile = kind == 1;
+        t.otherNetwork = kind == 2;
+        writeAt(file, 0, v3);
+        nextTick();
+        gAt = 0; gSteps.clear();
+        const piw::Status r = call(which);
+        const size_t steps = gSteps.size();
+        std::string wrong;
+        int tried = 0;
+        for(size_t at = 1; at <= steps; ++at) for(int longer = 0; longer < 2; ++longer){
+            if(gSteps[0] == ReadStep::Opened && at == steps) continue;           // after the last closing
+            writeBytes(file, v3);
+            nextTick();
+            gAt = at; gSteps.clear();
+            gChange = [&]{ if(longer) writeAt(file, v3.size(), "x"); else writeAt(file, 0, v5); };
+            const piw::Status c = call(which);
+            ++tried;
+            const bool again = kind == 2 && !longer;                             // only the times differ: the call runs again
+            if(again ? !c.ok() || gSteps.size() <= steps || (which < 2 && voxel != 5) : !isChange(c)) wrong = ", step " + std::to_string(at) + (longer ? ", longer: " : ": ") + (c.ok() ? "ok" : c.message);
+        }
+        check(r.ok() && tried && wrong.empty(), std::string("compared: ") + kinds[kind] + ", call " + std::to_string(which) + ", " + std::to_string(tried) + " changes" + wrong + (r.ok() ? "" : r.message));
+    }
+    t.everyFile = t.otherNetwork = false;
+#if defined(__linux__)
+    // Changed right after it was opened, when the last change was just before: often in the same tick of the clock.
+    int unseen = 0;
+    t.step = stepOn;
+    gChange = [&]{ writeAt(file, 0, v3.substr(0, 1)); };
+    for(int i = 0; i < 300; ++i){
+        writeAt(file, 0, v3.substr(0, 1));
+        gOn = i%2 ? ReadStep::Opened : ReadStep::Compared;                       // (verify: before its comparison)
+        unseen += !isChange(call(i%2 ? 1 : 5));
+    }
+    check(!unseen, "compared: 300 files changed twice in a row, the second time while read, " + std::to_string(unseen) + " not noticed");
+    // Changed in every tick while the read waits for one without a change, and again after each of the call's three tries:
+    // an error too, though nothing changes from the opening to the closing. A try that comes a tick later finds the file
+    // at rest and is right, so this goes on until all three had to wait to the end. Where a change after a look at the
+    // times always gets a new time (Linux 6.13), a read hardly ever has to wait: there every call must end right.
+    int looks = 0, shared = 0;
+    for(int i = 0; i < 1000; ++i){
+        struct stat first, second;
+        writeAt(file, 0, v3.substr(0, 1));
+        bool looked = stat(file.c_str(), &first) == 0;
+        looked = writeAt(file, 0, v3.substr(0, 1)) && stat(file.c_str(), &second) == 0 && looked;
+        looks += looked;
+        shared += looked && first.st_ctim.tv_sec == second.st_ctim.tv_sec && first.st_ctim.tv_nsec == second.st_ctim.tv_nsec;
+    }
+    std::printf("  compared: 1000 times two changes with a look at the times in between, %d with the same time%s\n", shared,
+                shared ? "" : ": this file system gives each its own, so a read need not wait for the clock");
+    int busy = 0, calls = 0, wrong = 0;
+    t.step = [](ReadStep s){ gSteps.push_back(s); if(s == ReadStep::Waited || s == ReadStep::Closed) gChange(); };
+    while(calls < 500 && !(busy && shared)){
+        writeAt(file, 0, v3.substr(0, 1));
+        gSteps.clear();
+        const piw::Status r = call(4);
+        const bool always = std::count(gSteps.begin(), gSteps.end(), ReadStep::Waited) == 30;      // 10 in each
+        ++calls;
+        busy += always;
+        wrong += always ? !isChange(r) : !r.ok();
+    }
+    check(looks == 1000 && (busy || !shared) && !wrong, "compared: a file changed in every tick before it is read, call " + std::to_string(calls) + ": " + std::to_string(busy) + " waited to the end three times, " + std::to_string(wrong) + " wrong");
+    // Written all the time, one version after the other.
+    t.step = NULL;
+    std::atomic<bool> stop(false);
+    std::thread writer([&]{ for(int i = 0; !stop; ++i) writeAt(file, 0, i%2 ? v3 : v5); });
+    int mixed = 0, errors = 0;
+    for(int i = 0; i < 200; ++i){ const piw::Status r = call(0); errors += !r.ok(); mixed += r.ok() && voxel != 3 && voxel != 5; }
+    stop = true;
+    writer.join();
+    check(!mixed && errors, "compared: 200 reads of a file that is written all the time, " + std::to_string(errors) + " errors, " + std::to_string(mixed) + " of two versions");
+#endif
+    t = {false, 5, NULL, 0, 0, false, NULL, false};
+    gAt = 0;
+}
+#endif
+
+#if defined(__linux__)
 // The file's bytes, as if written an hour ago: the clock of a file's times advances in steps of some milliseconds, and the
 // next change must be seen.
 static bool writeOld(const std::string& path, const std::string& b){
@@ -564,7 +698,6 @@ static bool writeOld(const std::string& path, const std::string& b){
     t[1] = t[0];
     return ok && utimensat(AT_FDCWD, path.c_str(), t, 0) == 0;
 }
-static void nextTick(){ std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
 // Writes into a file and sets its times back.
 static bool writeUnseen(const std::string& path, uint64_t at, const std::string& bytes){
     struct stat was;
@@ -841,13 +974,13 @@ static void watched(const fs::path& work){
     t.only = "watched.ims";
     gAt = 0; gSteps.clear();
     const Result part = read(link, m, whole(m), 4, YXZ);
-    gAt = gSteps.size() - 1;
+    gAt = gSteps.size() - 3;                                  // (the link file is compared after its part)
     gSteps.clear();
     gChange = [&]{ writeAt(file, good.size()/2, good.substr(good.size()/2, 1)); };
     const Result seen = read(link, m, whole(m), 4, YXZ);
     check(part.status.ok() && !part.wrong && gSteps.size() >= 3 && seen.status.message.find(said) != std::string::npos, "watched, a linked part on network storage and a link file that is not: " + text(part) + ", then changed: " + text(seen));
     gAt = 0;
-    t = {false, 5, NULL, 0, 0, false, NULL};
+    t = {false, 5, NULL, 0, 0, false, NULL, false};
 }
 
 // With HDF5_USE_FILE_LOCKING set, which HDF5 reads when it starts: FALSE: no lock, and a writer's is no error; TRUE: the
@@ -857,7 +990,7 @@ static int lockingChild(const fs::path& work, const std::string& setting){
     const std::string file = (work/"locking.ims").string(), as = "watched, HDF5_USE_FILE_LOCKING=" + setting + ": ";
     std::string good;
     piw::detail::ReadWatchTest& t = piw::detail::gReadWatchTest;
-    t = {true, 0, step, 0, 0, false, NULL};
+    t = {true, 0, step, 0, 0, false, NULL, false};
     check(writeFile(file, m) && readBytes(file, good) && writeOld(file, good), as + "the file");
     const bool none = setting == "FALSE";
     for(int i = 0; i < 3; ++i){
@@ -913,6 +1046,7 @@ int main(int argc, char** argv){
     driver(work, argv[0]);
     cut(work);
     changed(work);
+    compared(work);
     #endif
     #if defined(__linux__)
     watched(work);

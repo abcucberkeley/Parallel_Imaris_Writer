@@ -232,11 +232,13 @@ struct ImsVerifyResult {
 // wrong attribute or dataset, named), Unsupported (a sample type this library does not write).
 PIW_API Status verifyIms(const std::string& file, ImsVerifyResult* result = nullptr) noexcept;
 
-// readIms, imsInfo and imsDataset: a file that another HDF5 program has open for writing is ReadFailed. On Linux a file on
-// NFS that another program changed before the call returns is ReadFailed, too. There, with version 3, from the second read
-// of a file in a process on, unless it was changed since, or in the last 5 s, that lock is asked for and none taken, so that
-// the file's pages stay in the machine's memory; an HDF5 program that opens it for writing is then not kept out, and the
-// read is ReadFailed. With the environment variable HDF5_USE_FILE_LOCKING set, HDF5 decides about locks.
+// readIms, imsInfo and imsDataset: a file that another HDF5 program has open for writing is ReadFailed. Not on Windows:
+// a file on any drive that another program changed before the call returns, told from its size and times, is
+// ReadFailed, too, also of verifyIms; README.md ("Read back and compare") says which changes go unnoticed. On NFS, with
+// version 3, on Linux, from the second read of a file in a process on, unless it was changed since, or in the last 5 s,
+// that lock is asked for and none taken, so that the file's pages stay in the machine's memory; an HDF5 program that
+// opens it for writing is then not kept out, and the read is ReadFailed. With the environment variable
+// HDF5_USE_FILE_LOCKING set, HDF5 decides about locks.
 
 // Reads the region [start, end) of one dataset into out: element (x, y, z) of the region goes to
 // out[(x - start[0])*stride[0] + (y - start[1])*stride[1] + (z - start[2])*stride[2]] (strides

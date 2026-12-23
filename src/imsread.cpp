@@ -29,13 +29,16 @@
 #include <sys/stat.h>
 #ifndef _WIN32
 #include <fcntl.h>
+#include <sys/file.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 #if defined(__linux__)
-#include <sys/file.h>
 #include <sys/sysmacros.h>
 #include <sys/vfs.h>
-#include <time.h>
+#elif !defined(_WIN32)
+#include <sys/param.h>
+#include <sys/mount.h>
 #endif
 #include <algorithm>
 #include <climits>
@@ -54,7 +57,7 @@
 namespace piw {
 namespace detail {
 std::mutex& libraryMutex();   // src/converter.cpp
-ReadWatchTest gReadWatchTest = {false, 5, NULL, 0, 0, false, NULL};
+ReadWatchTest gReadWatchTest = {false, 5, NULL, 0, 0, false, NULL, false};
 
 // Asking needs an answer from the server to every question for the state, pages that follow the rules of version 3 (a
 // file's pages are dropped when its lock is taken, and when its times are seen to change), and locks that every machine
@@ -256,9 +259,16 @@ struct Prefetcher {
     bool stop = false;
     std::vector<std::thread> threads;
 };
+struct Watching;                                         // what is known of a file that another program may change (below)
+Watching* startWatching(const char* aName, int aFd);     // NULL: no memory
+bool takeState(Watching& aWatching, int aFd);            // before the first read; false: the file does not tell its state
+void endWatching(Watching* aWatching, int aFd);          // compares and frees it
+struct ReadWatch;
+extern ReadWatch* gReadWatch;
 struct PrefetchFile {
     DriverFile file;                                     // first
     Prefetcher* p;
+    Watching* watching;                                  // NULL for the converter's check of the file it wrote
 };
 Prefetcher& stateOf(const H5FD_t* aFile){ return *((const PrefetchFile*)aFile)->p; }
 
@@ -365,13 +375,21 @@ H5FD_t* prefetchOpen(const char* aName, unsigned aFlags, hid_t, haddr_t){
     #endif
     struct stat vInfo;
     PrefetchFile* vFile = NULL;
+    Watching* vWatching = NULL;
     try{
+        if(gReadWatch && (!(vWatching = startWatching(aName, vFd)) || !takeState(*vWatching, vFd))) throw 0;
         if(fstat(vFd, &vInfo) < 0) throw 0;
         vFile = newDriverFile<PrefetchFile>(vFd, vInfo);
         if(!vFile) throw 0;
+        vFile->watching = vWatching;
         vFile->p = new Prefetcher(vFile->file);
     }
-    catch(...){ free(vFile); close(vFd); return NULL; }
+    catch(...){
+        if(vWatching) endWatching(vWatching, vFd);
+        free(vFile);
+        close(vFd);
+        return NULL;
+    }
     return &vFile->file.pub;
 }
 
@@ -384,6 +402,7 @@ herr_t prefetchClose(H5FD_t* aFile){
     }
     vState->changed.notify_all();
     for(size_t i = 0; i < vState->threads.size(); ++i) vState->threads[i].join();
+    if(vFile->watching) endWatching(vFile->watching, vFile->file.fd);
     const int vClosed = close(vFile->file.fd);
     delete vState;
     free(vFile);
@@ -445,16 +464,27 @@ hid_t prefetchDriver(){
 #endif
 
 // Files that another program may change while they are read. HDF5 takes a shared lock on every file it opens, which keeps
-// other HDF5 programs from opening it for writing, but no other program from changing it. On network storage, where the
-// writer may be on any machine, such a read is therefore an error. On Linux every file is opened through the driver below,
-// since HDF5 opens the parts of a link file with the link file's driver, and they may be on network storage when that file
-// is not. Of a file on an NFS mount, whatever the mount's options, the driver takes the state (its size and the times of
-// its last change) from the server before anything is read, and compares it with the server's when the file is closed,
-// after the last byte: if they differ, the call ends with an error. Before each question the changes that programs on this
-// machine made and that are still in its memory are written out, or the server's times would not be those of the bytes
-// read here. Where HDF5's lock is taken, the first state is the one under it, and HDF5 gives it back by closing the
-// file: a writer that gave it back just now, or waits for it, changes nothing in between. Files on other file systems are
-// opened, locked and read as HDF5's own driver does it.
+// other HDF5 programs from opening it for writing, but no other program from changing it. The bytes read then may be of
+// two versions, so such a read is an error. On Linux and macOS every file is opened through the driver below, the parts
+// of a link file too (HDF5 opens them with the link file's driver), and verifyIms uses the driver above. They take the
+// file's state (its size and the times of its last change) before anything is read and compare it when the file is
+// closed, after the last byte: if they differ, the call ends with an error. Where HDF5's lock is taken, the first state is
+// the one under it, and HDF5 gives it back by closing the file: a writer that gave it back just now, or waits for it,
+// changes nothing in between. fstat tells the state on a local file system.
+// On another one the server is asked, on Linux; on NFS after the changes that programs on this machine made and that are
+// still in its memory were written out, or the server's times would not be those of the bytes read here.
+// The times advance in steps: on a local Linux file system with the kernel's clock tick, 1 to 10 ms. A change in the same
+// tick as the one before it leaves the same times. So a file whose last change is in the current tick is looked at again
+// in the next one, before it is read; a later change then has a later time. Since Linux 6.13 ext4, xfs, btrfs and tmpfs
+// give the first change after a look at the times (fstat is one) a finer time of its own when the tick's would be the
+// same: there the first state is enough, and a file with such a time, which is not the tick's, is not waited for.
+// What stays unseen: a write call that began before the read and goes on (its time is that of its start), a change
+// through a memory map to a page that was changed before, two changes in one step of a server's clock or of a file
+// system with coarser times (FAT, or ext4 with inodes of 128 bytes: 1 or 2 s), on another network file system than NFS
+// a change whose times the server gives only when the writer has closed the file, and on macOS a change by another
+// machine that the system has not noticed yet. On SMB file times are whole seconds there, and HDF5's lock makes another
+// client's writes fail, which can leave the file half written: that is read without an error, too. A program on the server
+// itself is not kept out, and the Mac may go on giving the old voxels.
 // The NFS client drops a file's pages from the machine's memory when a lock is taken, so that no read ever finds them
 // there. Where it can, the driver only asks the server whether a writer has the file locked, which is an error as before,
 // and takes no lock. But the machine may hold pages from before another machine changed the file: the client drops them
@@ -464,7 +494,7 @@ hid_t prefetchDriver(){
 // locks that all machines see (asksForLocks), and unless HDF5_USE_FILE_LOCKING is set: then HDF5 decides about locks.
 // A server's clock advances in steps, and two changes within a step leave the same times: a file changed in the last
 // seconds is locked, and not remembered.
-#if defined(__linux__)
+#ifndef _WIN32
 struct FileState {
     dev_t dev; ino_t ino; int64_t size;
     int64_t seconds; uint32_t nanoseconds;               // of the last change of its bytes
@@ -477,11 +507,52 @@ struct FileState {
     bool same(const FileState& b) const { return sameBytes(b) && statusSeconds == b.statusSeconds && statusNanoseconds == b.statusNanoseconds; }
 };
 
-// The state the server has for an open file: fstat may give the one the client remembers. Through the descriptor, so
-// that a file that took over the name is not taken for this one.
-bool serverState(int aFd, FileState& aState){
+void testStep(detail::ReadStep aStep){ if(detail::gReadWatchTest.step) detail::gReadWatchTest.step(aStep); }
+
+// Where a file is: Local if fstat tells the truth about it, Other: on another network file system, or an unknown one.
+enum class Storage { Local, Nfs, Other };
+Storage storageOf(int aFd, const char* aName){
+    #if defined(__linux__)
+    if(detail::gReadWatchTest.everyFile && (!detail::gReadWatchTest.only || strstr(aName, detail::gReadWatchTest.only))) return Storage::Nfs;
+    if(detail::gReadWatchTest.otherNetwork) return Storage::Other;
+    struct statfs vFs;
+    if(fstatfs(aFd, &vFs) != 0) return Storage::Nfs;
+    switch((unsigned long)vFs.f_type & 0xffffffffUL){
+        case (unsigned long)kNfs: return Storage::Nfs;
+        case 0x01021994UL:   // tmpfs
+        case 0x0000ef53UL:   // ext2, ext3, ext4
+        case 0x58465342UL:   // xfs
+        case 0x9123683eUL:   // btrfs
+        case 0x2fc12fc1UL:   // zfs
+        case 0xf2f52010UL:   // f2fs
+            return Storage::Local;
+        default: return Storage::Other;
+    }
+    #else
+    (void)aName;
+    if(detail::gReadWatchTest.otherNetwork) return Storage::Other;
+    struct statfs vFs;
+    return fstatfs(aFd, &vFs) == 0 && (vFs.f_flags & MNT_LOCAL) ? Storage::Local : Storage::Other;
+    #endif
+}
+
+FileState stateFrom(const struct stat& aInfo){
+    #ifdef __APPLE__
+    const struct timespec vChanged = aInfo.st_mtimespec, vStatus = aInfo.st_ctimespec;
+    #else
+    const struct timespec vChanged = aInfo.st_mtim, vStatus = aInfo.st_ctim;
+    #endif
+    const FileState vState = {aInfo.st_dev, aInfo.st_ino, (int64_t)aInfo.st_size, vChanged.tv_sec, (uint32_t)vChanged.tv_nsec,
+                              vStatus.tv_sec, (uint32_t)vStatus.tv_nsec};
+    return vState;
+}
+
+// The state of an open file. Of one that is not local fstat may give the one the client remembers, so the server is
+// asked. Through the descriptor, so that a file that took over the name is not taken for this one.
+bool fileState(int aFd, Storage aStorage, FileState& aState){
     struct stat vInfo;
-    {
+    #if defined(__linux__)
+    if(aStorage == Storage::Nfs){
         // The NFS client writes all programs' changes out before it gives a lock back. This one nobody has: no lock changes,
         // and an error of those writes stays for the writer's own fsync or close, which an fsync here would take from it.
         struct flock vNone;
@@ -490,29 +561,58 @@ bool serverState(int aFd, FileState& aState){
         vNone.l_whence = SEEK_SET;
         (void)fcntl(aFd, F_OFD_SETLK, &vNone);
     }
-    #ifdef AT_STATX_FORCE_SYNC
-    const unsigned kWanted = STATX_SIZE | STATX_MTIME | STATX_CTIME;
-    struct statx vNew;
-    if(statx(aFd, "", AT_EMPTY_PATH | AT_STATX_FORCE_SYNC, kWanted, &vNew) == 0 && (vNew.stx_mask & kWanted) == kWanted){
-        if(fstat(aFd, &vInfo) != 0) return false;
-        const FileState vState = {vInfo.st_dev, vInfo.st_ino, (int64_t)vNew.stx_size, vNew.stx_mtime.tv_sec, vNew.stx_mtime.tv_nsec,
-                                  vNew.stx_ctime.tv_sec, vNew.stx_ctime.tv_nsec};
-        aState = vState;
-        return true;
+    if(aStorage != Storage::Local){
+        #ifdef AT_STATX_FORCE_SYNC
+        const unsigned kWanted = STATX_SIZE | STATX_MTIME | STATX_CTIME;
+        struct statx vNew;
+        if(statx(aFd, "", AT_EMPTY_PATH | AT_STATX_FORCE_SYNC, kWanted, &vNew) == 0 && (vNew.stx_mask & kWanted) == kWanted){
+            if(fstat(aFd, &vInfo) != 0) return false;
+            const FileState vState = {vInfo.st_dev, vInfo.st_ino, (int64_t)vNew.stx_size, vNew.stx_mtime.tv_sec, vNew.stx_mtime.tv_nsec,
+                                      vNew.stx_ctime.tv_sec, vNew.stx_ctime.tv_nsec};
+            aState = vState;
+            return true;
+        }
+        #endif
+        const int vFd = open(("/proc/self/fd/" + std::to_string(aFd)).c_str(), O_RDONLY | O_CLOEXEC);   // open asks the server
+        const bool vGot = fstat(vFd < 0 ? aFd : vFd, &vInfo) == 0;   // (without /proc: as the client remembers it)
+        if(vFd >= 0) close(vFd);
+        if(vGot) aState = stateFrom(vInfo);
+        return vGot;
+    }
+    #else
+    (void)aStorage;
+    #endif
+    if(fstat(aFd, &vInfo) != 0) return false;
+    aState = stateFrom(vInfo);
+    return true;
+}
+
+// The state of a file that is about to be read, with a last change before the current tick of the clock; aBusy: it was
+// changed in every tick while this waited.
+bool stateToCompare(int aFd, Storage aStorage, FileState& aState, bool& aBusy){
+    aBusy = false;
+    if(!fileState(aFd, aStorage, aState)) return false;
+    #if defined(__linux__)
+    if(aStorage == Storage::Nfs) return true;
+    const auto thisTick = [&]{
+        struct timespec vNow;   // the clock of the times; read after the state
+        return clock_gettime(CLOCK_REALTIME_COARSE, &vNow) == 0 && vNow.tv_sec == aState.statusSeconds && (uint32_t)vNow.tv_nsec == aState.statusNanoseconds;
+    };
+    for(int vTry = 0; thisTick(); ++vTry){
+        if(vTry == 10){ aBusy = true; return true; }
+        struct timespec vTick;
+        if(clock_getres(CLOCK_REALTIME_COARSE, &vTick) != 0) return true;
+        nanosleep(&vTick, NULL);
+        testStep(detail::ReadStep::Waited);
+        if(!fileState(aFd, aStorage, aState)) return false;
     }
     #endif
-    const int vFd = open(("/proc/self/fd/" + std::to_string(aFd)).c_str(), O_RDONLY | O_CLOEXEC);   // open asks the server
-    const bool vGot = fstat(vFd < 0 ? aFd : vFd, &vInfo) == 0;   // (without /proc: as the client remembers it)
-    if(vFd >= 0) close(vFd);
-    if(!vGot) return false;
-    const FileState vState = {vInfo.st_dev, vInfo.st_ino, (int64_t)vInfo.st_size, vInfo.st_mtim.tv_sec, (uint32_t)vInfo.st_mtim.tv_nsec,
-                              vInfo.st_ctim.tv_sec, (uint32_t)vInfo.st_ctim.tv_nsec};
-    aState = vState;
     return true;
 }
 
 // True if a file system's mount is one where a lock may be asked for (detail::asksForLocks).
 bool mountAsksForLocks(dev_t aDevice){
+    #if defined(__linux__)
     const std::string vDevice = std::to_string(major(aDevice)) + ":" + std::to_string(minor(aDevice));
     std::ifstream vMounts("/proc/self/mountinfo");
     std::string vLine;
@@ -525,18 +625,25 @@ bool mountAsksForLocks(dev_t aDevice){
         vFields >> vType >> vSource >> vOptions;
         return detail::asksForLocks(vType, vOptions);
     }
+    #else
+    (void)aDevice;
+    #endif
     return false;
 }
 
-struct WatchedFile {
-    DriverFile file;                 // first
-    bool watched;                    // on NFS: compared at the end
+struct Watching {
+    std::string name;
+    Storage storage;
+    dev_t dev; ino_t ino;
+    FileState state;                 // before the first byte is read
+    bool known;                      // it was taken
     bool asks;                       // the lock is asked for, not taken
     bool settled;                    // not changed in the last seconds
     bool locked;                     // the lock was taken
-    bool known;                      // the state was taken
-    FileState* state;
-    std::string* name;
+};
+struct WatchedFile {
+    DriverFile file;                 // first
+    Watching* watching;
 };
 
 // One call of the library: what it found out about the files it opened.
@@ -549,11 +656,6 @@ struct ReadWatch {
     ReadWatch* before;
     ReadWatch();
     ~ReadWatch();
-    static bool onNetwork(const char* aName){
-        struct statfs vFs;
-        const char* const vOnly = detail::gReadWatchTest.only;
-        return (detail::gReadWatchTest.everyFile && (!vOnly || strstr(aName, vOnly))) || statfs(aName, &vFs) != 0 || (long)vFs.f_type == kNfs;
-    }
     bool mayAsk(dev_t aDevice){
         if(getenv("HDF5_USE_FILE_LOCKING")) return false;
         if(detail::gReadWatchTest.everyFile) return !detail::gReadWatchTest.neverAsk;
@@ -561,9 +663,11 @@ struct ReadWatch {
         if(it == asks.end()) it = asks.insert(std::make_pair(aDevice, mountAsksForLocks(aDevice))).first;
         return it->second;
     }
-    void compare(const std::string& aName, const FileState& aBefore, const FileState& aNow){
-        if(!aNow.sameBytes(aBefore)){ if(changed.empty()) changed = aName; }
-        else if(!aNow.same(aBefore) && touched.empty() && named(aName, aNow)) touched = aName;
+    // On another network file system the times alone may still settle after the writer closed the file (SMB): read again.
+    void compare(const Watching& aFile, const FileState& aBefore, const FileState& aNow){
+        const bool vTimes = aFile.storage == Storage::Other && !aNow.sameBytes(aBefore) && aNow.size == aBefore.size && aNow.dev == aBefore.dev && aNow.ino == aBefore.ino;
+        if(!aNow.sameBytes(aBefore) && !vTimes){ if(changed.empty()) changed = aFile.name; }
+        else if(!aNow.same(aBefore) && touched.empty() && (vTimes || named(aFile.name, aNow))) touched = aFile.name;
     }
     // Whether the file still has its name. One that was removed, renamed or replaced meanwhile has another status for that
     // reason, and its bytes are those that were read.
@@ -576,53 +680,68 @@ ReadWatch* gReadWatch = NULL;        // the running call's (one at a time: the l
 ReadWatch::ReadWatch() : noMemory(false), before(gReadWatch) { gReadWatch = this; }
 ReadWatch::~ReadWatch(){ gReadWatch = before; }
 
-// The files that this process read with the lock, in the state they had. The pages that the machine holds of a file that
-// is still in this state came from the server after that lock was taken.
+// The files on NFS that this process read with the lock, in the state they had. The pages that the machine holds of a file
+// that is still in this state came from the server after that lock was taken.
 std::map<std::pair<dev_t, ino_t>, FileState> gReadLocked;
 const size_t kMostRemembered = 10000;
 
-void testStep(detail::ReadStep aStep){ if(detail::gReadWatchTest.step) detail::gReadWatchTest.step(aStep); }
-
-// The state of a file that is about to be read, and whether it settled.
-bool firstState(WatchedFile& aFile){
-    FileState& vState = *aFile.state;
-    try{ aFile.known = serverState(aFile.file.fd, vState); }
-    catch(...){ gReadWatch->noMemory = true; aFile.known = false; }   // called by HDF5: nothing may throw
-    if(!aFile.known) return false;
-    aFile.file.eof = (haddr_t)vState.size;
-    aFile.settled = (int64_t)time(NULL) - std::max(vState.seconds, vState.statusSeconds) >= detail::gReadWatchTest.settled;   // (the two clocks may differ a little)
-    return true;
+// Takes the state of a file that is about to be read, and tells whether it settled.
+bool takeState(Watching& aFile, int aFd){   // called by HDF5, as all of these: nothing may throw
+    bool vBusy = false;
+    try{
+        aFile.known = stateToCompare(aFd, aFile.storage, aFile.state, vBusy);
+        if(vBusy && gReadWatch->touched.empty()) gReadWatch->touched = aFile.name;
+    }
+    catch(...){ gReadWatch->noMemory = true; aFile.known = false; }
+    if(aFile.known) aFile.settled = (int64_t)time(NULL) - std::max(aFile.state.seconds, aFile.state.statusSeconds) >= detail::gReadWatchTest.settled;   // (the two clocks may differ a little)
+    return aFile.known;
 }
-// Whether it may be read without the lock. The state is asked for only if it may.
-bool readBefore(WatchedFile& aFile, ReadWatch& aWatch){
-    const FileState& vState = *aFile.state;
-    if(!gReadLocked.count(std::make_pair(aFile.file.dev, aFile.file.ino)) || !aWatch.mayAsk(aFile.file.dev) || !firstState(aFile)) return false;
-    const std::map<std::pair<dev_t, ino_t>, FileState>::const_iterator vRead = gReadLocked.find(std::make_pair(vState.dev, vState.ino));
-    return aFile.settled && vRead != gReadLocked.end() && vRead->second.same(vState);
+
+// Finds out where a file is and whether it may be read without the lock; only then its state is taken here.
+Watching* startWatching(const char* aName, int aFd){
+    Watching* vFile = NULL;
+    try{
+        struct stat vInfo;
+        if(fstat(aFd, &vInfo) != 0) return NULL;
+        vFile = new Watching();
+        vFile->name = aName;
+        vFile->storage = storageOf(aFd, aName);
+        vFile->dev = vInfo.st_dev;
+        vFile->ino = vInfo.st_ino;
+        const std::map<std::pair<dev_t, ino_t>, FileState>::const_iterator vRead = gReadLocked.find(std::make_pair(vFile->dev, vFile->ino));
+        if(vFile->storage == Storage::Nfs && vRead != gReadLocked.end() && gReadWatch->mayAsk(vFile->dev) && takeState(*vFile, aFd))
+            vFile->asks = vFile->settled && vRead->second.same(vFile->state);
+        return vFile;
+    }
+    catch(...){ gReadWatch->noMemory = true; }
+    delete vFile;
+    return NULL;
 }
 
 // Compares the state that a file has after it was read with the one before, and that with the one of its first opening.
-void lastState(WatchedFile& aFile, ReadWatch& aWatch){
-    if(!aFile.known || !aWatch.changed.empty()) return;   // (not known: nothing was read)
-    FileState vNow;
-    bool vSame = false;
-    try{
-        testStep(detail::ReadStep::Compared);
-        aWatch.compare(*aFile.name, aWatch.seen.insert(std::make_pair(*aFile.name, *aFile.state)).first->second, *aFile.state);
-        if(serverState(aFile.file.fd, vNow)){
-            aWatch.compare(*aFile.name, *aFile.state, vNow);
-            vSame = vNow.same(*aFile.state);
+void endWatching(Watching* aWatching, int aFd){
+    if(gReadWatch && aWatching->known && gReadWatch->changed.empty()){   // (not known: nothing was read)
+        FileState vNow;
+        bool vSame = false;
+        try{
+            testStep(detail::ReadStep::Compared);
+            gReadWatch->compare(*aWatching, gReadWatch->seen.insert(std::make_pair(aWatching->name, aWatching->state)).first->second, aWatching->state);
+            if(fileState(aFd, aWatching->storage, vNow)){
+                gReadWatch->compare(*aWatching, aWatching->state, vNow);
+                vSame = vNow.same(aWatching->state);
+            }
+            else gReadWatch->changed = aWatching->name;
         }
-        else aWatch.changed = *aFile.name;
-    }
-    catch(...){ aWatch.noMemory = true; }   // called by HDF5: nothing may throw
-    try{
-        if(vSame && aFile.settled && aFile.locked){
-            if(gReadLocked.size() >= kMostRemembered) gReadLocked.clear();
-            gReadLocked[std::make_pair(vNow.dev, vNow.ino)] = vNow;
+        catch(...){ gReadWatch->noMemory = true; }
+        try{
+            if(vSame && aWatching->settled && aWatching->locked && aWatching->storage == Storage::Nfs){
+                if(gReadLocked.size() >= kMostRemembered) gReadLocked.clear();
+                gReadLocked[std::make_pair(vNow.dev, vNow.ino)] = vNow;
+            }
         }
+        catch(...){}                                               // locked again the next time
     }
-    catch(...){}                            // locked again the next time
+    delete aWatching;
 }
 
 H5FD_t* watchedOpen(const char* aName, unsigned aFlags, hid_t, haddr_t){
@@ -630,32 +749,22 @@ H5FD_t* watchedOpen(const char* aName, unsigned aFlags, hid_t, haddr_t){
     if(vFd < 0) return NULL;
     struct stat vInfo;
     WatchedFile* vFile = NULL;
-    try{
-        if(fstat(vFd, &vInfo) < 0) throw 0;
+    if(fstat(vFd, &vInfo) == 0){
         vFile = newDriverFile<WatchedFile>(vFd, vInfo);
-        if(!vFile) throw std::bad_alloc();
-        vFile->name = new std::string(aName);
-        vFile->state = new FileState();
-        vFile->watched = ReadWatch::onNetwork(aName);
-        vFile->asks = vFile->watched && readBefore(*vFile, *gReadWatch);
-        return &vFile->file.pub;
+        if(!vFile) gReadWatch->noMemory = true;
+        else if((vFile->watching = startWatching(aName, vFd))) return &vFile->file.pub;
     }
-    catch(const std::bad_alloc&){ gReadWatch->noMemory = true; }   // called by HDF5: nothing may throw
-    catch(...){}
-    if(vFile){ delete vFile->name; delete vFile->state; free(vFile); }
+    free(vFile);
     close(vFd);
     return NULL;
 }
 
 herr_t watchedClose(H5FD_t* aFile){
     WatchedFile* vFile = (WatchedFile*)aFile;
-    const bool vWatched = vFile->watched && gReadWatch;
-    if(vWatched) lastState(*vFile, *gReadWatch);
+    endWatching(vFile->watching, vFile->file.fd);
     const int vClosed = close(vFile->file.fd);
-    delete vFile->name;
-    delete vFile->state;
     free(vFile);
-    if(vWatched) testStep(detail::ReadStep::Closed);
+    testStep(detail::ReadStep::Closed);
     return vClosed == 0 ? 0 : -1;
 }
 
@@ -665,9 +774,14 @@ herr_t watchedQuery(const H5FD_t*, unsigned long* aFlags){
     return 0;
 }
 
+bool takeState(WatchedFile& aFile){
+    if(!takeState(*aFile.watching, aFile.file.fd)) return false;
+    aFile.file.eof = (haddr_t)aFile.watching->state.size;
+    return true;
+}
 herr_t watchedRead(H5FD_t* aFile, H5FD_mem_t, hid_t, haddr_t aAddress, size_t aSize, void* aBuffer){
     WatchedFile* vFile = (WatchedFile*)aFile;
-    if(vFile->watched && !vFile->known && !firstState(*vFile)) return -1;   // HDF5_USE_FILE_LOCKING=FALSE: no lock was asked for
+    if(!vFile->watching->known && !takeState(*vFile)) return -1;   // HDF5_USE_FILE_LOCKING=FALSE: no lock was asked for
     return preadAll(((DriverFile*)aFile)->fd, (char*)aBuffer, aSize, aAddress) ? 0 : -1;
 }
 
@@ -681,30 +795,29 @@ bool ignoresNoLocks(){
 // file after the answer writes after the state was taken.
 herr_t watchedLock(H5FD_t* aFile, hbool_t aWrite){
     WatchedFile* vFile = (WatchedFile*)aFile;
-    if(vFile->asks && !aWrite){
+    if(vFile->watching->asks && !aWrite){
         struct flock vLock;
         memset(&vLock, 0, sizeof vLock);
         vLock.l_type = F_RDLCK;
         vLock.l_whence = SEEK_SET;   // the whole file
         if(fcntl(vFile->file.fd, F_GETLK, &vLock) == 0){
-            if(vLock.l_type != F_UNLCK){ vFile->known = false; return -1; }   // a writer's lock is the error, not its changes
+            if(vLock.l_type != F_UNLCK){ vFile->watching->known = false; return -1; }   // a writer's lock is the error, not its changes
             ++detail::gReadWatchTest.asked;
             testStep(detail::ReadStep::Opened);
             return 0;
         }
-        vFile->asks = false;
+        vFile->watching->asks = false;
     }
-    vFile->locked = flock(vFile->file.fd, (aWrite ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0;
-    if(!vFile->locked && !(errno == ENOSYS && ignoresNoLocks())){ vFile->known = false; return -1; }
-    if(!vFile->watched) return 0;
-    if(!firstState(*vFile)) return -1;   // not before: what a writer did until it gave the lock back is no change
+    vFile->watching->locked = flock(vFile->file.fd, (aWrite ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0;
+    if(!vFile->watching->locked && !(errno == ENOSYS && ignoresNoLocks())){ vFile->watching->known = false; return -1; }
+    if(!takeState(*vFile)) return -1;   // not before: what a writer did until it gave the lock back is no change
     ++detail::gReadWatchTest.taken;
     testStep(detail::ReadStep::Opened);
     return 0;
 }
 herr_t watchedUnlock(H5FD_t* aFile){
     WatchedFile* vFile = (WatchedFile*)aFile;
-    return vFile->asks || flock(vFile->file.fd, LOCK_UN) == 0 || errno == ENOSYS ? 0 : -1;
+    return vFile->watching->asks || flock(vFile->file.fd, LOCK_UN) == 0 || errno == ENOSYS ? 0 : -1;
 }
 
 hid_t watchedDriver(){
@@ -753,7 +866,7 @@ template<class Call> Status watched(const Call& aCall){
     }
 }
 
-// aPrefetch: through the Prefetch driver (POSIX); else, on Linux, through the one above, unless HDF5_DRIVER names another
+// aPrefetch: through the Prefetch driver (POSIX); else, not on Windows, through the one above, unless HDF5_DRIVER names another
 // one; else HDF5's default one. External links (a link file's parts) are opened with the same driver.
 Status openFile(const std::string& aFile, Hid& aId, bool aPrefetch = false){
     struct stat vInfo;
@@ -765,12 +878,10 @@ Status openFile(const std::string& aFile, Hid& aId, bool aPrefetch = false){
         vFapl.reset(H5Pcreate(H5P_FILE_ACCESS), H5Pclose);
         if(vDriver < 0 || !vFapl.valid() || H5Pset_driver(vFapl, vDriver, NULL) < 0) vFapl.reset(-1, NULL);
     }
+    const hid_t vAccess = !aPrefetch && gReadWatch ? watchedAccess() : vFapl.valid() ? (hid_t)vFapl : H5P_DEFAULT;
     #else
     (void)aPrefetch;
-    #endif
-    hid_t vAccess = vFapl.valid() ? (hid_t)vFapl : H5P_DEFAULT;
-    #if defined(__linux__)
-    if(!aPrefetch && gReadWatch) vAccess = watchedAccess();
+    const hid_t vAccess = H5P_DEFAULT;
     #endif
     hid_t vId = H5Fopen(aFile.c_str(), H5F_ACC_RDONLY, vAccess);
     if(vId < 0) return Status(Code::ReadFailed, "could not open " + aFile + " as an HDF5 file");
@@ -1157,9 +1268,7 @@ int chunkDescriptor(hid_t aDataset){
     hsize_t vUser = 1;
     if(!vFcpl.valid() || !vFapl.valid() || H5Pget_userblock(vFcpl, &vUser) < 0 || vUser != 0) return -1;
     bool vOwn = H5Pget_driver(vFapl) == H5FD_SEC2;
-    #if defined(__linux__)
     vOwn = vOwn || H5Pget_driver(vFapl) == watchedDriver();
-    #endif
     if(!vOwn) return -1;
     void* vHandle = NULL;
     if(H5Fget_vfd_handle(vFile, vFapl, &vHandle) < 0 || !vHandle) return -1;
@@ -1840,14 +1949,7 @@ Status readLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepoint
     // index passes about 200 chunks in the time that takes.)
     if(vRegion.total <= (vStoredChunks - 1)/200){
         bool vGap = false;
-        #ifndef _WIN32
-        struct stat vBefore, vAfter;
-        const bool vKnown = vFd >= 0 && fstat(vFd, &vBefore) == 0;
-        #endif
         readThroughHdf5(vData, (size_t)vRegion.total, vLimit, vThreads, [&](size_t i, hsize_t aOffset[3]){ vRegion.offset(i, aOffset); }, [](size_t){ return (uint64_t)0; }, place, vFailure, &vGap);
-        #ifndef _WIN32   // HDF5 gives zeros behind the end of a file that was cut meanwhile
-        if(vKnown && (fstat(vFd, &vAfter) != 0 || vAfter.st_size < vBefore.st_size)) return Status(Code::ReadFailed, "could not read a chunk of " + vPath);
-        #endif
         if(vFailure.failed) return failure();
         if(!vGap) return Status();   // else the walk tells which chunks are not stored, or what is wrong
     }
@@ -1898,7 +2000,7 @@ Status imsInfo(const std::string& file, ImsInfo& info, bool checksums) noexcept{
 }
 
 namespace detail {
-// verifyIms for the converter, which holds the library mutex already.
+// verifyIms for the converter, which holds the library mutex already. The file is its own, and not compared.
 Status verifyImsLocked(const std::string& aFile, ImsVerifyResult& aResult){
     QuietErrors vQuiet;
     return verifyLocked(aFile, aResult);
@@ -1916,7 +2018,7 @@ Status verifyIms(const std::string& file, ImsVerifyResult* result) noexcept{
             return Status(Code::ReadFailed, file + ": data written to it from this machine was lost: " + strerror(vLost));
         #endif
         ImsVerifyResult vResult;
-        const Status vStatus = detail::verifyImsLocked(file, vResult);
+        const Status vStatus = watched([&]{ return detail::verifyImsLocked(file, vResult); });
         if(vStatus.ok() && result) *result = vResult;
         return vStatus;
     }
