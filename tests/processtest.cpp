@@ -9,7 +9,8 @@
 //                 while nothing runs converts; the commands that use no HDF5 run in both and in a callback (Linux and
 //                 macOS)
 //   signals     : a time-series task through runCli stops at SIGTERM and SIGINT, and puts the process's own handlers
-//                 back when it ends, fails or is stopped, and after two at once; monoplace and finish leave them alone;
+//                 back when it ends, fails or is stopped, and after two at once, but not over one that was set
+//                 meanwhile; a signal stops no task that starts after it; monoplace and finish leave them alone;
 //                 a stopped task runs when it is started again (Linux and macOS)
 //   locale      : with a comma as the decimal point (LC_NUMERIC) the files, read_ims's numbers and the command line's
 //                 are the C locale's: a conversion with wavelengths, a float32 series plan, setup's and monoinit's
@@ -381,8 +382,8 @@ static void signalTests(const fs::path& work){
     const uint64_t n = 300;
     const std::vector<uint16_t> data = volume(20, n, n, n/2);
     writeZarr(work/"sig.zarr", data, n, n, n/2);
-    std::string wd[3];
-    for(int i = 0; i < 3; ++i){
+    std::string wd[5];
+    for(int i = 0; i < 5; ++i){
         wd[i] = (work/("sig" + std::to_string(i))).string();
         check(piw::clusterPlan(planOptions(wd[i], work/"sig.zarr")).ok(), "a plan");
     }
@@ -405,6 +406,27 @@ static void signalTests(const fs::path& work){
         check(rc == 1 && gOwn == before && ownHandlers(), "a signal stops a task, and the handlers are back (exit " + std::to_string(rc) + ")");
     }
     int rc[2] = {-1, -1};
+    {
+        // a signal stops the task that runs, not one that starts while the first one still ends
+        const auto ours = []{ struct sigaction now; return sigaction(SIGINT, nullptr, &now) == 0 && now.sa_sigaction != ownHandler; };
+        std::atomic<bool> done(false);
+        std::thread t([&]{ rc[0] = run({"task", wd[3], "convert", "0", "--threads", "1"}); done = true; });
+        while(!done && !ours()) std::this_thread::yield();
+        if(ours()) raise(SIGINT);
+        rc[1] = run({"task", wd[4], "convert", "0", "--threads", "1"});
+        t.join();
+        check(rc[0] == 1 && rc[1] == 0 && ownHandlers(), "a signal stops the running task and not the next one (exit " + std::to_string(rc[0]) + ", " + std::to_string(rc[1]) + ")");
+        // a handler that the host sets while a task runs stays
+        done = false;
+        std::thread u([&]{ rc[0] = run({"task", wd[3], "convert", "0", "--threads", "1"}); done = true; });
+        while(!done && !ours()) std::this_thread::yield();
+        const bool during = ours();
+        signal(SIGINT, SIG_IGN);
+        u.join();
+        struct sigaction now;
+        check(rc[0] == 0 && during && sigaction(SIGINT, nullptr, &now) == 0 && now.sa_handler == SIG_IGN, "a handler set while a task runs stays");
+        sigaction(SIGINT, &a, nullptr);
+    }
     together([&]{ rc[0] = run({"task", wd[1], "convert", "0", "--threads", "1"}); }, [&]{ rc[1] = run({"task", wd[2], "convert", "0", "--threads", "1"}); });
     check(!rc[0] && !rc[1] && ownHandlers(), "... after two tasks at once, one of them the stopped one, run again");
     check(run({"finish", wd[1]}) == 0 && [&]{ ImsVolumeInfo i; const std::vector<uint8_t> b = imsReadVolume(work/"sig1"/"output.ims", 0, 0, 0, i);

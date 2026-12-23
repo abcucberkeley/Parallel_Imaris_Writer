@@ -471,15 +471,17 @@ Status planValidated(const piw::ClusterPlanOptions& o,piw::ClusterPlan* plan){
     return Status();
 }
 
-volatile sig_atomic_t gStop=0;
-void onSignal(int){ gStop=1; }
-int stopRequested(void*){ return gStop?1:0; }
-// While one lives, SIGTERM and SIGINT set gStop. The last of them (runCli can run tasks in several threads) puts back
-// what was there: a host program's own handlers, as Python's for Ctrl-C.
+volatile sig_atomic_t gStops=0;   // how many came
+void onSignal(int){ gStops=gStops+1; }
+int stopRequested(void* seen){ return gStops!=*(const sig_atomic_t*)seen?1:0; }
+// While one lives, SIGTERM and SIGINT are counted: a task stops when the count is no longer the one at its own start, so
+// a signal stops the tasks that run and no later one. The price: a signal just before a task starts does not stop that
+// task. The last of them (runCli can run tasks in several threads) puts back what was there, a host program's own
+// handlers, as Python's for Ctrl-C, unless the host has set another one meanwhile: that one stays.
 class StopSignals {
 public:
-    StopSignals(){ std::lock_guard<std::mutex> g(mutex()); if(count()++) return;
-        gStop=0;
+    sig_atomic_t seen;   // the count at the start
+    StopSignals(){ std::lock_guard<std::mutex> g(mutex()); seen=gStops; if(count()++) return;
         for(int i=0;i<2;i++){
 #ifdef _WIN32
             old()[i]=signal(SIGNALS[i],onSignal);
@@ -490,9 +492,12 @@ public:
     ~StopSignals(){ std::lock_guard<std::mutex> g(mutex()); if(--count()) return;
         for(int i=0;i<2;i++){
 #ifdef _WIN32
-            if(old()[i]!=SIG_ERR) signal(SIGNALS[i],old()[i]);
+            if(old()[i]==SIG_ERR) continue;
+            // (SIG_DFL: the signal came, and Windows took onSignal away before it called it)
+            const Handler now=signal(SIGNALS[i],old()[i]); if(now!=onSignal&&now!=SIG_ERR&&now!=SIG_DFL) signal(SIGNALS[i],now);
 #else
-            sigaction(SIGNALS[i],&old()[i],NULL);
+            struct sigaction now;
+            if(sigaction(SIGNALS[i],NULL,&now)==0&&!(now.sa_flags&SA_SIGINFO)&&now.sa_handler==onSignal) sigaction(SIGNALS[i],&old()[i],NULL);
 #endif
         } }
     StopSignals(const StopSignals&)=delete; StopSignals& operator=(const StopSignals&)=delete;
@@ -652,7 +657,7 @@ int runCluster(int argc,char** argv){
         piw::ClusterPlan p; const bool series=piw::clusterReadPlan(pos[0],p).ok()&&p.kind=="series";
         to.callbacks.message=printMessage;
         piw::ClusterTaskResult r; piw::Status s;
-        { std::unique_ptr<StopSignals> signals; if(series){ to.callbacks.cancel=stopRequested; signals.reset(new StopSignals); }
+        { std::unique_ptr<StopSignals> signals; if(series){ signals.reset(new StopSignals); to.callbacks.cancel=stopRequested; to.callbacks.user=&signals->seen; }
           s=piw::clusterTask(pos[0],pos[1],index,to,&r); }
         for(const std::string& l:r.lines) printf("%s\n",l.c_str());
         std::string what="task "+(r.stage.empty()?pos[1]:r.stage)+" "+std::to_string(index);

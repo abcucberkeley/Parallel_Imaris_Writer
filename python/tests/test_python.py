@@ -1793,6 +1793,18 @@ except KeyboardInterrupt:
 '''
 
 
+CLI_SIGINT_WINDOWS = r'''
+import signal, time
+import parallel_imaris_writer as piw
+assert piw.run_cli(['layout', '640', '640', '64']) == 0
+try:
+    signal.raise_signal(signal.SIGINT)
+    time.sleep(5)
+except KeyboardInterrupt:
+    print('KEYBOARDINTERRUPT', flush=True)
+'''
+
+
 def cluster_task_process(workdir, stage, index):
     # One task in a Python process of its own: (exit code, stdout, stderr)
     r = subprocess.run([sys.executable, '-c', CLUSTER_TASK, workdir, str(stage), str(index)], stdout=subprocess.PIPE,
@@ -1853,6 +1865,12 @@ def cli_steps(workdir, plan_args):
 def test_cluster(tmp):
     if not POSIX:
         # (the single file is not supported there; the packs store is not tested there, as in ctest)
+        # Ctrl-C after run_cli: os.kill would end the process there, raise_signal runs Python's handler
+        r = subprocess.run([sys.executable, '-c', CLI_SIGINT_WINDOWS], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True, timeout=120)
+        check(r.returncode == 0 and 'KEYBOARDINTERRUPT' in r.stdout,
+              f'KeyboardInterrupt after run_cli (exit {r.returncode}): {r.stdout.strip()[-300:]}')
+        skip("cluster: Ctrl-C after a time series' task: not on Windows, where these tasks, the only calls that set handlers, are not supported")
         skip('cluster: not on Windows')
         return
     # Two channels and two time points as PetaKit5D stores them: (y, x, z) F-order Zarrs of
@@ -2069,7 +2087,7 @@ def test_cluster(tmp):
 
     # run_cli(['task', ...]) puts Python's Ctrl-C handler back (it once left the default, which ends the process)
     r = subprocess.run([sys.executable, '-c', CLI_TASK_SIGINT, inputs, os.path.join(tmp, 'sig')], stdout=subprocess.PIPE,
-                       stderr=subprocess.STDOUT, universal_newlines=True)
+                       stderr=subprocess.STDOUT, universal_newlines=True, timeout=120)
     check(r.returncode == 0 and 'KEYBOARDINTERRUPT' in r.stdout,
           f'KeyboardInterrupt after run_cli of a task (exit {r.returncode}): {r.stdout.strip()[-300:]}')
 
