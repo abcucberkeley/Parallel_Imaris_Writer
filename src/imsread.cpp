@@ -12,12 +12,12 @@
 // thread-safe). verifyIms opens the file through a read-only driver that prefetches the nodes of
 // the chunk indexes (Prefetch, below).
 #include "parallelimariswriter.h"
+#include "lz4block.h"    // the blocks of the lz4 filter
 #include "imscore.h"     // GetOptimalImagePyramid: the levels ImarisWriter makes
 #include "numbertext.h"
 #include "processlock.h"
 #include "hdf5.h"
 #include "H5FDdevelop.h"
-#include <lz4.h>
 #include <zlib.h>
 #include <omp.h>
 #include <stdarg.h>
@@ -621,8 +621,7 @@ uint64_t readBigEndian(const uint8_t* aBytes, int aCount){
 }
 
 // Undoes the lz4 filter: [8 B raw size][4 B block size], then per block [4 B compressed size]
-// [data], all big-endian; a block stored with its raw size is not compressed, except in files of this program up to
-// 1.4.0 and of ImarisWriter, where it can be LZ4's: such a block is taken as LZ4 if it decodes to its raw size.
+// [data], all big-endian; which blocks are not compressed: src/lz4block.h.
 bool lz4Decode(const std::vector<uint8_t>& aIn, std::vector<uint8_t>& aOut){
     if(aIn.size() < 12) return false;
     const uint64_t vTotal = readBigEndian(aIn.data(), 8), vBlock = readBigEndian(aIn.data() + 8, 4);
@@ -635,11 +634,7 @@ bool lz4Decode(const std::vector<uint8_t>& aIn, std::vector<uint8_t>& aOut){
         const size_t vCompressed = (size_t)readBigEndian(aIn.data() + vIn, 4);
         vIn += 4;
         if(vIn + vCompressed > aIn.size()) return false;
-        const int vGot = LZ4_decompress_safe((const char*)aIn.data() + vIn, (char*)aOut.data() + vOut, (int)vCompressed, (int)vWant);
-        if(vGot != (int)vWant){
-            if(vCompressed != vWant) return false;
-            memcpy(aOut.data() + vOut, aIn.data() + vIn, vWant);
-        }
+        if(!detail::lz4BlockTo(aIn.data() + vIn, vCompressed, aOut.data() + vOut, vWant)) return false;
         vIn += vCompressed;
         vOut += vWant;
     }

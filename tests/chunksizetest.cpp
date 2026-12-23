@@ -7,6 +7,8 @@
 //     reader that follows the filter's rule (tests/imsutil.h) finds the source's voxels, the writers give the same
 //     file, and every other chunk is LZ4's own block;
 //   - reading: piw::readIms reads a file with such a chunk as 1.4.0 wrote it, and one whose chunk is really stored raw;
+//   - a block as long as its data is taken as LZ4's if LZ4 can have made it, else as stored: also one that LZ4 decodes,
+//     with an offset of 0 or against the format's rules for a block's end; and LZ4's own such blocks all decode;
 //   - the block of literals only that ends the search for another size: longer than its data and decodable.
 //
 //   usage: chunkSizeTest <path-to-parallelimariswriter (not used)> [workdir]
@@ -22,6 +24,7 @@
 
 #include "parallelimariswriter.h"
 #include "imscore.h"
+#include "lz4block.h"
 #include "zarr.h"
 #include "parallelwritezarr.h"
 #include "imsutil.h"
@@ -196,6 +199,26 @@ static bool tilePlan(const fs::path& work, const std::vector<uint8_t>& v, const 
 }
 #endif
 
+// n bytes that are, as an LZ4 block, literals, a match of this offset and the last literals, together n bytes again: the
+// match is as long as what the block needs beside the literals. With the offset 0, with fewer than 5 literals at the end or
+// with a match that starts less than 12 bytes before it no compressor makes such a block; LZ4 itself refuses the last two.
+static std::vector<char> blockOf(std::mt19937& g, size_t n, size_t offset, size_t last){
+    for(size_t match = 4; match + last < n; ++match){          // what the lengths take is what the match saves
+        const size_t first = n - match - last;
+        std::vector<char> b;
+        const auto length = [&](size_t l){ if(l >= 15) for(l -= 15;; l -= 255){ b.push_back((char)(l < 255 ? l : 255)); if(l < 255) break; } };
+        const auto literals = [&](size_t l){ for(size_t i = 0; i < l; ++i) b.push_back((char)g()); };
+        b.push_back((char)(std::min<size_t>(first, 15) << 4 | std::min<size_t>(match - 4, 15)));
+        length(first); literals(first);
+        b.push_back((char)offset); b.push_back((char)(offset >> 8));
+        length(match - 4);
+        b.push_back((char)(std::min<size_t>(last, 15) << 4));
+        length(last); literals(last);
+        if(b.size() == n) return b;
+    }
+    return std::vector<char>();
+}
+
 template<class T> static void typeTests(const fs::path& work){
     const std::string name = Type<T>::name();
     std::printf("[%s]\n", name.c_str());
@@ -224,6 +247,14 @@ template<class T> static void typeTests(const fs::path& work){
     check(readImsGives(old, v), name + ": readIms of 1.4.0's chunk");
     check(replaceChunk(old, raw, raw.size()) && readsAsWritten(old, v), name + ": the chunk stored raw");
     check(readImsGives(old, v), name + ": readIms of a chunk stored raw");
+    if(sizeof(T) == 1){                        // (any bytes are voxels)
+        raw = blockOf(g, raw.size(), 0, 100);
+        if(raw.empty()){ check(false, name + ": no block with the offset 0"); return; }
+        firstChunk(v, c, raw, true);
+        s = write(old, v);
+        check(s.ok() && replaceChunk(old, raw, raw.size()) && readsAsWritten(old, v), name + ": a chunk stored raw that LZ4 decodes");
+        check(readImsGives(old, v), name + ": readIms of a chunk stored raw that LZ4 decodes");
+    }
 #ifndef _WIN32
     if(sizeof(T) == 1){
         const fs::path tiles = work/"tiles.ims";
@@ -231,6 +262,53 @@ template<class T> static void typeTests(const fs::path& work){
         if(fs::exists(tiles)) checkFile(tiles, v, "uint8, a tile plan");
     }
 #endif
+}
+
+// The blocks stored with their raw size: which are LZ4's.
+static void blockTests(){
+    std::printf("[blocks as long as their data]\n");
+    std::mt19937 g(7);
+    const auto undone = [](const std::vector<char>& b){
+        std::vector<char> out(b.size() + 1, 77);
+        const bool ok = piw::detail::lz4BlockTo((const uint8_t*)b.data(), b.size(), (uint8_t*)out.data(), b.size()) && out.back() == 77;
+        out.resize(ok ? b.size() : 0);
+        return out;
+    };
+    const auto decodes = [](const std::vector<char>& b){
+        std::vector<char> out(b.size() + 1);
+        return LZ4_decompress_safe(b.data(), out.data(), (int)b.size(), (int)b.size()) == (int)b.size() && std::memcmp(out.data(), b.data(), b.size()) != 0;
+    };
+    int wrong = 0, accepted = 0, made = 0;
+    for(const size_t n : {32, 100, 1000, 5000, 131072}) for(int i = 0; i < 20; ++i){
+        const std::vector<char> b = blockOf(g, n, 0, 14);
+        ++made; accepted += !b.empty() && decodes(b); wrong += b.empty() || undone(b) != b;
+    }
+    check(!wrong && accepted == made, "a match with offset 0: " + std::to_string(accepted) + " of " + std::to_string(made) + " are taken by LZ4, " + std::to_string(wrong) + " do not come back as stored");
+    wrong = accepted = made = 0;
+    for(const size_t n : {30, 100, 200}) for(int i = 0; i < 20; ++i){
+        const std::vector<char> b = blockOf(g, n, 1, 5);
+        ++made; accepted += !b.empty() && decodes(b); wrong += b.empty() || undone(b) != b;
+    }
+    check(!wrong, "a last match too near the end: of " + std::to_string(made) + " LZ4 takes " + std::to_string(accepted) + ", " + std::to_string(wrong) + " do not come back as stored");
+    const std::vector<char> few = blockOf(g, 1100, 1, 4), enough = blockOf(g, 1100, 1, 5);
+    check(!few.empty() && !enough.empty() && undone(few) == few && decodes(enough) && undone(enough) != enough, "4 literals at the end are too few, 5 are not");
+    // LZ4's own blocks, one run of equal bytes among random ones.
+    std::vector<char> random(65536);
+    for(char& x : random) x = (char)g();
+    int equal = 0;
+    wrong = 0;
+    for(size_t n = 20; n < 3000; n += 1 + n/100) for(size_t run = 4; run < 40; ++run) for(int i = 0; i < 4; ++i){
+        if(run >= n) continue;
+        const std::ptrdiff_t from = g()%60000;
+        std::vector<char> in(random.begin() + from, random.begin() + from + (std::ptrdiff_t)n), b((size_t)LZ4_compressBound((int)n));
+        const size_t at = g()%(n - run);
+        std::fill(in.begin() + (std::ptrdiff_t)at, in.begin() + (std::ptrdiff_t)(at + run), (char)g());
+        const int c = LZ4_compress_default(in.data(), b.data(), (int)n, (int)b.size());
+        if(c != (int)n) continue;
+        b.resize(n);
+        ++equal; wrong += undone(b) != in;
+    }
+    check(!wrong && equal > 100, "LZ4's own blocks: " + std::to_string(equal) + " are as long as their data, " + std::to_string(wrong) + " are misread");
 }
 
 static void literalTests(){
@@ -256,6 +334,7 @@ int main(int argc, char** argv){
     typeTests<uint8_t>(work);
     typeTests<float>(work);
     literalTests();
+    blockTests();
     if(gFail){ std::printf("chunksizetest FAILED (%d of %d checks)\n", gFail, gChecks); return 1; }
     fs::remove_all(work);
     std::printf("chunksizetest PASSED (%d checks)\n", gChecks);
