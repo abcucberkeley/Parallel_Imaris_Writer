@@ -551,10 +551,44 @@ public:
     ~H5Quiet(){ H5Eset_auto2(H5E_DEFAULT,f_,d_); }
     H5Quiet(const H5Quiet&)=delete; H5Quiet& operator=(const H5Quiet&)=delete;
 };
-// true if every component of an HDF5 path exists (H5Lexists alone fails when a parent group is missing)
-inline bool h5PathExists(hid_t f,const std::string& path){ H5Quiet q; size_t p=0;
-    while((p=path.find('/',p+1))!=std::string::npos) if(H5Lexists(f,path.substr(0,p).c_str(),H5P_DEFAULT)<=0) return false;
-    return H5Lexists(f,path.c_str(),H5P_DEFAULT)>0; }
+// Whether something is in an HDF5 file. No: HDF5 looked, and it is not there. Failed: HDF5 could not look (a damaged
+// file, a read error), so nobody knows; that must never be taken for No.
+enum class H5Found { No, Yes, Failed };
+inline H5Found h5Found(htri_t r){ return r>0?H5Found::Yes:r==0?H5Found::No:H5Found::Failed; }
+// Whether an HDF5 path is there: every link on the way, and with `object` also what the last link leads to. No: a link
+// is missing, or a dataset is on the way. Failed, too: a link to something else (a soft or an external one) that HDF5
+// cannot follow, whatever the reason.
+inline H5Found h5Find(hid_t f,const std::string& path,bool object=false){
+    H5Quiet q;
+    if(path.empty()||path=="/") return H5Found::Yes;
+    for(size_t p=0,parent=0;p!=std::string::npos;parent=p){ p=path.find('/',p+1);
+        const htri_t e=H5Lexists(f,path.substr(0,p).c_str(),H5P_DEFAULT);
+        if(e==0) return H5Found::No;
+        if(e<0){ const H5Handle o(H5Oopen(f,parent?path.substr(0,parent).c_str():"/",H5P_DEFAULT),H5Oclose);
+            return o>=0&&H5Iget_type(o)!=H5I_GROUP?H5Found::No:H5Found::Failed; } }
+    return !object||H5Oexists_by_name(f,path.c_str(),H5P_DEFAULT)>0?H5Found::Yes:H5Found::Failed; }
+// For an error: " in the file <name>" if links lead from f to this object in another file, else "".
+inline std::string h5OtherFile(hid_t f,hid_t object){
+    auto name=[](hid_t id){ const ssize_t n=id<0?0:H5Fget_name(id,NULL,0); std::vector<char> b((size_t)(n>0?n:0)+1,0);
+        if(n>0) H5Fget_name(id,b.data(),b.size());
+        return std::string(b.data()); };
+    const std::string other=name(object); return other.empty()||other==name(f)?std::string():" in the file "+other; }
+// Why a path that h5Find failed on, or an object that is there, cannot be opened: names the link that HDF5 cannot follow.
+inline std::string h5CannotFind(hid_t f,const std::string& path){
+    H5Quiet q; std::string link,where;
+    for(size_t p=0;p!=std::string::npos;){ p=path.find('/',p+1); link=path.substr(0,p);
+        const H5Handle o(H5Oopen(f,link.c_str(),H5P_DEFAULT),H5Oclose); if(o<0) break;
+        where=h5OtherFile(f,o); }
+    H5L_info2_t info;
+    if(H5Lget_info2(f,link.c_str(),&info,H5P_DEFAULT)<0||info.type==H5L_TYPE_HARD)
+        return "cannot look up "+path+where+": the file is damaged or cannot be read there";
+    std::string text="could not open "+link+where;
+    std::vector<char> v(info.u.val_size+1,0); const char *file=NULL,*object=NULL;
+    if(H5Lget_val(f,link.c_str(),v.data(),info.u.val_size,H5P_DEFAULT)<0) return text;
+    if(info.type==H5L_TYPE_SOFT) text+=std::string(", a link to ")+v.data();
+    else if(info.type==H5L_TYPE_EXTERNAL&&H5Lunpack_elink_val(v.data(),info.u.val_size,NULL,&file,&object)>=0)
+        text+=std::string(", a link to ")+object+" in the file "+file+" (is it missing or unreadable?)";
+    return text; }
 static const int FID=32004;
 inline size_t lz4_noop(unsigned,size_t,const unsigned int*,size_t,size_t*,void**){return 0;}
 // The LZ4 filter id is registered with a no-op body: chunks are always written/read raw (H5D*_chunk).
@@ -572,11 +606,15 @@ inline bool setStrAttr(hid_t o,const char* n,const std::string& v){
     if(t>=0)H5Tclose(t);
     if(sp>=0)H5Sclose(sp);
     return ok; }
-// an Imaris string attribute (1-D array of 1-byte strings, no NUL); "" if absent
-inline std::string readStrAttr(hid_t o,const char* n){ if(H5Aexists(o,n)<=0) return std::string();
-    const H5Handle a(H5Aopen(o,n,H5P_DEFAULT),H5Aclose); if(a<0) return std::string();
-    const H5Handle t(H5Aget_type(a),H5Tclose),s(H5Aget_space(a),H5Sclose); hssize_t np=H5Sget_simple_extent_npoints(s);
-    std::vector<char> b((size_t)(np>0?np:1)+1,0); H5Aread(a,t,b.data()); return std::string(b.data()); }
+// an Imaris string attribute (1-D array of 1-byte strings, no NUL): v is "" if there is none. False: it, or whether it
+// is there, cannot be read
+inline bool readStrAttr(hid_t o,const char* n,std::string& v){
+    v.clear(); const htri_t e=H5Aexists(o,n); if(e<=0) return e==0;
+    const H5Handle a(H5Aopen(o,n,H5P_DEFAULT),H5Aclose); if(a<0) return false;
+    const H5Handle t(H5Aget_type(a),H5Tclose),s(H5Aget_space(a),H5Sclose); const hssize_t np=s<0?-1:H5Sget_simple_extent_npoints(s);
+    if(t<0||np<0||H5Tget_class(t)!=H5T_STRING||H5Tis_variable_str(t)!=0) return false;
+    std::vector<char> b((size_t)np*H5Tget_size(t)+1,0); if(np>0&&H5Aread(a,t,b.data())<0) return false;
+    v=b.data(); return true; }
 inline std::string fstr(float v,int p){ std::ostringstream o; o.imbue(std::locale::classic()); o.setf(std::ios::fixed); o<<std::setprecision(p)<<v; return o.str(); }
 inline bool writeU64(hid_t g,const char* n,const std::vector<uint64_t>& v){
     hsize_t d=v.size(); hid_t sp=H5Screate_simple(1,&d,NULL); if(sp<0) return false;
@@ -601,7 +639,7 @@ inline void imsExtentMax(bpSize X,bpSize Y,bpSize Z,const float vox[3],float ext
 // wavelength attribute without a value is removed (linkparts edits a copied channel group with this).
 inline bool setChannelMeta(hid_t ch,const imsmeta::Metadata& md,int c){
     auto put=[&](const char* n,const std::string& v){ if(H5Aexists(ch,n)>0&&H5Adelete(ch,n)<0) return false; return setStrAttr(ch,n,v); };
-    auto wave=[&](const char* n,float nm){ if(nm>0) return put(n,imsmeta::wavelengthString(nm)); return !(H5Aexists(ch,n)>0)||H5Adelete(ch,n)>=0; };
+    auto wave=[&](const char* n,float nm){ if(nm>0) return put(n,imsmeta::wavelengthString(nm)); const htri_t e=H5Aexists(ch,n); return e==0||(e>0&&H5Adelete(ch,n)>=0); };
     bool ok=put("Name",md.names[c]); ok&=wave("LSMEmissionWavelength",md.emission[c]); ok&=wave("LSMExcitationWavelength",md.excitation[c]);
     ok&=put("Color",imsColorString(md.colors[c])); return ok;
 }

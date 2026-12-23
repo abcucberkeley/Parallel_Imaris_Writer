@@ -7,6 +7,8 @@
 //             walking the leaves from the first);
 //   record  : one chunk's record in the index with a stored size of 0, and one without an address (all bits set): that
 //             chunk is an error, the others have the right voxels;
+//   half    : the second half of one leaf's records overwritten with zeros: HDF5 finds no error, but counts as many chunks
+//             as the image has: every chunk that was listed there, read by itself, is an error;
 //   sparse  : every second chunk written, the others read as zeros; and an image without any chunk, all zeros.
 //   usage: readErrorTest <path-to-parallelimariswriter (not used)> [workdir]
 #include <cstdint>
@@ -175,6 +177,25 @@ int main(int argc, char** argv){
         s = read(record, next, All, right);
         check(s.ok() && right, what + "the next chunk has the right voxels " + s.message);
     }
+
+    const std::string half = (work/"half.ims").string();
+    const size_t entries = littleEndian(bytes, leaf.address + 6, 2);
+    std::string damaged = bytes;
+    damaged.replace(leaf.address + 24 + 48*entry, 48*(entries - entry), 48*(entries - entry), '\0');
+    FILE* f = std::fopen(half.c_str(), "wb");
+    const bool copied = f && std::fwrite(damaged.data(), 1, damaged.size(), f) == damaged.size();
+    check(f && std::fclose(f) == 0 && copied, "half: written");
+    size_t errors = 0;
+    std::string text;
+    for(size_t i = entry; i < entries; ++i){
+        const size_t at = leaf.address + 24 + 48*i;
+        s = read(half, chunkAt(littleEndian(bytes, at + 24, 8), littleEndian(bytes, at + 16, 8), littleEndian(bytes, at + 8, 8)), All, right);
+        if(s.code == piw::Code::ReadFailed) ++errors;
+        text = s.message;
+    }
+    check(errors == entries - entry, "half: " + std::to_string(errors) + " of " + std::to_string(entries - entry) + " chunks are errors: " + text);
+    s = read(half, Region{{0, 0, 0}, {X, Y, leaf.z}}, All, right);
+    check(s.ok() && right, "half: the chunks in front of that leaf have the right voxels " + s.message);
 
     const std::string sparse = (work/"sparse.ims").string(), empty = (work/"empty.ims").string();
     check(writeFile(sparse, EverySecond) && writeFile(empty, None), "the files with chunks missing are written");

@@ -901,6 +901,8 @@ def ims_info(file_name, checksums=False, order='C', x_on_imaris_x=False):
     (one dict per resolution level, time point and channel, in that order: resolution_level,
     timepoint, channel, shape, chunk_shape, chunks (the number stored), crc, histogram_crc),
     thumbnail_crc, and attributes: every attribute of the file as {'<object path>/<name>': text}.
+    An attribute or object that cannot be read is an error (RuntimeError); what lies behind a link to
+    another file that cannot be opened is left out of attributes.
 
     checksums=True also computes the CRCs (else None): crc of a dataset's stored chunks (their
     positions and compressed bytes), histogram_crc of its histograms and attributes, and

@@ -862,6 +862,12 @@ if(PIW_BUILD_TESTS)
     target_sources(readErrorTest PRIVATE $<TARGET_OBJECTS:piw_core>)
     target_include_directories(readErrorTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
 
+    # Files in which HDF5 cannot look a link or an attribute up: errors of imsInfo, verifyIms, linkparts and monoPlace,
+    # never "not there". Links the core like apiEquivalence.
+    piw_add_test(lookupError tests/lookuperrortest.cpp LIBS ${PIW_LINK_LIBRARIES})
+    target_sources(lookupErrorTest PRIVATE $<TARGET_OBJECTS:piw_core>)
+    target_include_directories(lookupErrorTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
+
     # imscompare: compares two .ims files chunk by chunk (--all: also the metadata),
     # --map (t,c) pairs between files, or checks one (--deep). A test and validation
     # tool (HDF5 + lz4 only): staged next to the test binaries, never released.

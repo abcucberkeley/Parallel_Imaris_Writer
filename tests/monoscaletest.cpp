@@ -181,7 +181,7 @@ int main(int argc, char** argv){
         if(sp >= 0) H5Sclose(sp);
         if(d >= 0) H5Dclose(d);
     }
-    imscore::H5Quiet quiet; const bool thumb = H5Lexists(f, "/Thumbnail", H5P_DEFAULT) > 0 && imscore::h5PathExists(f, "/Thumbnail/Data");
+    imscore::H5Quiet quiet; const bool thumb = imscore::h5Find(f, "/Thumbnail/Data") == imscore::H5Found::Yes;
     H5Fclose(f);
     const int want = (int)m.lev.size() * nT * nC;
     std::printf("  %d of %d datasets with every chunk, /Thumbnail %s\n", datasets, want, thumb ? "present" : "MISSING");

@@ -603,11 +603,13 @@ static std::string partName(int t,int c){ char b[64]; snprintf(b,sizeof b,"part_
 static Status partLevels(hid_t f,const std::string& p,std::vector<Vec3>& sizes){
     sizes.clear();
     for(int r=0;;r++){ std::string g="/DataSet/ResolutionLevel "+std::to_string(r);
-        if(!h5PathExists(f,g)) break;
-        g+="/TimePoint 0/Channel 0"; const H5Handle gr(h5PathExists(f,g)?H5Gopen2(f,g.c_str(),H5P_DEFAULT):-1,H5Gclose);
+        H5Found there=h5Find(f,g); if(there==H5Found::No) break;
+        if(there==H5Found::Yes){ g+="/TimePoint 0/Channel 0"; there=h5Find(f,g); }
+        if(there==H5Found::Failed) return Status::fail(p+": "+h5CannotFind(f,g));
+        const H5Handle gr(there==H5Found::Yes?H5Gopen2(f,g.c_str(),H5P_DEFAULT):-1,H5Gclose);
         if(gr<0) return Status::fail(p+": no "+g);
         Vec3 v; const char* k[3]={"ImageSizeX","ImageSizeY","ImageSizeZ"};
-        for(int a=0;a<3;a++) v[a]=strtoull(readStrAttr(gr,k[a]).c_str(),NULL,10);
+        for(int a=0;a<3;a++){ std::string n; if(!readStrAttr(gr,k[a],n)) return Status::fail(p+": cannot read "+k[a]+" of "+g); v[a]=strtoull(n.c_str(),NULL,10); }
         sizes.push_back(v); }
     if(sizes.empty()) return Status::fail(p+" has no ResolutionLevels");
     return Status();
@@ -698,10 +700,13 @@ static int buildLink(const std::string& wd,const std::string& outPath,const std:
 // ---- MONOLITHIC mode: parts come from the single-shot converter (one .ims per (tp,channel), NO packs).
 // The link master then sources its level count + DataSetInfo from the parts themselves. ----
 static bool setStrAttrOW(hid_t o,const char* n,const std::string& v){ if(H5Aexists(o,n)>0&&H5Adelete(o,n)<0) return false; return setStrAttr(o,n,v); }
-static std::string partColorRange(const std::string& partDir,int c){          // channel c's ColorRange from part_t0_c{c}
-    std::string p=partDir+"/"+partName(0,c); const H5Handle f(H5Fopen(p.c_str(),H5F_ACC_RDONLY,H5P_DEFAULT),H5Fclose); if(f<0) return std::string();
-    std::string cr; if(h5PathExists(f,"/DataSetInfo/Channel 0")){ const H5Handle g(H5Gopen2(f,"DataSetInfo/Channel 0",H5P_DEFAULT),H5Gclose); cr=readStrAttr(g,"ColorRange"); }
-    return cr; }
+static Status partColorRange(const std::string& partDir,int c,std::string& range){   // channel c's ColorRange from part_t0_c{c}; "" if it has none
+    range.clear(); const std::string p=partDir+"/"+partName(0,c), gp="/DataSetInfo/Channel 0";
+    const H5Handle f(H5Fopen(p.c_str(),H5F_ACC_RDONLY,H5P_DEFAULT),H5Fclose); if(f<0) return Status::fail("cannot open part "+p);
+    const H5Found there=h5Find(f,gp); if(there==H5Found::No) return Status();
+    if(there==H5Found::Failed) return Status::fail(p+": "+h5CannotFind(f,gp));
+    const H5Handle g(H5Gopen2(f,gp.c_str(),H5P_DEFAULT),H5Gclose);
+    return g>=0&&readStrAttr(g,"ColorRange",range)?Status():Status::fail(p+": cannot read ColorRange of "+gp); }
 
 static int linkParts(const std::string& wd,const std::string& outPath,const std::string& partRel){
     Manifest m; Status s=readManifest(wd,m); if(!s.ok()) return fail(s);
@@ -720,8 +725,11 @@ static int linkParts(const std::string& wd,const std::string& outPath,const std:
     try{
     const H5Handle lcpl(H5Pcreate(H5P_LINK_CREATE),H5Pclose); H5Pset_create_intermediate_group(lcpl,1);
     bool ok=true;
+    auto find=[&](const std::string& path){ const H5Found r=h5Find(out,path);   // in the link file
+        if(r==H5Found::Failed){ ok=false; if(s.ok()) s=Status::fail(outPath+": "+h5CannotFind(out,path)); } return r==H5Found::Yes; };
     for(const char* a : {"ImarisDataSet","ImarisVersion","DataSetInfoDirectoryName","ThumbnailDirectoryName","DataSetDirectoryName"}){
-        if(H5Aexists(ref,a)>0){ const H5Handle sa(H5Aopen(ref,a,H5P_DEFAULT),H5Aclose),t(H5Aget_type(sa),H5Tclose),sp(H5Aget_space(sa),H5Sclose);
+        const htri_t there=H5Aexists(ref,a); if(there<0){ ok=false; if(s.ok()) s=Status::fail(p00+": cannot look up the attribute "+a+" of /"); }
+        if(there>0){ const H5Handle sa(H5Aopen(ref,a,H5P_DEFAULT),H5Aclose),t(H5Aget_type(sa),H5Tclose),sp(H5Aget_space(sa),H5Sclose);
             hssize_t n=H5Sget_simple_extent_npoints(sp); std::vector<char> b((size_t)(n>0?n:1)+1,0); ok&=H5Aread(sa,t,b.data())>=0;
             const H5Handle da(H5Acreate2(out,a,t,sp,H5P_DEFAULT,H5P_DEFAULT),H5Aclose); ok&=da>=0&&H5Awrite(da,t,b.data())>=0; } }
     { uint32_t one=1; hsize_t d=1; hid_t sp=H5Screate_simple(1,&d,NULL); hid_t a=H5Acreate2(out,"NumberOfDataSets",H5T_STD_U32LE,sp,H5P_DEFAULT,H5P_DEFAULT); ok&=a>=0&&H5Awrite(a,H5T_NATIVE_UINT32,&one)>=0; if(a>=0)H5Aclose(a); H5Sclose(sp); }
@@ -732,15 +740,16 @@ static int linkParts(const std::string& wd,const std::string& outPath,const std:
         if(H5Ocopy(out,"DataSetInfo/Channel 0",out,dst.c_str(),H5P_DEFAULT,lcpl)<0){ fprintf(stderr,"channel %d template copy failed\n",c); failed++; } }
     std::vector<ChannelDisplay> display;   // for the thumbnail: each channel's color and its part's ColorRange
     for(int c=0;ok&&c<nC;c++){ display.push_back(imsChannelDisplay(m.meta,c));
-        std::string gp="DataSetInfo/Channel "+std::to_string(c); if(H5Lexists(out,gp.c_str(),H5P_DEFAULT)<=0) continue;
+        std::string gp="DataSetInfo/Channel "+std::to_string(c); if(!find(gp)) continue;
         const H5Handle g(H5Gopen2(out,gp.c_str(),H5P_DEFAULT),H5Gclose);     // per-channel name/wavelengths/color/range
         ok&=setChannelMeta(g,m.meta,c);
-        std::string cr=partColorRange(partDir,c); if(!cr.empty()) ok&=setStrAttrOW(g,"ColorRange",cr);
+        std::string cr; const Status ranged=partColorRange(partDir,c,cr); if(!ranged.ok()){ ok=false; if(s.ok()) s=ranged; }
+        if(!cr.empty()) ok&=setStrAttrOW(g,"ColorRange",cr);
         float range[2]={display.back().rangeMin,display.back().rangeMax}; numbertext::toFloats(cr.c_str(),' ',range,2);
         display.back().rangeMin=range[0]; display.back().rangeMax=range[1]; }
-    if(ok&&H5Lexists(out,"DataSetInfo/TimeInfo",H5P_DEFAULT)>0) ok&=H5Ldelete(out,"DataSetInfo/TimeInfo",H5P_DEFAULT)>=0;  // rebuild TimeInfo for nT (part had 1)
+    if(ok&&find("DataSetInfo/TimeInfo")) ok&=H5Ldelete(out,"DataSetInfo/TimeInfo",H5P_DEFAULT)>=0;  // rebuild TimeInfo for nT (part had 1)
     if(ok) ok&=writeTimeInfo(out,m.meta,lcpl,iota0(nT));                   // the manifest's time stamps, as the converter writes them
-    if(ok&&h5PathExists(out,"/DataSetInfo/Image")){ const H5Handle g(H5Gopen2(out,"DataSetInfo/Image",H5P_DEFAULT),H5Gclose);
+    if(ok&&find("/DataSetInfo/Image")){ const H5Handle g(H5Gopen2(out,"DataSetInfo/Image",H5P_DEFAULT),H5Gclose);
         ok&=g>=0&&setStrAttrOW(g,"RecordingDate",imsmeta::timeString(m.meta.times[0])); }
     if(ok){ hid_t g=H5Gcreate2(out,"DataSet",lcpl,H5P_DEFAULT,H5P_DEFAULT); ok&=g>=0; if(g>=0) H5Gclose(g); }
     for(int r=0;ok&&r<nR;r++)for(int t=0;t<nT;t++)for(int c=0;c<nC;c++){
@@ -749,12 +758,14 @@ static int linkParts(const std::string& wd,const std::string& outPath,const std:
         std::string pf=(partRel.empty()?std::string():partRel+"/")+partName(t,c);
         if(H5Lcreate_external(pf.c_str(),target.c_str(),out,linkPath.c_str(),lcpl,H5P_DEFAULT)<0) failed++; else made++; }
     if(ok&&!failed){   // the thumbnail, from the parts' voxels; the extent from the copied /DataSetInfo/Image
-        float ext[3]={0,0,0}; const H5Handle ig(H5Lexists(out,"DataSetInfo/Image",H5P_DEFAULT)>0?H5Gopen2(out,"DataSetInfo/Image",H5P_DEFAULT):-1,H5Gclose);
-        if(ig>=0){ for(int a=0;a<3;a++){ const std::string k=std::to_string(a);
-                ext[a]=numbertext::toFloat(readStrAttr(ig,("ExtMax"+k).c_str()).c_str())-numbertext::toFloat(readStrAttr(ig,("ExtMin"+k).c_str()).c_str()); } }
-        s=writePartsThumbnail(out,partDir,sizes,ext,display);
+        float ext[3]={0,0,0}; const std::string gp="/DataSetInfo/Image";
+        if(find(gp)){ const H5Handle ig(H5Gopen2(out,gp.c_str(),H5P_DEFAULT),H5Gclose); if(ig<0) s=Status::fail(outPath+": cannot open "+gp);
+            for(int a=0;s.ok()&&a<3;a++){ const std::string k=std::to_string(a); std::string hi,lo;
+                if(!readStrAttr(ig,("ExtMax"+k).c_str(),hi)||!readStrAttr(ig,("ExtMin"+k).c_str(),lo)) s=Status::fail(outPath+": cannot read ExtMin"+k+" and ExtMax"+k+" of "+gp);
+                ext[a]=numbertext::toFloat(hi.c_str())-numbertext::toFloat(lo.c_str()); } }
+        if(s.ok()) s=writePartsThumbnail(out,partDir,sizes,ext,display);
     }
-    if(!ok) s=Status::fail("cannot write the link file's metadata (HDF5 error above)");
+    if(!ok){ if(s.ok()) s=Status::fail("cannot write the link file's metadata (HDF5 error above)"); }
     else if(failed) s=Status::fail(std::to_string(failed)+" channel copies or external links failed (HDF5 error above)");
     }catch(...){ s=caught(); }
     if(finishOutput(out,outPath,s)) return 1;

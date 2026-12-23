@@ -186,7 +186,7 @@ a = piw.ims_info('volume.ims', checksums=True)
 b = piw.ims_info('matlab.ims', checksums=True)
 print([d['crc'] for d in a['datasets']] == [d['crc'] for d in b['datasets']])   # True
 ````
-`ims_info` also returns every attribute of the file (`info['attributes']`); with the same `start_time` two such files have the same attributes too.
+`ims_info` also returns every attribute of the file (`info['attributes']`). An attribute or object that cannot be read is an error; what lies behind a link to another file that cannot be opened is left out of that list. With the same `start_time` two such files have the same attributes too.
 
 #### The command line
 ````

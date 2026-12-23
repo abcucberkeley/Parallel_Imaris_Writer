@@ -100,15 +100,28 @@ std::string datasetGroup(unsigned aLevel, unsigned aTimepoint, unsigned aChannel
            "/Channel " + std::to_string(aChannel);
 }
 
-// True if every component of an absolute path exists (H5Lexists fails on a missing parent).
-bool pathExists(hid_t aFile, const std::string& aPath){
-    if(aPath.empty() || aPath == "/") return true;
-    size_t vPos = 0;
-    while(vPos != std::string::npos){
-        vPos = aPath.find('/', vPos + 1);
-        if(H5Lexists(aFile, aPath.substr(0, vPos).c_str(), H5P_DEFAULT) <= 0) return false;
+Status cannotOpen(hid_t aFile, const std::string& aPath){ return Status(Code::ReadFailed, imscore::h5CannotFind(aFile, aPath)); }
+
+Status cannotRead(hid_t aFile, const std::string& aWhat, const std::string& aPath, hid_t aObject){
+    return Status(Code::ReadFailed, "could not read " + aWhat + " of " + aPath + imscore::h5OtherFile(aFile, aObject));
+}
+
+// An error of reading names the file (one in a linked file names both).
+Status withFile(const std::string& aFile, Status aStatus){
+    const std::string vOpen = "could not open " + aFile;   // openFile's
+    if((aStatus.code == Code::ReadFailed || aStatus.code == Code::Unsupported) &&
+       aStatus.message.compare(0, aFile.size(), aFile) && aStatus.message.compare(0, vOpen.size(), vOpen)){
+        aStatus.message = aFile + ": " + aStatus.message;
     }
-    return H5Oexists_by_name(aFile, aPath.c_str(), H5P_DEFAULT) > 0;
+    return aStatus;
+}
+
+// Whether an object is there, its links followed; ReadFailed if HDF5 cannot tell (a damaged file, a read error, a link
+// that it cannot follow).
+Status findObject(hid_t aFile, const std::string& aPath, bool& aFound){
+    const imscore::H5Found vFound = imscore::h5Find(aFile, aPath, true);
+    aFound = vFound == imscore::H5Found::Yes;
+    return vFound == imscore::H5Found::Failed ? cannotOpen(aFile, aPath) : Status();
 }
 
 // Prefetch: a read-only HDF5 file driver (POSIX pread) that reads the nodes of chunk indexes ahead,
@@ -415,6 +428,7 @@ bool attributeText(hid_t aObject, const char* aName, std::string& aText){
         std::vector<char*> vStrings((size_t)vCount, (char*)NULL);
         Hid vMemType(H5Tcopy(H5T_C_S1), H5Tclose);
         H5Tset_size(vMemType, H5T_VARIABLE);
+        H5Tset_cset(vMemType, H5Tget_cset(vType));   // HDF5 converts no character sets; h5py's strings are UTF-8
         if(vCount && H5Aread(vAttr, vMemType, vStrings.data()) < 0) return false;
         for(size_t i = 0; i < vStrings.size(); ++i){
             if(i) aText += '\n';
@@ -455,65 +469,74 @@ bool attributeText(hid_t aObject, const char* aName, std::string& aText){
     return true;
 }
 
-// The names of an object's attributes, or of a group's links, in name order.
-std::vector<std::string> attributeNames(hid_t aObject){
-    std::vector<std::string> vNames;
+// The names of an object's attributes, or of a group's links, in name order; false if they cannot be read.
+bool attributeNames(hid_t aObject, std::vector<std::string>& aNames){
+    aNames.clear();
     H5O_info2_t vInfo;
-    if(H5Oget_info3(aObject, &vInfo, H5O_INFO_NUM_ATTRS) < 0) return vNames;
+    if(H5Oget_info3(aObject, &vInfo, H5O_INFO_NUM_ATTRS) < 0) return false;
     for(hsize_t i = 0; i < vInfo.num_attrs; ++i){
         ssize_t vLength = H5Aget_name_by_idx(aObject, ".", H5_INDEX_NAME, H5_ITER_INC, i, NULL, 0, H5P_DEFAULT);
-        if(vLength < 0) continue;
+        if(vLength < 0) return false;
         std::vector<char> vName((size_t)vLength + 1, 0);
-        H5Aget_name_by_idx(aObject, ".", H5_INDEX_NAME, H5_ITER_INC, i, vName.data(), vName.size(), H5P_DEFAULT);
-        vNames.push_back(vName.data());
+        if(H5Aget_name_by_idx(aObject, ".", H5_INDEX_NAME, H5_ITER_INC, i, vName.data(), vName.size(), H5P_DEFAULT) < 0) return false;
+        aNames.push_back(vName.data());
     }
-    return vNames;
+    return true;
 }
 
-std::vector<std::string> linkNames(hid_t aGroup){
-    std::vector<std::string> vNames;
+bool linkNames(hid_t aGroup, std::vector<std::string>& aNames){
+    aNames.clear();
     H5G_info_t vInfo;
-    if(H5Gget_info(aGroup, &vInfo) < 0) return vNames;
+    if(H5Gget_info(aGroup, &vInfo) < 0) return false;
     for(hsize_t i = 0; i < vInfo.nlinks; ++i){
         ssize_t vLength = H5Lget_name_by_idx(aGroup, ".", H5_INDEX_NAME, H5_ITER_INC, i, NULL, 0, H5P_DEFAULT);
-        if(vLength < 0) continue;
+        if(vLength < 0) return false;
         std::vector<char> vName((size_t)vLength + 1, 0);
-        H5Lget_name_by_idx(aGroup, ".", H5_INDEX_NAME, H5_ITER_INC, i, vName.data(), vName.size(), H5P_DEFAULT);
-        vNames.push_back(vName.data());
+        if(H5Lget_name_by_idx(aGroup, ".", H5_INDEX_NAME, H5_ITER_INC, i, vName.data(), vName.size(), H5P_DEFAULT) < 0) return false;
+        aNames.push_back(vName.data());
     }
-    return vNames;
+    return true;
 }
 
 // Every attribute of the object at aPath and below it, depth first in name order. Hard and
-// external links are followed (a linkparts .ims holds its data behind external links); soft
-// links are not (they could make a cycle).
-void collectAttributes(hid_t aFile, const std::string& aPath, std::vector<std::pair<std::string, std::string> >& aOut){
+// external links are followed (a linkparts .ims holds its data behind external links); soft links are not (they could
+// make a cycle). What HDF5 cannot open behind a link to another file (aLinked) is left out: this file is sound. So a
+// circle of external links ends, too: HDF5 follows at most 16 links in a path.
+Status collectAttributes(hid_t aFile, const std::string& aPath, bool aLinked, std::vector<std::pair<std::string, std::string> >& aOut){
     Hid vObject(H5Oopen(aFile, aPath.c_str(), H5P_DEFAULT), H5Oclose);
-    if(!vObject.valid()) return;
+    if(!vObject.valid()) return aLinked ? Status() : cannotOpen(aFile, aPath);
     const std::string vPrefix = aPath == "/" ? "/" : aPath + "/";
-    const std::vector<std::string> vAttributes = attributeNames(vObject);
-    for(size_t i = 0; i < vAttributes.size(); ++i){
+    std::vector<std::string> vNames;
+    if(!attributeNames(vObject, vNames)) return cannotRead(aFile, "the attributes", aPath, vObject);
+    for(size_t i = 0; i < vNames.size(); ++i){
         std::string vText;
-        if(!attributeText(vObject, vAttributes[i].c_str(), vText)) vText = "<unreadable>";
-        aOut.push_back(std::make_pair(vPrefix + vAttributes[i], vText));
+        if(!attributeText(vObject, vNames[i].c_str(), vText)) return cannotRead(aFile, "the attribute " + vNames[i], aPath, vObject);
+        aOut.push_back(std::make_pair(vPrefix + vNames[i], vText));
     }
     H5O_info2_t vInfo;
-    if(H5Oget_info3(vObject, &vInfo, H5O_INFO_BASIC) < 0 || vInfo.type != H5O_TYPE_GROUP) return;
-    const std::vector<std::string> vLinks = linkNames(vObject);
-    for(size_t i = 0; i < vLinks.size(); ++i){
+    if(H5Oget_info3(vObject, &vInfo, H5O_INFO_BASIC) < 0) return cannotRead(aFile, "the type", aPath, vObject);
+    if(vInfo.type != H5O_TYPE_GROUP) return Status();
+    if(!linkNames(vObject, vNames)) return cannotRead(aFile, "the links", aPath, vObject);
+    Status vStatus;
+    for(size_t i = 0; vStatus.ok() && i < vNames.size(); ++i){
         H5L_info2_t vLink;
-        if(H5Lget_info2(vObject, vLinks[i].c_str(), &vLink, H5P_DEFAULT) < 0 || vLink.type == H5L_TYPE_SOFT) continue;
-        if(H5Oexists_by_name(vObject, vLinks[i].c_str(), H5P_DEFAULT) <= 0) continue;
-        collectAttributes(aFile, vPrefix + vLinks[i], aOut);
+        if(H5Lget_info2(vObject, vNames[i].c_str(), &vLink, H5P_DEFAULT) < 0) return cannotRead(aFile, "the link " + vNames[i], aPath, vObject);
+        if(vLink.type != H5L_TYPE_SOFT) vStatus = collectAttributes(aFile, vPrefix + vNames[i], vLink.type != H5L_TYPE_HARD, aOut);
     }
+    return vStatus;
 }
 
-std::string objectAttribute(hid_t aFile, const std::string& aPath, const char* aName){
-    std::string vText;
-    if(!pathExists(aFile, aPath)) return vText;
+// An attribute's text, "" if there is no such object or attribute.
+Status objectAttribute(hid_t aFile, const std::string& aPath, const std::string& aName, std::string& aText){
+    aText.clear();
+    bool vFound = false;
+    Status vStatus = findObject(aFile, aPath, vFound);
+    if(!vStatus.ok() || !vFound) return vStatus;
     Hid vObject(H5Oopen(aFile, aPath.c_str(), H5P_DEFAULT), H5Oclose);
-    if(vObject.valid() && H5Aexists(vObject, aName) > 0) attributeText(vObject, aName, vText);
-    return vText;
+    if(!vObject.valid()) return cannotOpen(aFile, aPath);
+    const htri_t vHas = H5Aexists(vObject, aName.c_str());
+    if(vHas < 0 || (vHas > 0 && !attributeText(vObject, aName.c_str(), aText))) return cannotRead(aFile, "the attribute " + aName, aPath, vObject);
+    return Status();
 }
 
 Status dataTypeOf(hid_t aDataset, const std::string& aPath, DataType& aType){
@@ -548,7 +571,9 @@ size_t dataTypeBytes(DataType aType){
 Status imageSize(hid_t aFile, const std::string& aGroup, uint64_t aSize[3]){
     static const char* const kNames[3] = {"ImageSizeX", "ImageSizeY", "ImageSizeZ"};
     for(int i = 0; i < 3; ++i){
-        const std::string vText = objectAttribute(aFile, aGroup, kNames[i]);
+        std::string vText;
+        const Status vStatus = objectAttribute(aFile, aGroup, kNames[i], vText);
+        if(!vStatus.ok()) return vStatus;
         char* vEnd = NULL;
         aSize[i] = strtoull(vText.c_str(), &vEnd, 10);
         if(vText.empty() || *vEnd || !aSize[i]) return Status(Code::ReadFailed, aGroup + " has no usable " + kNames[i] + ".");
@@ -752,7 +777,8 @@ Status dataCrc(hid_t aDataset, const std::string& aPath, uint64_t& aChunks, uint
 
 // Adds the values of a small dataset (a histogram) as 8-byte little-endian integers.
 bool crcHistogram(hid_t aGroup, const char* aName, uLong& aCrc){
-    if(H5Lexists(aGroup, aName, H5P_DEFAULT) <= 0) return true;
+    const htri_t vHas = H5Lexists(aGroup, aName, H5P_DEFAULT);
+    if(vHas <= 0) return vHas == 0;
     Hid vData(H5Dopen2(aGroup, aName, H5P_DEFAULT), H5Dclose);
     if(!vData.valid()) return false;
     Hid vSpace(H5Dget_space(vData), H5Sclose);
@@ -770,12 +796,13 @@ Status histogramCrc(hid_t aFile, const std::string& aGroup, uint32_t& aCrc){
     Hid vGroup(H5Gopen2(aFile, aGroup.c_str(), H5P_DEFAULT), H5Gclose);
     uLong vCrc = crc32(0L, Z_NULL, 0);
     if(!vGroup.valid() || !crcHistogram(vGroup, "Histogram", vCrc) || !crcHistogram(vGroup, "Histogram1024", vCrc)){
-        return Status(Code::ReadFailed, "could not read the histograms of " + aGroup);
+        return cannotRead(aFile, "the histograms", aGroup, vGroup);
     }
-    const std::vector<std::string> vNames = attributeNames(vGroup);
+    std::vector<std::string> vNames;
+    if(!attributeNames(vGroup, vNames)) return cannotRead(aFile, "the attributes", aGroup, vGroup);
     for(size_t i = 0; i < vNames.size(); ++i){
         std::string vText;
-        attributeText(vGroup, vNames[i].c_str(), vText);
+        if(!attributeText(vGroup, vNames[i].c_str(), vText)) return cannotRead(aFile, "the attribute " + vNames[i], aGroup, vGroup);
         vCrc = crcBytes(vCrc, vNames[i].c_str(), vNames[i].size() + 1);
         vCrc = crcBytes(vCrc, vText.c_str(), vText.size() + 1);
     }
@@ -785,7 +812,9 @@ Status histogramCrc(hid_t aFile, const std::string& aGroup, uint32_t& aCrc){
 
 Status thumbnailCrc(hid_t aFile, uint32_t& aCrc){
     aCrc = 0;
-    if(!pathExists(aFile, "/Thumbnail/Data")) return Status();
+    bool vFound = false;
+    const Status vStatus = findObject(aFile, "/Thumbnail/Data", vFound);
+    if(!vStatus.ok() || !vFound) return vStatus;
     Hid vData(H5Dopen2(aFile, "/Thumbnail/Data", H5P_DEFAULT), H5Dclose);
     Hid vType(H5Dget_type(vData), H5Tclose), vSpace(H5Dget_space(vData), H5Sclose);
     if(!vData.valid() || !vType.valid() || !vSpace.valid()) return Status(Code::ReadFailed, "could not read /Thumbnail/Data");
@@ -804,20 +833,9 @@ Status thumbnailCrc(hid_t aFile, uint32_t& aCrc){
 // part file of a linkparts .ims is missing or unreadable) is an error, not the end of the count.
 Status countNumbered(hid_t aFile, const std::string& aParent, const char* aPrefix, unsigned& aCount){
     aCount = 0;
-    std::string vPath;
-    while(pathExists(aFile, vPath = aParent + "/" + aPrefix + std::to_string(aCount))) ++aCount;
-    if(!pathExists(aFile, aParent) || H5Lexists(aFile, vPath.c_str(), H5P_DEFAULT) == 0) return Status();
-    std::string vText = "could not open " + vPath;
-    H5L_info2_t vLink;
-    if(H5Lget_info2(aFile, vPath.c_str(), &vLink, H5P_DEFAULT) >= 0 && vLink.type == H5L_TYPE_EXTERNAL){
-        std::vector<char> vValue(vLink.u.val_size + 1, 0);
-        const char *vPart = NULL, *vObject = NULL;
-        if(H5Lget_val(aFile, vPath.c_str(), vValue.data(), vValue.size(), H5P_DEFAULT) >= 0 &&
-           H5Lunpack_elink_val(vValue.data(), vLink.u.val_size, NULL, &vPart, &vObject) >= 0){
-            vText += std::string(", a link to ") + vObject + " in the file " + vPart + " (is it missing or unreadable?)";
-        }
-    }
-    return Status(Code::ReadFailed, vText);
+    Status vStatus;
+    for(bool vFound = true; vFound; aCount += vFound) vStatus = findObject(aFile, aParent + "/" + aPrefix + std::to_string(aCount), vFound);
+    return vStatus;
 }
 
 Status infoLocked(const std::string& aFile, ImsInfo& aInfo, bool aChecksums){
@@ -828,14 +846,17 @@ Status infoLocked(const std::string& aFile, ImsInfo& aInfo, bool aChecksums){
     vStatus = countNumbered(vFile, "/DataSet", "ResolutionLevel ", vInfo.levels);
     if(vStatus.ok() && vInfo.levels) vStatus = countNumbered(vFile, "/DataSet/ResolutionLevel 0", "TimePoint ", vInfo.timepoints);
     if(vStatus.ok() && vInfo.timepoints) vStatus = countNumbered(vFile, "/DataSet/ResolutionLevel 0/TimePoint 0", "Channel ", vInfo.channels);
-    if(!vStatus.ok()) return Status(vStatus.code, aFile + ": " + vStatus.message);
+    if(!vStatus.ok()) return vStatus;
     if(!vInfo.channels) return Status(Code::ReadFailed, aFile + " is not an .ims file (it has no " + datasetGroup(0, 0, 0) + ").");
 
     for(unsigned vL = 0; vL < vInfo.levels; ++vL){
         for(unsigned vT = 0; vT < vInfo.timepoints; ++vT){
             for(unsigned vC = 0; vC < vInfo.channels; ++vC){
                 const std::string vGroup = datasetGroup(vL, vT, vC), vPath = vGroup + "/Data";
-                if(!pathExists(vFile, vPath)) return Status(Code::ReadFailed, aFile + " has no " + vPath + ".");
+                bool vFound = false;
+                vStatus = findObject(vFile, vPath, vFound);
+                if(!vStatus.ok()) return vStatus;
+                if(!vFound) return Status(Code::ReadFailed, aFile + " has no " + vPath + ".");
                 ImsDataset vSet;
                 vSet.level = vL;
                 vSet.timepoint = vT;
@@ -872,24 +893,31 @@ Status infoLocked(const std::string& aFile, ImsInfo& aInfo, bool aChecksums){
     }
     for(int i = 0; i < 3; ++i) vInfo.size[i] = vInfo.datasets[0].size[i];
 
+    std::string vText;
+    auto attribute = [&](const std::string& aGroup, const std::string& aName){   // into vText; the first failure into vStatus
+        if(vStatus.ok()) vStatus = objectAttribute(vFile, aGroup, aName, vText);
+        return vText;
+    };
     for(int i = 0; i < 3; ++i){
-        vInfo.extentMin[i] = numbertext::toFloat(objectAttribute(vFile, "/DataSetInfo/Image", ("ExtMin" + std::to_string(i)).c_str()).c_str());
-        vInfo.extentMax[i] = numbertext::toFloat(objectAttribute(vFile, "/DataSetInfo/Image", ("ExtMax" + std::to_string(i)).c_str()).c_str());
+        vInfo.extentMin[i] = numbertext::toFloat(attribute("/DataSetInfo/Image", "ExtMin" + std::to_string(i)).c_str());
+        vInfo.extentMax[i] = numbertext::toFloat(attribute("/DataSetInfo/Image", "ExtMax" + std::to_string(i)).c_str());
         vInfo.voxelSize[i] = (vInfo.extentMax[i] - vInfo.extentMin[i])/(float)vInfo.size[i];
     }
     for(unsigned vC = 0; vC < vInfo.channels; ++vC){
         const std::string vGroup = "/DataSetInfo/Channel " + std::to_string(vC);
-        vInfo.channelNames.push_back(objectAttribute(vFile, vGroup, "Name"));
-        vInfo.channelColors.push_back(objectAttribute(vFile, vGroup, "Color"));
+        vInfo.channelNames.push_back(attribute(vGroup, "Name"));
+        vInfo.channelColors.push_back(attribute(vGroup, "Color"));
     }
     for(unsigned vT = 0; vT < vInfo.timepoints; ++vT){
-        vInfo.timePoints.push_back(objectAttribute(vFile, "/DataSetInfo/TimeInfo", ("TimePoint" + std::to_string(vT + 1)).c_str()));
+        vInfo.timePoints.push_back(attribute("/DataSetInfo/TimeInfo", "TimePoint" + std::to_string(vT + 1)));
     }
+    if(!vStatus.ok()) return vStatus;
     if(aChecksums){
         vStatus = thumbnailCrc(vFile, vInfo.thumbnailCrc);
         if(!vStatus.ok()) return vStatus;
     }
-    collectAttributes(vFile, "/", vInfo.attributes);
+    vStatus = collectAttributes(vFile, "/", false, vInfo.attributes);
+    if(!vStatus.ok()) return vStatus;
     aInfo = vInfo;
     return Status();
 }
@@ -914,29 +942,47 @@ Status verifyLocked(const std::string& aFile, ImsVerifyResult& aResult){
     const std::string vPrefix = aFile + ": ";
     auto bad = [&](const std::string& aWhy){ return Status(Code::ReadFailed, vPrefix + aWhy); };
     ImsVerifyResult vResult;
+    auto attribute = [&](const char* aGroup, const char* aName, std::string& aText){
+        vStatus = objectAttribute(vFile, aGroup, aName, aText);
+        return vStatus.ok();
+    };
+    auto found = [&](const std::string& aPath){   // false, with vStatus an error, if HDF5 cannot tell
+        bool vFound = false;
+        vStatus = findObject(vFile, aPath, vFound);
+        return vFound;
+    };
+    // One level, time point or channel too many; one behind a link that leads nowhere is not seen.
+    auto surplus = [&](const std::string& aPath){
+        if(H5Oexists_by_name(vFile, aPath.c_str(), H5P_DEFAULT) > 0) return true;
+        if(imscore::h5Find(vFile, aPath) == imscore::H5Found::Failed) vStatus = cannotOpen(vFile, aPath);
+        return false;
+    };
+    auto failed = [&]{ return Status(vStatus.code, vPrefix + vStatus.message); };
 
     // What the metadata says (written when the file is finished).
     static const char* const kAxes[3] = {"X", "Y", "Z"};
     for(int i = 0; i < 3; ++i){
-        const std::string vText = objectAttribute(vFile, "/DataSetInfo/Image", kAxes[i]);
+        std::string vText;
+        if(!attribute("/DataSetInfo/Image", kAxes[i], vText)) return failed();
         if(!wholeNumber(vText, vResult.size[i]) || !vResult.size[i] || vResult.size[i] > UINT_MAX){
             return bad(std::string("no usable /DataSetInfo/Image ") + kAxes[i] + " (the file was not finished)");
         }
     }
-    std::string vTimes = objectAttribute(vFile, "/DataSetInfo/TimeInfo", "FileTimePoints");
-    if(vTimes.empty()) vTimes = objectAttribute(vFile, "/DataSetInfo/TimeInfo", "DatasetTimePoints");
+    std::string vTimes;
+    if(!attribute("/DataSetInfo/TimeInfo", "FileTimePoints", vTimes)) return failed();
+    if(vTimes.empty() && !attribute("/DataSetInfo/TimeInfo", "DatasetTimePoints", vTimes)) return failed();
     uint64_t vTimepoints = 0;
     if(!wholeNumber(vTimes, vTimepoints) || !vTimepoints || vTimepoints > UINT_MAX){
         return bad("no usable /DataSetInfo/TimeInfo FileTimePoints (the file was not finished)");
     }
     vResult.timepoints = (unsigned)vTimepoints;
     vStatus = countNumbered(vFile, "/DataSetInfo", "Channel ", vResult.channels);
-    if(!vStatus.ok()) return bad(vStatus.message);
+    if(!vStatus.ok()) return failed();
     if(!vResult.channels) return bad("no /DataSetInfo/Channel 0 (the file was not finished)");
 
     // Level 0's sample type, and the pyramid ImarisWriter makes of that size and type.
     const std::string vFirst = datasetGroup(0, 0, 0) + "/Data";
-    if(!pathExists(vFile, vFirst)) return bad("no " + vFirst);
+    if(!found(vFirst)) return vStatus.ok() ? bad("no " + vFirst) : failed();
     {
         Hid vData(H5Dopen2(vFile, vFirst.c_str(), H5P_DEFAULT), H5Dclose);
         if(!vData.valid()) return bad("cannot open " + vFirst);
@@ -949,20 +995,25 @@ Status verifyLocked(const std::string& aFile, ImsVerifyResult& aResult){
     const std::string vImage = sizeText(vResult.size) + " " + dataTypeName(vResult.dataType) + " image";
 
     // Exactly those levels, time points and channels.
-    if(pathExists(vFile, "/DataSet/ResolutionLevel " + std::to_string(vResult.levels))){
+    if(surplus("/DataSet/ResolutionLevel " + std::to_string(vResult.levels))){
         return bad("more resolution levels than the " + std::to_string(vResult.levels) + " of a " + vImage);
     }
+    if(!vStatus.ok()) return failed();
     for(unsigned vL = 0; vL < vResult.levels; ++vL){
         const std::string vLevel = "/DataSet/ResolutionLevel " + std::to_string(vL);
-        if(!pathExists(vFile, vLevel)) return bad("no " + vLevel + " (a " + vImage + " has " + std::to_string(vResult.levels) + " levels)");
-        if(pathExists(vFile, vLevel + "/TimePoint " + std::to_string(vResult.timepoints))){
+        if(!found(vLevel)){
+            return vStatus.ok() ? bad("no " + vLevel + " (a " + vImage + " has " + std::to_string(vResult.levels) + " levels)") : failed();
+        }
+        if(surplus(vLevel + "/TimePoint " + std::to_string(vResult.timepoints))){
             return bad(vLevel + " has more time points than the " + std::to_string(vResult.timepoints) + " of /DataSetInfo/TimeInfo");
         }
+        if(!vStatus.ok()) return failed();
         for(unsigned vT = 0; vT < vResult.timepoints; ++vT){
             const std::string vPoint = vLevel + "/TimePoint " + std::to_string(vT);
-            if(pathExists(vFile, vPoint + "/Channel " + std::to_string(vResult.channels))){
+            if(surplus(vPoint + "/Channel " + std::to_string(vResult.channels))){
                 return bad(vPoint + " has more channels than the " + std::to_string(vResult.channels) + " of /DataSetInfo");
             }
+            if(!vStatus.ok()) return failed();
         }
     }
 
@@ -971,7 +1022,7 @@ Status verifyLocked(const std::string& aFile, ImsVerifyResult& aResult){
         for(unsigned vT = 0; vT < vResult.timepoints; ++vT){
             for(unsigned vC = 0; vC < vResult.channels; ++vC){
                 const std::string vGroup = datasetGroup(vL, vT, vC), vPath = vGroup + "/Data";
-                if(!pathExists(vFile, vPath)) return bad("no " + vPath);
+                if(!found(vPath)) return vStatus.ok() ? bad("no " + vPath) : failed();
                 uint64_t vSize[3] = {0, 0, 0};
                 vStatus = imageSize(vFile, vGroup, vSize);
                 if(!vStatus.ok()) return Status(vStatus.code, vPrefix + vStatus.message);
@@ -1017,11 +1068,16 @@ Status datasetLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepo
     Hid vFile;
     Status vStatus = openFile(aFile, vFile);
     if(!vStatus.ok()) return vStatus;
-    if(!pathExists(vFile, datasetGroup(0, 0, 0))){
+    bool vFound = false;
+    vStatus = findObject(vFile, datasetGroup(0, 0, 0), vFound);
+    if(!vStatus.ok()) return vStatus;
+    if(!vFound){
         return Status(Code::ReadFailed, aFile + " is not an .ims file (it has no " + datasetGroup(0, 0, 0) + ").");
     }
     const std::string vGroup = datasetGroup(aLevel, aTimepoint, aChannel), vPath = vGroup + "/Data";
-    if(!pathExists(vFile, vPath)) return Status(Code::InvalidArgument, aFile + " has no " + vPath + ".");
+    vStatus = findObject(vFile, vPath, vFound);
+    if(!vStatus.ok()) return vStatus;
+    if(!vFound) return Status(Code::InvalidArgument, aFile + " has no " + vPath + ".");
     vStatus = imageSize(vFile, vGroup, aSize);
     if(!vStatus.ok()) return vStatus;
     Hid vData(H5Dopen2(vFile, vPath.c_str(), H5P_DEFAULT), H5Dclose);
@@ -1043,6 +1099,19 @@ Status lookUpChunk(hid_t aDataset, const std::string& aPath, const hsize_t aOffs
     return Status();
 }
 
+// For a chunk that was not found: whether the index nevertheless holds as many chunks as the dataset has places for, so
+// that it is damaged and the chunk isn't one that was never written. Walks the index once, as the lookup did.
+Status checkMissing(hid_t aDataset, hid_t aSpace, const std::string& aPath, const hsize_t aDims[3], const hsize_t aChunk[3], const hsize_t aOffset[3]){
+    hsize_t vCount = 0;
+    if(H5Dget_num_chunks(aDataset, aSpace, &vCount) < 0) return Status(Code::ReadFailed, "could not count the chunks of " + aPath);
+    hsize_t vPlaces = 1;
+    for(int i = 0; i < 3; ++i) vPlaces *= aDims[i]/aChunk[i] + (aDims[i]%aChunk[i] ? 1 : 0);
+    if(vCount < vPlaces) return Status();
+    return Status(Code::ReadFailed, "the chunk index of " + aPath + " is damaged: it holds " + std::to_string(vCount) +
+                  " chunks, as many as the dataset has, but none at (x, y, z) " + std::to_string(aOffset[2]) + "," +
+                  std::to_string(aOffset[1]) + "," + std::to_string(aOffset[0]));
+}
+
 Status readLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepoint, unsigned aChannel,
                   const uint64_t aStart[3], const uint64_t aEnd[3], DataType aType, void* aOut,
                   const int64_t aStride[3], int aThreads){
@@ -1050,7 +1119,10 @@ Status readLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepoint
     Status vStatus = openFile(aFile, vFile);
     if(!vStatus.ok()) return vStatus;
     const std::string vGroup = datasetGroup(aLevel, aTimepoint, aChannel), vPath = vGroup + "/Data";
-    if(!pathExists(vFile, vPath)) return Status(Code::InvalidArgument, aFile + " has no " + vPath + ".");
+    bool vFound = false;
+    vStatus = findObject(vFile, vPath, vFound);
+    if(!vStatus.ok()) return vStatus;
+    if(!vFound) return Status(Code::InvalidArgument, aFile + " has no " + vPath + ".");
     uint64_t vSize[3];
     vStatus = imageSize(vFile, vGroup, vSize);
     if(!vStatus.ok()) return vStatus;
@@ -1114,6 +1186,7 @@ Status readLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepoint
     const size_t kBatchBytes = (size_t)256 << 20;
     const uint64_t vFirst[3] = {aStart[0]/vChunk[0], aStart[1]/vChunk[1], aStart[2]/vChunk[2]};
     const uint64_t vLast[3] = {(aEnd[0] - 1)/vChunk[0], (aEnd[1] - 1)/vChunk[1], (aEnd[2] - 1)/vChunk[2]};
+    bool vCounted = false;        // checkMissing is done once
     std::string vError;
     std::exception_ptr vThrown;   // the first exception of a decoding thread: none may leave the parallel region
     auto flush = [&](){
@@ -1161,6 +1234,11 @@ Status readLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepoint
                 vStatus = lookUpChunk(vData, vPath, vOffset, vStored);
                 if(!vStatus.ok()) return vStatus;
                 vRaw.stored = vStored > 0;
+                if(!vRaw.stored && !vCounted && vOffset[0] < vExtent[0] && vOffset[1] < vExtent[1] && vOffset[2] < vExtent[2]){
+                    vCounted = true;
+                    vStatus = checkMissing(vData, vSpace, vPath, vExtent, vDims, vOffset);
+                    if(!vStatus.ok()) return vStatus;
+                }
                 if(vRaw.stored){
                     vRaw.bytes.resize((size_t)vStored);
                     uint32_t vReadMask = 0;
@@ -1185,7 +1263,7 @@ Status imsInfo(const std::string& file, ImsInfo& info, bool checksums) noexcept{
     try{
         std::lock_guard<std::mutex> vLock(detail::libraryMutex());
         QuietErrors vQuiet;
-        return infoLocked(file, info, checksums);
+        return withFile(file, infoLocked(file, info, checksums));
     }
     catch(const std::exception& vError){ return internalError(vError); }
     catch(...){ return internalError("unknown exception"); }
@@ -1224,7 +1302,7 @@ Status imsDataset(const std::string& file, unsigned level, unsigned timepoint, u
         if(!size) return Status(Code::InvalidArgument, "imsDataset needs an output for the size.");
         std::lock_guard<std::mutex> vLock(detail::libraryMutex());
         QuietErrors vQuiet;
-        return datasetLocked(file, level, timepoint, channel, size, dataType);
+        return withFile(file, datasetLocked(file, level, timepoint, channel, size, dataType));
     }
     catch(const std::exception& vError){ return internalError(vError); }
     catch(...){ return internalError("unknown exception"); }
@@ -1245,7 +1323,7 @@ Status readIms(const std::string& file, unsigned level, unsigned timepoint, unsi
         if(numThreads < 0) return Status(Code::InvalidArgument, "The number of threads cannot be negative.");
         std::lock_guard<std::mutex> vLock(detail::libraryMutex());
         QuietErrors vQuiet;
-        return readLocked(file, level, timepoint, channel, start, end, dataType, out, stride, numThreads);
+        return withFile(file, readLocked(file, level, timepoint, channel, start, end, dataType, out, stride, numThreads));
     }
     catch(const std::exception& vError){ return internalError(vError); }
     catch(...){ return internalError("unknown exception"); }

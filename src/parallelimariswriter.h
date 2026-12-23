@@ -198,7 +198,8 @@ struct ImsInfo {
     std::vector<ImsDataset> datasets;     // every (level, timepoint, channel), in that order
     // Every attribute of every group and dataset in the file, as ("<object path>/<name>", text),
     // objects in depth-first name order (e.g. "/DataSetInfo/Image/ExtMax0"). Numeric attributes
-    // are their values separated by spaces.
+    // are their values separated by spaces. An attribute or object that cannot be read is an error
+    // (ReadFailed); what lies behind a link to another file that cannot be opened is left out.
     std::vector<std::pair<std::string, std::string> > attributes;
 };
 

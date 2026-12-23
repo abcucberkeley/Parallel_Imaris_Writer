@@ -294,27 +294,37 @@ bool readU64s(hid_t g,const char* name,std::vector<uint64_t>& v){
 // A level group's stored histograms (absent: ImarisWriter writes none for an empty level)
 Status readPartHist(hid_t g,const std::string& where,PartHist& h){
     h=PartHist();
-    if(H5Lexists(g,"Histogram",H5P_DEFAULT)<=0) return Status();
-    h.present=true; h.min=imscore::readStrAttr(g,"HistogramMin"); h.max=imscore::readStrAttr(g,"HistogramMax");
-    if(!readU64s(g,"Histogram",h.bins)||h.min.empty()||h.max.empty()) return Status(Code::ReadFailed,where+": cannot read its Histogram");
-    if(H5Lexists(g,"Histogram1024",H5P_DEFAULT)>0){ h.has1024=true; h.min1024=imscore::readStrAttr(g,"HistogramMin1024"); h.max1024=imscore::readStrAttr(g,"HistogramMax1024");
-        if(!readU64s(g,"Histogram1024",h.bins1024)||h.min1024.empty()||h.max1024.empty()) return Status(Code::ReadFailed,where+": cannot read its Histogram1024"); }
+    auto find=[&](const char* name){ return imscore::h5Found(H5Lexists(g,name,H5P_DEFAULT)); };
+    const imscore::H5Found h256=find("Histogram"); if(h256==imscore::H5Found::No) return Status();
+    h.present=true;
+    if(h256==imscore::H5Found::Failed||!imscore::readStrAttr(g,"HistogramMin",h.min)||!imscore::readStrAttr(g,"HistogramMax",h.max)||!readU64s(g,"Histogram",h.bins)||h.min.empty()||h.max.empty()) return Status(Code::ReadFailed,where+": cannot read its Histogram");
+    const imscore::H5Found h1024=find("Histogram1024"); if(h1024==imscore::H5Found::No) return Status();
+    h.has1024=true;
+    if(h1024==imscore::H5Found::Failed||!imscore::readStrAttr(g,"HistogramMin1024",h.min1024)||!imscore::readStrAttr(g,"HistogramMax1024",h.max1024)||!readU64s(g,"Histogram1024",h.bins1024)
+       ||h.min1024.empty()||h.max1024.empty()) return Status(Code::ReadFailed,where+": cannot read its Histogram1024");
     return Status();
 }
 Status scanOpenPart(hid_t f,const std::string& path,uint64_t fileBytes,std::vector<PartLevel>& lv,std::string& colorRange){
     const std::string p0="/DataSet/ResolutionLevel 0/TimePoint 0/Channel 0";
-    if(!imscore::h5PathExists(f,p0+"/Data")) return Status(Code::ReadFailed,"part "+path+" has no "+p0+"/Data (not a converter .ims?)");
-    if(imscore::h5PathExists(f,"/DataSet/ResolutionLevel 0/TimePoint 1")||imscore::h5PathExists(f,"/DataSet/ResolutionLevel 0/TimePoint 0/Channel 1"))
+    Status looked;   // the first path that could not be looked up
+    auto find=[&](const std::string& p){ const imscore::H5Found r=imscore::h5Find(f,p);
+        if(r==imscore::H5Found::Failed&&looked.ok()) looked=Status(Code::ReadFailed,"part "+path+": "+imscore::h5CannotFind(f,p));
+        return r==imscore::H5Found::Yes; };
+    const bool first=find(p0+"/Data"); if(!looked.ok()) return looked;
+    if(!first) return Status(Code::ReadFailed,"part "+path+" has no "+p0+"/Data (not a converter .ims?)");
+    const bool more=find("/DataSet/ResolutionLevel 0/TimePoint 1")||find("/DataSet/ResolutionLevel 0/TimePoint 0/Channel 1"); if(!looked.ok()) return looked;
+    if(more)
         return Status(Code::InvalidArgument,"part "+path+" holds more than one timepoint or channel (convert each (timepoint, channel) on its own)");
     for(int r=0;;r++){
         const std::string lp="/DataSet/ResolutionLevel "+std::to_string(r), gp=lp+"/TimePoint 0/Channel 0";
-        if(!imscore::h5PathExists(f,lp)) break;
-        if(!imscore::h5PathExists(f,gp+"/Data")) return Status(Code::ReadFailed,"part "+path+" has no "+gp+"/Data");
+        const bool level=find(lp), data=level&&find(gp+"/Data"); if(!looked.ok()) return looked;
+        if(!level) break;
+        if(!data) return Status(Code::ReadFailed,"part "+path+" has no "+gp+"/Data");
         PartLevel L; L.g.level=(uint32_t)r;
         H5Handle g(H5Gopen2(f,gp.c_str(),H5P_DEFAULT),H5Gclose);
         if(g<0) return Status(Code::ReadFailed,"part "+path+": cannot open "+gp);
         const char* k[3]={"ImageSizeX","ImageSizeY","ImageSizeZ"}; bool sized=true;
-        for(int a=0;a<3;a++) sized=sized&&parseSize(imscore::readStrAttr(g,k[a]),L.g.size[a]);
+        for(int a=0;a<3;a++) { std::string v; if(!imscore::readStrAttr(g,k[a],v)) return Status(Code::ReadFailed,"part "+path+": cannot read "+k[a]+" of "+gp); sized=sized&&parseSize(v,L.g.size[a]); }
         H5Handle d(sized?H5Dopen2(g,"Data",H5P_DEFAULT):-1,H5Dclose);
         Status s=!sized?Status(Code::ReadFailed,"part "+path+": "+gp+" has no valid ImageSizeX/Y/Z")
                 :d<0?Status(Code::ReadFailed,"part "+path+": cannot open "+gp+"/Data"):scanData(d,"part "+path+" "+gp+"/Data",L);
@@ -327,8 +337,9 @@ Status scanOpenPart(hid_t f,const std::string& path,uint64_t fileBytes,std::vect
         lv.push_back(L);
     }
     if(!lv.empty()&&lv[0].g.dtype==MONO_F32){   // the part's ColorRange (float32: what the finisher writes for one timepoint)
-        if(imscore::h5PathExists(f,"/DataSetInfo/Channel 0")){ const H5Handle g(H5Gopen2(f,"/DataSetInfo/Channel 0",H5P_DEFAULT),H5Gclose);
-            if(g>=0) colorRange=imscore::readStrAttr(g,"ColorRange"); }
+        const bool channel=find("/DataSetInfo/Channel 0"); if(!looked.ok()) return looked;
+        if(channel){ const H5Handle g(H5Gopen2(f,"/DataSetInfo/Channel 0",H5P_DEFAULT),H5Gclose);
+            if(g<0||!imscore::readStrAttr(g,"ColorRange",colorRange)) return Status(Code::ReadFailed,"part "+path+": cannot read ColorRange of /DataSetInfo/Channel 0"); }
         float range[2]; const char* rest=NULL;
         if(numbertext::toFloats(colorRange.c_str(),' ',range,2,&rest)!=2||*rest) return Status(Code::ReadFailed,"part "+path+" has no valid /DataSetInfo/Channel 0 ColorRange");
     }
