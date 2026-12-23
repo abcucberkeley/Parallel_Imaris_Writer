@@ -222,6 +222,15 @@ static bool failureCases(const std::string& exe, const fs::path& work, const fs:
     ok &= expectFail("worker on uint8 data", E+" worker "+q(wd8)+" 0 0");
     ok &= expectFail("setup with an unknown store", E+" setup "+q(z8)+" CamA "+q(work/"fc_store")+" 64,64,64 1,1,1 --store nowhere");
 
+    // setup: a name that matches two patterns, as in the converter; a folder that cannot be listed (tests/inputtest.cpp
+    // has inputs of other sizes and types)
+    const fs::path two = work/"fc_in_patterns"; fs::create_directories(two, ec); ok &= fsOk("create fc_in_patterns", ec);
+    for(int t = 0; t < 2; ++t) writeZarr(two/("CamA_t000" + std::to_string(t) + ".zarr"), makeVolume(t));
+    const fs::path wdi = work/"fc_setup_patterns";
+    ok &= expectFail("setup, a name that matches two patterns", E+" setup "+q(two)+" CamA,Cam "+q(wdi)+" 64,64,64 1,1,1", wdi/"manifest.json");
+    if(runCmd(E+" setup "+q(two)+" CamA "+q(wdi)+" 64,64,64 1,1,1") != 0){ std::printf("  FAIL: setup of 2 time points\n"); ok = false; }
+    ok &= expectFail("setup of a folder that does not exist", E+" setup "+q(work/"fc_nofolder")+" CamA "+q(work/"fc_setup_none")+" 64,64,64 1,1,1");
+
     // chunks/ is a file, so no pack can be created (fails for any user on any platform)
     fs::path wdw = work/"fc_nowrite"; fs::create_directories(wdw, ec); ok &= fsOk("create fc_nowrite", ec);
     copyFile(wd/"manifest.json", wdw/"manifest.json", ec); ok &= fsOk("copy manifest.json", ec);

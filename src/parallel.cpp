@@ -812,13 +812,15 @@ static int doMonitor(const std::string& wd,const std::string& out,const std::vec
 }
 
 // ===================== setup =====================
-// The folder's .zarr entries whose names contain the pattern, sorted ("._" names, macOS's side files, are none); returns
-// the error of a listing that failed part-way (readdir gives NULL then too: only errno tells), else "".
-static std::string listZarrs(const std::string& folder,const std::string& pattern,std::vector<std::string>& out){
-    const std::unique_ptr<DIR,int(*)(DIR*)> d(opendir(folder.c_str()),closedir); if(!d)return ""; struct dirent* e;
-    while((errno=0,e=readdir(d.get()))){ std::string n=e->d_name; if(n.size()>5&&n.compare(0,2,"._")!=0&&n.substr(n.size()-5)==".zarr"&&n.find(pattern)!=std::string::npos) out.push_back(folder+"/"+n); }
-    const int err=errno; std::sort(out.begin(),out.end());
-    return err?"cannot read the folder "+folder+": "+strerror(err):"";
+// The .zarr names of a folder, in name order ("._" names, macOS's side files, are none). A folder that cannot be listed
+// to its end is an error: a listing cut short would be planned as a shorter series.
+static Status listZarrs(const std::string& folder,std::vector<std::string>& names){
+    names.clear(); const std::unique_ptr<DIR,int(*)(DIR*)> d(opendir(folder.c_str()),closedir);
+    if(!d) return Status::fail("cannot open the folder "+folder+": "+strerror(errno));
+    struct dirent* e;
+    while((void)(errno=0),e=readdir(d.get())){ std::string n=e->d_name; if(n.size()>5&&n.compare(0,2,"._")!=0&&n.compare(n.size()-5,5,".zarr")==0) names.push_back(n); }
+    const int err=errno; std::sort(names.begin(),names.end());
+    return err?Status::fail("cannot read the folder "+folder+": "+strerror(err)):Status();
 }
 // The sample type of a dtype (NumPy's typestr after a byte-order mark): uint8, uint16, uint32, float32; "" = another.
 static std::string sampleType(std::string t){
@@ -895,13 +897,18 @@ static int doSetup(int argc,char** argv){
     std::vector<std::string> pats; { std::stringstream ss(patterns); std::string p; while(std::getline(ss,p,',')) if(!p.empty()) pats.push_back(p); }
     if(pats.empty()){ fprintf(stderr,"no channel patterns given\n"); return 1; }
     Manifest m; m.nC=(int)pats.size(); m.store=store; for(int a=0;a<3;a++) m.cap[a]=cap[a];
-    std::vector<std::vector<std::string>> perCh;
-    for(auto&p:pats){ std::vector<std::string> zs; const std::string e=listZarrs(folder,p,zs); if(!e.empty()) return fail(e);
-        if(zs.empty()){ fprintf(stderr,"no .zarr matching '%s' in %s\n",p.c_str(),folder.c_str()); return 1; } perCh.push_back(zs); }
+    std::vector<std::vector<std::string>> perCh(pats.size());
+    std::vector<std::string> names; Status s=listZarrs(folder,names); if(!s.ok()) return fail(s);
+    for(const std::string& n:names){ int c=-1;   // each input belongs to one channel
+        for(int p=0;p<m.nC;p++) if(n.find(pats[(size_t)p])!=std::string::npos){
+            if(c>=0) return fail(folder+"/"+n+" matches both pattern \""+pats[(size_t)c]+"\" and pattern \""+pats[(size_t)p]+"\"; every input must match one pattern");
+            c=p; }
+        if(c>=0) perCh[(size_t)c].push_back(folder+"/"+n); }
+    for(int c=0;c<m.nC;c++) if(perCh[(size_t)c].empty()){ fprintf(stderr,"no .zarr matching '%s' in %s\n",pats[(size_t)c].c_str(),folder.c_str()); return 1; }
     m.nT=(int)perCh[0].size();
     for(int c=0;c<m.nC;c++) if((int)perCh[c].size()!=m.nT){ fprintf(stderr,"channel '%s' has %zu timepoints, expected %d\n",pats[c].c_str(),perCh[c].size(),m.nT); return 1; }
     m.zarrs.resize((size_t)m.nC*m.nT); for(int c=0;c<m.nC;c++)for(int t=0;t<m.nT;t++) m.zarrs[(size_t)c*m.nT+t]=perCh[c][t];
-    Status s=readInputs(m); if(!s.ok()) return fail(s);
+    s=readInputs(m); if(!s.ok()) return fail(s);
     m.vox[0]=m.vox[1]=m.vox[2]=0.108f;   // the single-node converter's default
     if(voxArg&&(sscanf(voxArg,"%g,%g,%g",&m.vox[0],&m.vox[1],&m.vox[2])!=3||!(m.vox[0]>0&&m.vox[1]>0&&m.vox[2]>0&&std::isfinite(m.vox[0])&&std::isfinite(m.vox[1])&&std::isfinite(m.vox[2]))))
         return fail(std::string("bad voxel size '")+voxArg+"' (expected vx,vy,vz > 0)");
