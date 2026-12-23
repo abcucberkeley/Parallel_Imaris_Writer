@@ -1,7 +1,8 @@
 // The direct engine (src/engine.h) against ImarisWriter, whose file it must write but for the chunks' places:
-//   - the arithmetic (src/enginekernels.h): the box average equal to ImarisWriter's float sum for every stride, both
-//     sample types and the values 0 and the maximum, the SSE2 forms equal to the scalar ones, the byte shuffle, the
-//     value counts, also when their 32-bit tables fill up (a small limit stands in for 2^32);
+//   - the arithmetic (src/enginekernels.h): the box average equal to ImarisWriter's float sum for every stride and
+//     sample type and the values 0 and the maximum, for uint32 and float32 also averages that round to 2^32, NaN and
+//     infinities, the SSE2 forms equal to the scalar ones, the byte shuffles, the value counts of uint8 and uint16, also
+//     when their 32-bit tables fill up (a small limit stands in for 2^32);
 //   - whole files, engine and ImarisWriter (PIW_ENGINE=iw) in one process, equal by imsCompare: every chunk's bytes,
 //     histogram, attribute and the thumbnail. Sizes of 1 to 3 chunks and one voxel less or more along each axis, thin
 //     and small images, 1 to 3 channels and time points, blocks that do and do not fit the chunks, 1 to 24 threads,
@@ -20,7 +21,7 @@
 //   - the ways of writing (PIW_ENGINE_IO: through the page cache, past it, and with the first direct write refused)
 //     give equal files; a cancel at any poll and a failed write in each end at once, with no file and no thread left.
 // PIW_ENGINETEST_LONG=1 runs the long matrix (several times the time): uint8 through every image too, larger Zarr
-// inputs, more thread counts, more chunks held up, more failed allocations.
+// inputs, more thread counts, more chunks held up, more failed allocations, 10^8 averages of each kind of box.
 // Reports "skipped" (exit status 77) on Windows, where the engine is not built.
 //   usage: engineTest <path-to-parallelimariswriter (not used)> [workdir]
 //          engineTest --write <file> <seed> [<poll to be killed at>]   (the tests' second process)
@@ -32,6 +33,7 @@ int main(){ std::printf("the direct engine is not built on Windows: skipped\n");
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -64,6 +66,7 @@ namespace fs = std::filesystem;
 using namespace piw::detail;
 
 static int gFailures = 0, gChecks = 0;
+static bool gLong = false;     // PIW_ENGINETEST_LONG=1
 static int gEngineFiles = 0;   // written while the engine's threads were seen
 static void check(bool ok, const std::string& what){
     ++gChecks;
@@ -195,9 +198,96 @@ template<class T> static void kernelTests(){
     check(zeros, "the all-zero test");
 }
 
+// ---- uint32 and float32 ----
+
+static uint32_t castAverage(float v, uint32_t){ return v < 4294967296.0f ? (uint32_t)v : 4294967295u; }   // as AverageToVoxel
+static float castAverage(float v, float){ return v; }
+static bool sameVoxel(uint32_t a, uint32_t b){ return a == b; }
+static bool sameVoxel(float a, float b){ return memcmp(&a, &b, 4) == 0 || (a != a && b != b); }   // a NaN's bits are the compiler's choice
+static void fillWide(std::vector<uint32_t>& v, int kind, std::mt19937& rng){
+    for(uint32_t& u : v){
+        const uint32_t r = rng();
+        u = kind == 0 ? r : kind == 1 ? 4294967295u - r % 400 : kind == 2 ? (r % 5 ? 4294967295u : r) : kind == 3 ? 2147483648u + r % 512 - 256 :
+            kind == 4 ? 16777216u + r % 64 - 32 : r % 1000;
+    }
+}
+static void fillWide(std::vector<float>& v, int kind, std::mt19937& rng){
+    for(float& f : v){
+        const uint32_t r = rng();
+        if(kind == 0) memcpy(&f, &r, 4);                                                                  // any float
+        else if(kind == 1) f = (float)(r % 100000)*0.37f - 9000;
+        else if(kind == 2) f = std::ldexp((float)(r % 4096), (int)(r >> 12)%60 - 30)*(r >> 31 ? 1.0f : -1.0f);
+        else if(kind == 3) f = r % 50 == 0 ? INFINITY : r % 50 == 1 ? -INFINITY : r % 50 == 2 ? NAN : (float)(r % 977);
+        else if(kind == 4) f = std::ldexp((float)(r % 1000), -149);                                      // denormals
+        else f = r % 3 ? -0.0f : 3.4028235e38f*(r % 2 ? 1.0f : -1.0f);
+    }
+}
+template<class T, int SX, int SY, int SZ> static bool wideScalarEqual(const T* in, size_t row, size_t plane, const T* want, size_t n){
+    std::vector<T> b(n);
+    averageRowFloatScalar<T, SX, SY, SZ>(in, row, plane, b.data(), n);
+    for(size_t i = 0; i < n; ++i) if(!sameVoxel(b[i], want[i])) return false;
+    return true;
+}
+template<class T> static void wideKernelTests(const char* name){
+    std::printf("[arithmetic, %s]\n", name);
+    std::mt19937 rng(7);
+    const uint64_t most = gLong ? 100000000 : 300000;   // output voxels of each kind of box
+    for(int k = 0; k < 8; ++k){
+        const int s[3] = {1 + (k & 1), 1 + (k >> 1 & 1), 1 + (k >> 2 & 1)};
+        uint64_t done = 0, wrong = 0, wrongScalar = 0;
+        for(int i = 0; done < most; ++i){
+            const uint64_t out[3] = {1 + rng() % (i % 2 ? 40 : 300), 1 + rng() % 8, 1 + rng() % 4}, count[3] = {out[0]*s[0], out[1]*s[1], out[2]*s[2]};
+            const size_t row = count[0] + rng() % 5, plane = row*(count[1] + rng() % 2);
+            std::vector<T> in(plane*count[2]);
+            fillWide(in, i % 6, rng);
+            const size_t outRow = out[0] + rng() % 4, outPlane = outRow*(out[1] + 1);
+            std::vector<T> got(outPlane*out[2], (T)7), want(got);
+            averageBlock(s, in.data(), row, plane, count, got.data(), outRow, outPlane);
+            for(uint64_t z = 0; z < out[2]; ++z) for(uint64_t y = 0; y < out[1]; ++y){
+                const T* const from = &in[y*s[1]*row + z*s[2]*plane];
+                T* const to = &want[y*outRow + z*outPlane];
+                for(uint64_t x = 0; x < out[0]; ++x){
+                    float sum = 0;
+                    for(int c = 0; c < s[2]; ++c) for(int b = 0; b < s[1]; ++b) for(int a = 0; a < s[0]; ++a) sum += (float)from[x*s[0] + a + b*row + c*plane];
+                    to[x] = castAverage(sum/(float)(s[0]*s[1]*s[2]), T());
+                }
+                const bool scalar = k == 1 ? wideScalarEqual<T, 2, 1, 1>(from, row, plane, to, (size_t)out[0]) :
+                                    k == 3 ? wideScalarEqual<T, 2, 2, 1>(from, row, plane, to, (size_t)out[0]) :
+                                    k == 5 ? wideScalarEqual<T, 2, 1, 2>(from, row, plane, to, (size_t)out[0]) :
+                                    k == 7 ? wideScalarEqual<T, 2, 2, 2>(from, row, plane, to, (size_t)out[0]) : true;
+                wrongScalar += !scalar;
+            }
+            for(size_t j = 0; j < got.size(); ++j) wrong += !sameVoxel(got[j], want[j]);
+            done += out[0]*out[1]*out[2];
+        }
+        const std::string box = std::string(name) + " average of " + std::to_string(s[0]) + "x" + std::to_string(s[1]) + "x" + std::to_string(s[2]);
+        check(wrong == 0, box + ": " + std::to_string(wrong) + " of " + std::to_string(done) + " are not ImarisWriter's");
+        check(wrongScalar == 0, box + ": the scalar form differs in " + std::to_string(wrongScalar) + " rows");
+    }
+}
+static void uint32MaximumTest(){
+    const uint64_t count[3] = {32, 2, 2};
+    const int s[3] = {2, 2, 2};
+    for(const uint32_t v : {4294967295u, 4294967168u, 4294967167u}){   // the last rounds down, to 4294967040
+        const std::vector<uint32_t> in(32*2*2, v);
+        std::vector<uint32_t> out(16);
+        averageBlock(s, in.data(), 32, 64, count, out.data(), 16, 16);
+        const uint32_t want = v == 4294967167u ? 4294967040u : 4294967295u;
+        check(std::count(out.begin(), out.end(), want) == 16, "the average of voxels of " + std::to_string(v) + " is " + std::to_string(out[0]));
+    }
+}
+
 static void shuffleTest(){
     std::mt19937 rng(6);
     bool same = true;
+    for(size_t n = 1; n < 100; ++n){
+        const std::vector<uint32_t> v = values<uint32_t>(n, Fill::Random, rng);
+        std::vector<uint8_t> a(4*n), b(4*n), c(4*n);
+        shuffleBytes(v.data(), n, a.data());
+        shuffleBytesScalar(v.data(), n, b.data());
+        imscore::shuffleN((const uint8_t*)v.data(), 4*n, 4, c.data());
+        same = same && a == b && a == c;
+    }
     for(size_t n = 1; n < 100; ++n){
         const std::vector<uint16_t> v = values<uint16_t>(n, Fill::Random, rng);
         std::vector<uint8_t> a(2*n), b(2*n), c(2*n);
@@ -300,8 +390,6 @@ static void compareFiles(const fs::path& iw, const fs::path& engine, const std::
     check(same, what + ": not ImarisWriter's file");
     if(!same) imsPrintReport(report, stdout, 10);
 }
-
-static bool gLong = false;   // PIW_ENGINETEST_LONG=1
 
 typedef std::array<uint64_t, 3> Dims;
 static std::string text(const Dims& d){ return std::to_string(d[0]) + "x" + std::to_string(d[1]) + "x" + std::to_string(d[2]); }
@@ -1041,6 +1129,9 @@ int main(int argc, char** argv){
     gLong = longRun && std::strcmp(longRun, "1") == 0;
     kernelTests<uint8_t>();
     kernelTests<uint16_t>();
+    wideKernelTests<uint32_t>("uint32");
+    wideKernelTests<float>("float32");
+    uint32MaximumTest();
     shuffleTest();
     sizeTests<uint16_t>(work);
     sizeTests<uint8_t>(work);
