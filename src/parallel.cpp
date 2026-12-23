@@ -313,13 +313,15 @@ static Status storeMono(const Manifest& m,const std::string& wd,int r,int c,int 
 }
 #endif
 
-// The region [lo, hi) of a Zarr as T, malloc'd. Its own shape and sample size are checked: a read past the end of
-// a Zarr that is smaller than the manifest's image (another size, or replaced since) gives zeros, not an error.
-static Status readZarrRegion(const std::string& path,size_t elem,const bpSize lo[3],const bpSize hi[3],void** out){
+static std::string sampleType(std::string t);   // below, at setup
+// The region [lo, hi) of a Zarr of the sample type dtype (the manifest's), malloc'd. Its own shape and type are checked:
+// a read past the end of a Zarr that is smaller than the region (replaced since the plan) gives zeros, not an error, and
+// one of int16 or float16 gives its bytes. A larger one is not noticed: the manifest does not hold the inputs' shapes.
+static Status readZarrRegion(const std::string& path,const std::string& dtype,const bpSize lo[3],const bpSize hi[3],void** out){
     std::string why;
     try{
         zarr Z(path);
-        if(Z.get_ndims()!=3||Z.get_shape(0)<hi[0]||Z.get_shape(1)<hi[1]||Z.get_shape(2)<hi[2]||Z.dtypeBytes()!=elem)
+        if(Z.get_ndims()!=3||Z.get_shape(0)<hi[0]||Z.get_shape(1)<hi[1]||Z.get_shape(2)<hi[2]||sampleType(Z.get_dtype())!=dtype)
             return Status::fail("cannot read "+path+": it does not have the size and sample type of the plan's images");
         *out=parallelReadZarrWriteWrapper(Z,true,{lo[0],lo[1],lo[2]},{hi[0],hi[1],hi[2]});
     }
@@ -346,7 +348,7 @@ template<class T> static Status workTileT(const Manifest& m,const std::string& w
     if(r==0){
         const bpSize ex=std::min(to[0]+td[0],m.X),ey=std::min(to[1]+td[1],m.Y),ez=std::min(to[2]+td[2],m.Z), rx=ex-to[0],ry=ey-to[1],rz=ez-to[2];
         const bpSize lo[3]={m.org[0]+to[0],m.org[1]+to[1],m.org[2]+to[2]}, hi[3]={m.org[0]+ex,m.org[1]+ey,m.org[2]+ez}; void* got=NULL;
-        const Status rs=readZarrRegion(zarrAt(m,c,t),sizeof(T),lo,hi,&got); if(!rs.ok()) return rs;
+        const Status rs=readZarrRegion(zarrAt(m,c,t),m.dtype,lo,hi,&got); if(!rs.ok()) return rs;
         Vox<T> reg((T*)got,free);
         if(rx==td[0]&&ry==td[1]&&rz==td[2]) tile=std::move(reg);   // the whole tile is inside the image
         else { tile=newVox<T>(nv); if(!tile) return Status::fail("out of memory");
@@ -800,6 +802,40 @@ static std::string listZarrs(const std::string& folder,const std::string& patter
     const int err=errno; closedir(d); std::sort(out.begin(),out.end());
     return err?"cannot read the folder "+folder+": "+strerror(err):"";
 }
+// The sample type of a dtype (NumPy's typestr after a byte-order mark): uint8, uint16, uint32, float32; "" = another.
+static std::string sampleType(std::string t){
+    if(!t.empty()&&(t[0]=='<'||t[0]=='>'||t[0]=='|')) t.erase(0,1);
+    return t=="u1"?"uint8":t=="u2"?"uint16":t=="u4"?"uint32":t=="f4"?"float32":"";
+}
+struct ZarrInfo { uint64_t ndims=0,shape[3]={0,0,0},elem=0; std::string dtype,error; };
+static ZarrInfo zarrInfo(const std::string& path){
+    ZarrInfo i;
+    try{ zarr Z(path.c_str()); i.ndims=Z.get_ndims(); i.elem=Z.dtypeBytes(); i.dtype=Z.get_dtype();
+        if(i.ndims==3) for(int a=0;a<3;a++) i.shape[a]=Z.get_shape(a); }
+    catch(const std::string& e){ i.error="cannot open "+path+": "+e; }
+    catch(const std::exception& e){ i.error="cannot open "+path+": "+e.what(); }
+    catch(...){ i.error="cannot open "+path; }
+    return i;
+}
+// Sets the plan's shape and sample type from its first zarr; every other one must have the same (the converter's rule).
+// The metadata files are read by up to omp_get_max_threads() threads: a series can have hundreds.
+static Status readInputs(Manifest& m){
+    const long n=(long)m.zarrs.size(); std::vector<ZarrInfo> in((size_t)n);
+    #pragma omp parallel for schedule(dynamic) if(n>1) num_threads((int)std::min(n,(long)omp_get_max_threads()))
+    for(long i=0;i<n;i++) in[(size_t)i]=zarrInfo(m.zarrs[(size_t)i]);
+    const ZarrInfo& f=in[0]; const std::string& first=m.zarrs[0];
+    auto size=[](const ZarrInfo& i){ return std::to_string(i.shape[0])+"x"+std::to_string(i.shape[1])+"x"+std::to_string(i.shape[2]); };
+    auto type=[](const ZarrInfo& i){ const std::string t=sampleType(i.dtype); return t.empty()?i.dtype:t; };
+    for(long k=0;k<n;k++){ const ZarrInfo& i=in[(size_t)k]; const std::string& p=m.zarrs[(size_t)k];
+        if(!i.error.empty()) return Status::fail(i.error);
+        if(i.ndims!=3) return Status::fail(p+" has "+std::to_string(i.ndims)+" dimensions; only 3-D arrays are supported");
+        if(!i.shape[0]||!i.shape[1]||!i.shape[2]) return Status::fail(p+" has an empty shape");
+        if(sampleType(i.dtype).empty()) return Status::fail(p+" has samples of type '"+i.dtype+"'; only uint8, uint16, uint32 and float32 data are supported");
+        if(type(i)!=type(f)) return Status::fail(p+" has sample type "+type(i)+" but "+first+" has "+type(f)+"; every input must have the same sample type");
+        if(size(i)!=size(f)) return Status::fail(p+" is "+size(i)+" but "+first+" is "+size(f)+"; every input must have the same size"); }
+    m.X=f.shape[0]; m.Y=f.shape[1]; m.Z=f.shape[2]; m.elem=f.elem; m.dtype=sampleType(f.dtype);
+    return Status();
+}
 static int doSetup(int argc,char** argv){
     std::string folder=argv[2],patterns=argv[3],wd=argv[4];
     // [vx,vy,vz] then --store mono|packs and the converter's metadata options (--name value or --name=value);
@@ -840,22 +876,7 @@ static int doSetup(int argc,char** argv){
     m.nT=(int)perCh[0].size();
     for(int c=0;c<m.nC;c++) if((int)perCh[c].size()!=m.nT){ fprintf(stderr,"channel '%s' has %zu timepoints, expected %d\n",pats[c].c_str(),perCh[c].size(),m.nT); return 1; }
     m.zarrs.resize((size_t)m.nC*m.nT); for(int c=0;c<m.nC;c++)for(int t=0;t<m.nT;t++) m.zarrs[(size_t)c*m.nT+t]=perCh[c][t];
-    std::string ztype;
-    try{ zarr Z(zarrAt(m,0,0).c_str()); m.X=Z.get_shape(0); m.Y=Z.get_shape(1); m.Z=Z.get_shape(2); m.elem=Z.dtypeBytes(); ztype=Z.get_dtype(); }
-    catch(const std::string& e){ return fail("cannot open "+zarrAt(m,0,0)+": "+e); }
-    catch(const std::exception& e){ return fail("cannot open "+zarrAt(m,0,0)+": "+e.what()); }
-    if(!m.X||!m.Y||!m.Z) return fail(zarrAt(m,0,0)+" has an empty shape");
-    {   // the sample type from the dtype (NumPy's typestr after a byte-order mark): uint8, uint16, uint32 or float32
-        std::string tk=ztype; if(!tk.empty()&&(tk[0]=='<'||tk[0]=='>'||tk[0]=='|')) tk.erase(0,1);
-        m.dtype=tk=="u1"?"uint8":tk=="u2"?"uint16":tk=="u4"?"uint32":tk=="f4"?"float32":"";
-        if(m.dtype.empty()) return fail(zarrAt(m,0,0)+" has samples of type '"+ztype+"'; only uint8, uint16, uint32 and float32 data are supported");
-    }
-    for(const std::string& f:m.zarrs){   // every other Zarr is like the first
-        try{ zarr Z(f); if(Z.get_ndims()!=3||Z.get_shape(0)!=m.X||Z.get_shape(1)!=m.Y||Z.get_shape(2)!=m.Z||Z.get_dtype()!=ztype)
-                return fail(f+" does not have the size and sample type of "+zarrAt(m,0,0)+"; every input must have the same"); }
-        catch(const std::string& e){ return fail("cannot open "+f+": "+e); }
-        catch(const std::exception& e){ return fail("cannot open "+f+": "+e.what()); }
-    }
+    Status s=readInputs(m); if(!s.ok()) return fail(s);
     m.vox[0]=m.vox[1]=m.vox[2]=0.108f;   // the single-node converter's default
     if(voxArg&&(sscanf(voxArg,"%g,%g,%g",&m.vox[0],&m.vox[1],&m.vox[2])!=3||!(m.vox[0]>0&&m.vox[1]>0&&m.vox[2]>0&&std::isfinite(m.vox[0])&&std::isfinite(m.vox[1])&&std::isfinite(m.vox[2]))))
         return fail(std::string("bad voxel size '")+voxArg+"' (expected vx,vy,vz > 0)");
@@ -864,7 +885,7 @@ static int doSetup(int argc,char** argv){
     { std::string e=imsmeta::resolveMetadata(mo,m.meta); if(!e.empty()) return fail(e); }
     bpSize chunkBytes=chunkBudgetBytes();   // only the BLOCK budget changes; the pyramid (level count) is unchanged
     m.lev=makeLevels(m.X,m.Y,m.Z,m.elem,cap,chunkBytes,(bpSize)m.nT);   // the block layout of an nT-timepoint file
-    Status s=makeDirs(wd+"/chunks"); if(!s.ok()) return fail(s);
+    s=makeDirs(wd+"/chunks"); if(!s.ok()) return fail(s);
     s=writeManifest(wd,m); if(!s.ok()) return fail(s);
     long total=0; printf("setup: %llux%llux%llu elem=%llu, %d channels, %d timepoints, %zu levels, %s store\n",(unsigned long long)m.X,(unsigned long long)m.Y,(unsigned long long)m.Z,(unsigned long long)m.elem,m.nC,m.nT,m.lev.size(),
                          m.store=="mono"?"single-file":"packs");

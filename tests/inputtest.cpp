@@ -1,16 +1,18 @@
 // Inputs that are not all alike, that change during a run, or that cannot be read whole: the right voxels or an error.
-//   usage: inputTest <path-to-parallelimariswriter> [workdir [box|swap|tiles|folders|ims [number of a box case]]]
+//   usage: inputTest <path-to-parallelimariswriter> [workdir [box|swap|tiles|setup|folders|ims [number of a box case]]]
 //   1. a bounding box over inputs of different sizes (channels or time points with more or fewer rows, columns and
 //      pages): uint8, uint16, uint32 and float32, striped and tiled TIFFs, LZW, zstd and zlib, an ImageJ stack in one
 //      directory beside multi-directory files, and Zarrs; whole and with -C; through piw::convert (the direct engine
 //      and ImarisWriter), the program and the cluster steps: every voxel of every channel and time point.
 //      Through 1.4.0 the first input's rows and columns were taken for every TIFF's.
 //   2. an input replaced by one of another size or type between the check and its read: an error, no output.
-//   3. tile plans: Zarrs of different sizes under a box, setup's refusal of them, a Zarr replaced after the plan.
+//   3. tile plans: Zarrs of different sizes under a box, a Zarr replaced after the plan by a smaller one or one of another
+//      type; setup: one sample type written in two ways ("|u1" and "<u1", "<u2" and ">u2") converts, Zarrs of other sizes,
+//      types and dimensions are refused.
 //   4. folders: a listing that fails part-way (a readdir of this program's, not on Windows), a folder given twice under
 //      two spellings or through a link, and names that begin with "._" (macOS's side files), which are no inputs.
 //   5. reading .ims files of other programs: an external link to a part that is missing, big-endian samples, fewer
-//      voxels than ImageSizeX/Y/Z say, chunks that are not stored with a fill value other than 0.
+//      voxels than ImageSizeX/Y/Z say (along each axis), chunks that are not stored with a fill value other than 0.
 // Portable; the cluster steps of a time series are not run on Windows, where they are not supported.
 #include <algorithm>
 #include <cerrno>
@@ -190,6 +192,18 @@ static std::string writeInput(const fs::path& stem, const Image& v, const std::s
             check(false, "writing " + path);
     }
     return path;
+}
+
+// Replaces text in a Zarr's .zarray: its samples are then of another type, or have their bytes in another order.
+static void editZarray(const std::string& path, const std::string& from, const std::string& to){
+    std::string text = readText(fs::path(path)/".zarray");
+    const size_t at = text.find(from);
+    check(at != std::string::npos, from + " in " + path + "/.zarray");
+    if(at != std::string::npos) std::ofstream(fs::path(path)/".zarray", std::ios::binary | std::ios::trunc) << text.replace(at, from.size(), to);
+}
+static Image swapped(Image v){   // the bytes of every sample turned round
+    for(size_t i = 0; i < v.data.size(); i += v.bytes) std::reverse(v.data.begin() + i, v.data.begin() + i + v.bytes);
+    return v;
 }
 
 // ---- checks ----
@@ -374,11 +388,11 @@ static void tileTests(const std::string& exe, const fs::path& work){
     for(int i = 0; i < 6; ++i) p.convert.boundingBox[i] = box[i];
     for(int i = 0; i < 3; ++i) p.tileSize[i] = 64;
     piw::ClusterTaskOptions to; to.numThreads = 2;
-    auto runAll = [&](const std::string& wd, long* failed){
+    auto runAll = [&](const std::string& wd, long* failed, const std::function<void()>& replace = nullptr){
         piw::ClusterPlan plan;
         p.workdir = wd; p.convert.outputFile = wd + ".ims";
         piw::Status s = piw::clusterPlan(p, &plan);
-        if(failed){ writeInput(in/"CamA_t1", image("uint16", 40, 45, 9, 3), "zarr"); }   // smaller than the plan's box
+        if(replace) replace();
         for(const piw::ClusterStage& st : plan.stages) for(long i = 0; s.ok() && i < st.tasks; ++i){
             s = piw::clusterTask(wd, st.name, i, to);
             if(!s.ok() && failed) *failed = i;
@@ -394,10 +408,98 @@ static void tileTests(const std::string& exe, const fs::path& work){
     const std::string text = readText(dir/"setup.log");
     check(rc == 1 && text.find("ERROR: ") != std::string::npos && text.find("CamA_t1") != std::string::npos && !fs::exists(dir/"wd2"/"manifest.json"),
           "an error that names the file, no workdir (" + text + ")");
-    std::printf("[a Zarr replaced by a smaller one after the plan]\n");
-    long failed = -1;
-    s = runAll((dir/"wd3").string(), &failed);
-    check(!s.ok() && failed >= 0 && s.message.find("CamA_t1") != std::string::npos, "its task fails and names the file (" + s.message + ")");
+    std::printf("[a Zarr replaced after the plan]\n");
+    const std::string t1 = (in/"CamA_t1").string() + ".zarr";
+    auto other = [&](const std::string& type, uint64_t rows, uint64_t cols, uint64_t pages, const char* dtype){
+        writeInput(in/"CamA_t1", image(type, rows, cols, pages, 3), "zarr");
+        if(dtype) editZarray(t1, "\"<u2\"", dtype);
+    };
+    const std::vector<std::pair<std::string, std::function<void()> > > replacements = {   // (the box ends at 40, 45, 12)
+        {"fewer rows", [&]{ other("uint16", 39, 45, 14, NULL); }}, {"fewer columns", [&]{ other("uint16", 48, 44, 14, NULL); }},
+        {"fewer pages", [&]{ other("uint16", 48, 45, 11, NULL); }}, {"uint8", [&]{ other("uint8", 48, 45, 14, NULL); }},
+        {"uint32", [&]{ other("uint32", 48, 45, 14, NULL); }}, {"int16", [&]{ other("uint16", 48, 45, 14, "\"<i2\""); }},
+        {"float16", [&]{ other("uint16", 48, 45, 14, "\"<f2\""); }}};
+    int n = 3;
+    for(const auto& r : replacements){
+        writeInput(in/"CamA_t1", b, "zarr");
+        long failed = -1;
+        const std::string wd = (dir/("wd" + std::to_string(n++))).string();
+        s = runAll(wd, &failed, r.second);
+        check(!s.ok() && failed >= 0 && s.message.find("CamA_t1") != std::string::npos && !fs::exists(wd + ".ims"),
+              r.first + ": its task fails and names the file (" + s.message + ")");
+    }
+    writeInput(in/"CamA_t1", b, "zarr");   // the same samples in the other byte order are no other type
+    s = runAll((dir/"wd_order").string(), NULL, [&]{ writeInput(in/"CamA_t1", swapped(b), "zarr"); editZarray(t1, "\"<u2\"", "\">u2\""); });
+    why = s.message;
+    check(s.ok() && holds(dir/"wd_order.ims", 0, 0, a, box, why) && holds(dir/"wd_order.ims", 1, 0, b, box, why), "big-endian: converted right (" + why + ")");
+}
+// setup: Zarrs of one size and type whose metadata writes the type in two ways are one series; others are refused.
+static void setupTests(const std::string& exe, const fs::path& work){
+    const fs::path dir = work/"setup";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const uint64_t whole[6] = {0, 0, 0, 40, 50, 12};
+    auto setup = [&](const fs::path& in, const char* store){
+        return runExe(exe, "setup \"" + native(in) + "\" CamA \"" + native(in/"wd") + "\" 64,64,64 --store " + store, in/"setup.log");
+    };
+    std::printf("[setup of one sample type, written in two ways]\n");
+    const struct { const char *name, *type, *from, *to; } marks[] = {
+        {"u1", "uint8", "\"|u1\"", "\"<u1\""}, {"u2", "uint16", "\"<u2\"", "\">u2\""}};
+    for(const auto& k : marks) for(int odd = 0; odd < 2; ++odd){   // the one that is written differently: the first, the second
+        const fs::path in = dir/(std::string(k.name) + "_" + std::to_string(odd));
+        fs::create_directories(in);
+        const Image v[2] = {image(k.type, 40, 50, 12, 1), image(k.type, 40, 50, 12, 2)};
+        for(int t = 0; t < 2; ++t){
+            const std::string path = writeInput(in/("CamA_t" + std::to_string(t)), t == odd && v[t].bytes == 2 ? swapped(v[t]) : v[t], "zarr");
+            if(t == odd) editZarray(path, k.from, k.to);
+        }
+        const std::string name = std::string(k.from) + " and " + k.to + (odd ? "" : ", the other way round");
+#ifdef _WIN32
+        if(v[0].bytes == 1){   // no tile tasks: uint8 needs the single file
+            check(setup(in, "packs") == 0, name + ": planned (" + readText(in/"setup.log") + ")");
+            continue;
+        }
+        const char* const store = "packs";
+#else
+        const char* const store = v[0].bytes == 1 ? "mono" : "packs";
+#endif
+        const std::string wd = "\"" + native(in/"wd") + "\"";
+        const bool ran = setup(in, store) == 0 && runExe(exe, "worker " + wd + " 0 0 2", in/"worker.log") == 0 &&
+                         runExe(exe, "monitor " + wd + " \"" + native(in/"out.ims") + "\"", in/"monitor.log") == 0;
+        std::string why;
+        check(ran && holds(in/"out.ims", 0, 0, v[0], whole, why) && holds(in/"out.ims", 1, 0, v[1], whole, why),
+              name + ": converted right (" + why + readText(in/"setup.log") + ")");
+    }
+    std::printf("[setup of Zarrs that are no series]\n");
+    const struct { const char *name, *type; uint64_t rows, cols, pages; const char *from, *to, *want; } others[] = {
+        {"rows", "uint16", 41, 50, 12, NULL, NULL, "every input must have the same size"},
+        {"cols", "uint16", 40, 49, 12, NULL, NULL, "every input must have the same size"},
+        {"pages", "uint16", 40, 50, 13, NULL, NULL, "every input must have the same size"},
+        {"uint8", "uint8", 40, 50, 12, NULL, NULL, "every input must have the same sample type"},
+        {"uint32", "uint32", 40, 50, 12, NULL, NULL, "every input must have the same sample type"},
+        {"int16", "uint16", 40, 50, 12, "\"<u2\"", "\"<i2\"", "has samples of type '<i2'"},
+        {"4-D", NULL, 0, 0, 0, NULL, NULL, "has 4 dimensions; only 3-D arrays are supported"}};
+    for(const auto& k : others) for(int odd = 0; odd < 2; ++odd){
+        const fs::path in = dir/(std::string(k.name) + "_" + std::to_string(odd));
+        fs::create_directories(in);
+        writeInput(in/("CamA_t" + std::to_string(1 - odd)), image("uint16", 40, 50, 12, 1), "zarr");
+        const fs::path stem = in/("CamA_t" + std::to_string(odd));
+        if(k.type){
+            const std::string path = writeInput(stem, image(k.type, k.rows, k.cols, k.pages, 2), "zarr");
+            if(k.from) editZarray(path, k.from, k.to);
+        }
+        else{
+            const fs::path path = stem.string() + ".zarr";
+            fs::create_directories(path);
+            std::ofstream(path/".zarray") << "{\"zarr_format\": 2, \"shape\": [40, 50, 12, 1], \"chunks\": [16, 16, 16, 1], \"dtype\": \"<u2\", "
+                                             "\"compressor\": null, \"fill_value\": 0, \"filters\": null, \"order\": \"F\"}";
+        }
+        const int rc = setup(in, "packs");
+        const std::string text = readText(in/"setup.log");
+        const std::string named = "CamA_t" + std::to_string(odd) + ".zarr";
+        check(rc == 1 && text.find("ERROR: ") != std::string::npos && text.find(k.want) != std::string::npos && text.find(named) != std::string::npos &&
+              !fs::exists(in/"wd"/"manifest.json"), std::string(k.name) + (odd ? ", the second" : ", the first") + ": refused (" + text + ")");
+    }
 }
 
 static void folderTests(const std::string& exe, const fs::path& work){
@@ -511,7 +613,7 @@ static void writeIms(const fs::path& path, hid_t fileType, hid_t memType, const 
 }
 
 template<class T> static void imsTypeTests(const fs::path& dir, const char* name, piw::DataType type, hid_t little, hid_t big, hid_t native){
-    const hsize_t extent[3] = {10, 20, 40}, shorter[3] = {10, 20, 32};
+    const hsize_t extent[3] = {10, 20, 40};
     std::vector<T> want(10*20*40), got(want.size());
     for(size_t z = 0; z < 10; ++z) for(size_t y = 0; y < 20; ++y) for(size_t x = 0; x < 40; ++x)
         want[x + 40*y + 800*z] = (T)((x + 100*y + 10000*z)%60000 + 1);
@@ -528,9 +630,13 @@ template<class T> static void imsTypeTests(const fs::path& dir, const char* name
     writeIms(f, big, native, extent, NULL, want.data(), false);
     s = read(f);
     check(s.ok() && got == want, std::string(name) + ", big-endian (" + s.message + ")");
-    writeIms(f, little, native, shorter, NULL, want.data(), false);
-    s = read(f);
-    check(s.code == piw::Code::ReadFailed, std::string(name) + ", Data smaller than ImageSizeX: an error (" + (s.ok() ? "none" : s.message) + ")");
+    const hsize_t shorter[3][3] = {{10, 20, 32}, {10, 19, 40}, {9, 20, 40}};
+    for(int i = 0; i < 3; ++i){
+        writeIms(f, little, native, shorter[i], NULL, want.data(), false);
+        s = read(f);
+        check(s.code == piw::Code::ReadFailed && s.message.find("fewer than its ImageSize") != std::string::npos,
+              std::string(name) + ", Data smaller than ImageSize" + "XYZ"[i] + ": an error (" + (s.ok() ? "none" : s.message) + ")");
+    }
     std::vector<T> sparse = want;
     for(const T fill : {(T)0, (T)201}) for(const hid_t order : {little, big}){
         for(size_t z = 0; z < 10; ++z) for(size_t y = 0; y < 20; ++y) for(size_t x = 0; x < 40; ++x)
@@ -581,6 +687,18 @@ static void imsTests(const fs::path& work){
                   (s.ok() ? std::to_string(info.timepoints) + " time points, " + std::to_string(info.channels) + " channels" : s.message) + ")");
         }
     }
+    // a level more in imsInfo's count, a channel more in verifyIms's, each a link into a file that is not there
+    for(const std::string object : {"/DataSet/ResolutionLevel 1", "/DataSetInfo/Channel 2"}){
+        const fs::path f = dir/"more.ims";
+        std::ofstream(f, std::ios::binary | std::ios::trunc) << std::ifstream(o.outputFile, std::ios::binary).rdbuf();
+        const hid_t h = H5Fopen(f.string().c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+        const bool made = H5Lcreate_external("gone.ims", object.c_str(), h, object.c_str(), H5P_DEFAULT, H5P_DEFAULT) >= 0;
+        H5Fclose(h);
+        const bool level = object.find("Level") != std::string::npos;
+        s = level ? piw::imsInfo(f.string(), info) : piw::verifyIms(f.string());
+        check(made && s.code == piw::Code::ReadFailed && s.message.find("could not open " + object) != std::string::npos && s.message.find("gone.ims") != std::string::npos,
+              std::string(level ? "imsInfo" : "verifyIms") + ", " + object + " in a file that is missing: an error that names it (" + (s.ok() ? "none" : s.message) + ")");
+    }
     std::printf("[.ims files with other byte orders, extents and fill values]\n");
     imsTypeTests<uint8_t>(dir, "uint8", piw::DataType::UInt8, H5T_STD_U8LE, H5T_STD_U8BE, H5T_NATIVE_UINT8);
     imsTypeTests<uint16_t>(dir, "uint16", piw::DataType::UInt16, H5T_STD_U16LE, H5T_STD_U16BE, H5T_NATIVE_UINT16);
@@ -598,6 +716,7 @@ int main(int argc, char** argv){
     if(part.empty() || part == "box") boxTests(exe, work, argc > 4 ? std::atoi(argv[4]) : -1);
     if(part.empty() || part == "swap") swapTests(work);
     if(part.empty() || part == "tiles") tileTests(exe, work);
+    if(part.empty() || part == "setup") setupTests(exe, work);
     if(part.empty() || part == "folders") folderTests(exe, work);
     if(part.empty() || part == "ims") imsTests(work);
     if(!gFailures) fs::remove_all(work);
