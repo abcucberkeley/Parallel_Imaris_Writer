@@ -193,9 +193,7 @@ def _metadata(channel_names, channel_colors, emission_wavelengths, excitation_wa
     elif isinstance(time_interval, (bool, np.bool_)) or not isinstance(time_interval, numbers.Real):
         raise TypeError(f'time_interval must be a number of seconds, not {time_interval!r}')
     else:
-        interval = float(time_interval)
-        if interval == 0:       # the library's "none given"
-            raise ValueError('time_interval must be greater than 0 (None: the default)')
+        interval = float(time_interval)         # 0 is the library's "none given"
     return dict(channel_names=names, channel_colors=colors,
                 emission_wavelengths=_numbers(emission_wavelengths, 'emission_wavelengths'),
                 excitation_wavelengths=_numbers(excitation_wavelengths, 'excitation_wavelengths'),
@@ -405,7 +403,7 @@ def write_ims(file_name, data, voxel_size=None, block_size=None, order='C', num_
     verbose: print the command line's lines (block and voxel sizes, the current volume).
     channel_names, channel_colors ((red, green, blue), 0 to 1), emission_wavelengths,
     excitation_wavelengths (nm): one per channel, for the file's metadata. time_interval: seconds
-    between time points (default 1); start_time: a datetime or 'YYYY-MM-DD HH:MM:SS[.mmm]' (local
+    between time points (None or 0: 1 s); start_time: a datetime or 'YYYY-MM-DD HH:MM:SS[.mmm]' (local
     time) of the first time point (default now).
 
     The file is written under a temporary name beside file_name (<stem>_<8 hex digits>.ims) and
@@ -733,7 +731,7 @@ def convert_to_ims(file_name, folders=None, channel_patterns=None, files=None, r
 
     channel_names default to the channel patterns (as the command line names them), else "Channel
     0", "Channel 1", ...; channel_colors, emission_wavelengths, excitation_wavelengths, time_interval
-    and start_time as write_ims takes them. Without time_interval the time points come from
+    and start_time as write_ims takes them. Without time_interval (None or 0) the time points come from
     "<n>msecAbs" in the file names, else 1 s apart; without start_time the first time point is the
     modification time of the first input. With the same options the file is the command line's.
     num_threads, progress, verbose and the temporary name as write_ims; no timepoints.txt is written.
@@ -803,9 +801,9 @@ def convert_dataset(data_paths, channel_patterns=('CamA_ch0', 'CamA_ch1', 'CamB_
     overwrite=False leaves an existing output as it is (its path is returned, nothing written);
     True replaces it (the folder's other files stay).
     Inputs of different sizes are refused (ValueError naming two of them) before anything is
-    written, unless input_bbox lies inside all of them. Two datasets with the same output (a
-    result_dir_name such as '../ims', or one folder given twice) are refused before any is
-    converted (ValueError naming both).
+    written, unless input_bbox lies inside all of them. Two different datasets with the same output
+    (a result_dir_name such as '../ims') are refused before any is converted (ValueError naming
+    both); one given twice is taken twice, and the second time overwrite applies.
 
     Returns the .ims paths, one per dataset (on Windows written with '/', as find_input_files
     gives the inputs): None for a dataset without matching files (with a
@@ -835,8 +833,8 @@ def convert_dataset(data_paths, channel_patterns=('CamA_ch0', 'CamA_ch1', 'CamB_
                    channel_names=channel_names, channel_colors=channel_colors,
                    emission_wavelengths=emission_wavelengths, excitation_wavelengths=excitation_wavelengths,
                    time_interval=time_interval, start_time=start_time)
-    # Every output first: two datasets must not share one (a folder that cannot be listed raises at its
-    # turn, after the datasets before it)
+    # Every output first: two different datasets must not share one (a folder that cannot be listed
+    # raises at its turn, after the datasets before it)
     outputs, owners = [], {}
     for folders in datasets:
         try:
@@ -849,10 +847,11 @@ def convert_dataset(data_paths, channel_patterns=('CamA_ch0', 'CamA_ch1', 'CamB_
             continue
         output = _slashes(os.path.join(folders[0], result_dir_name, os.path.splitext(first)[0] + '.ims'))
         file = os.path.normcase(os.path.realpath(output))
-        if file in owners:
-            raise ValueError(f'the datasets {owners[file]} and {folders[0]} would both be written to {output}: give them another '
+        dataset = [os.path.normcase(os.path.realpath(f)) for f in folders]
+        first_dataset, name = owners.setdefault(file, (dataset, ' + '.join(folders)))
+        if first_dataset != dataset:
+            raise ValueError(f'the datasets {name} and {" + ".join(folders)} would both be written to {output}: give them another '
                              'result_dir_name or convert them in separate calls')
-        owners[file] = folders[0]
         outputs.append(output)
     results = []
     for folders, output in zip(datasets, outputs):

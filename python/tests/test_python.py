@@ -21,7 +21,8 @@ Sections:
   dataset     convert_dataset as PetaKit5D's MATLAB dataset wrapper: the file and path of its command
               line (on Windows written with '/'), overwrite, result_dir_name, TIFF datasets, a missing match (None, a warning), a
               list of datasets and one in two folders, inputs of different sizes refused before any
-              output unless input_bbox lies inside all of them, two datasets with one output refused
+              output unless input_bbox lies inside all of them, two different datasets with one output
+              refused, one given twice taken twice
   axes        a (z, y, x) Zarr given as '~/...' keeps its axes; metadata that cannot be read, or an
               order that is neither C nor F, is an error in convert_to_ims, cluster_plan and
               convert_dataset, not a guess; arrays the library refuses give its error
@@ -87,6 +88,7 @@ from unittest import mock
 
 import numpy as np
 import parallel_imaris_writer as piw
+from parallel_imaris_writer import parallel_imaris_writer_wrappers as piw_wrappers
 from parallel_imaris_writer.parallel_imaris_writer import (pybind11_convert, pybind11_default_threads,
                                                            pybind11_find_input_files)
 
@@ -874,16 +876,23 @@ def test_dataset(tmp):
     raises(FileNotFoundError, lambda: piw.convert_dataset(os.path.join(tmp, 'none'), zarr_file=True),
            'a dataset folder that does not exist')
 
-    # Two datasets with one output: refused before anything is written
+    # Two different datasets with one output: refused before anything is written
     run1, run2 = (dataset(os.path.join(tmp, 'runs', n)) for n in ('run1', 'run2'))
-    for given, name, out in (([run1, run2], '../ims', os.path.join(tmp, 'runs', 'ims')),
-                             ([run1, run1 + '/'], 'twice', os.path.join(run1, 'twice'))):
+    opts = dict(channel_patterns=('CamA', 'CamB'), zarr_file=True)
+    for given in ([run1, run2], [[run1, run2], run1]):
         try:
-            r = piw.convert_dataset(given, channel_patterns=('CamA', 'CamB'), zarr_file=True, result_dir_name=name)
-            check(False, f'two datasets with one output ({name}): no exception, {r}')
+            r = piw.convert_dataset(given, result_dir_name='../ims', **opts)
+            check(False, f'two datasets with one output ({given}): no exception, {r}')
         except ValueError as e:
-            check(all(g in str(e) for g in given) and not os.path.exists(out),
+            check(run1 in str(e) and run2 in str(e) and
+                  not os.path.exists(os.path.join(tmp, 'runs', 'ims')),
                   f'two datasets with one output: ValueError naming both, nothing written ({e})')
+    # One dataset given twice: in turn, the second keeps or replaces the file as overwrite says
+    for overwrite in (False, True):
+        with mock.patch.object(piw_wrappers, 'convert_to_ims', wraps=piw_wrappers.convert_to_ims) as convert:
+            r = piw.convert_dataset([run1, run1 + '/'], result_dir_name=f'twice{overwrite}', overwrite=overwrite, **opts)
+        check(len(r) == 2 and all(os.path.isfile(p) for p in r) and convert.call_count == 1 + overwrite,
+              f'a dataset given twice, overwrite={overwrite}: converted {convert.call_count} times ({r})')
 
 
 # ---- axes
@@ -1352,6 +1361,12 @@ def test_metadata(tmp):
                   excitation_wavelengths=[488, 560], time_interval=2.5,
                   start_time=datetime.datetime(2026, 1, 2, 3, 4, 5))
     check(same_file(f, g), 'start_time as a datetime equals the text')
+    # 0 is "none given", as None: 1 s
+    g = os.path.join(tmp, 'm3.ims')
+    for interval in (0, 0.0, None):
+        piw.write_ims(g, a, time_interval=interval, start_time=START)
+        check(piw.ims_info(g)['time_points'] == ['2026-01-02 03:04:05', '2026-01-02 03:04:06', '2026-01-02 03:04:07'],
+              f'time_interval={interval}: 1 s ({piw.ims_info(g)["time_points"]})')
     h = os.path.join(tmp, 'default.ims')
     before = datetime.datetime.now().replace(microsecond=0)
     piw.write_ims(h, a[0, 0])
@@ -1362,7 +1377,7 @@ def test_metadata(tmp):
     raises(ValueError, lambda: piw.write_ims(h, a, start_time='yesterday'), 'a start time that is not one')
     raises(ValueError, lambda: piw.write_ims(h, a, channel_colors=[(2, 0, 0), (0, 0, 1)]), 'a color above 1')
     raises(TypeError, lambda: piw.write_ims(h, a, channel_colors=[1, 0, 0]), 'a color that is not a list of colors')
-    check(leftovers(tmp) == ['default.ims', 'm.ims', 'm2.ims'], 'refused metadata leaves nothing behind')
+    check(leftovers(tmp) == ['default.ims', 'm.ims', 'm2.ims', 'm3.ims'], 'refused metadata leaves nothing behind')
 
 
 # ---- locale
@@ -1428,7 +1443,6 @@ def test_errors(tmp):
     raises(ValueError, lambda: piw.write_ims(f, a, voxel_size=(1, -2, 3)), 'a negative voxel size')
     for v in (1e39, 1e-46):
         raises(ValueError, lambda: piw.write_ims(f, a, voxel_size=(1, 1, v)), f'a voxel size of {v} (no 32-bit float)')
-    raises(ValueError, lambda: piw.write_ims(f, a, time_interval=0), 'time_interval=0')
     raises(ValueError, lambda: piw.write_ims(f, a, voxel_size={'x': 1, 'y': 2}), 'a voxel size mapping without z')
     raises(ValueError, lambda: piw.write_ims(f, a, block_size=(0, 64, 64)), 'a block size of 0')
     raises(TypeError, lambda: piw.write_ims(f, a, block_size=(1.5, 64, 64)), 'a block size of 1.5')

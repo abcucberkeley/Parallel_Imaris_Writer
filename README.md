@@ -141,7 +141,7 @@ cppzarr.write_zarr('zyx_f.zarr', im)              # F order by default: say what
 piw.convert_to_ims('zyx_f.ims', files='zyx_f.zarr', input_axes='zyx')
 ````
 
-As PetaKit5D's MATLAB dataset wrapper: one `.ims` per dataset folder, in its `imaris` folder, named after the first input file (an existing one is kept unless `overwrite=True`; two datasets with the same output are refused); it returns the paths (on Windows written with `/`, as `find_input_files` gives them: see the command line's Input discovery):
+As PetaKit5D's MATLAB dataset wrapper: one `.ims` per dataset folder, in its `imaris` folder, named after the first input file (an existing one is kept unless `overwrite=True`; two different datasets with the same output are refused); it returns the paths (on Windows written with `/`, as `find_input_files` gives them: see the command line's Input discovery):
 ````
 outputs = piw.convert_dataset('data', channel_patterns=['CamA', 'CamB'], zarr_file=True,
                               voxel_size=(0.25, 0.108, 0.108))
