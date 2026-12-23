@@ -14,8 +14,8 @@
 //                 a stopped task runs when it is started again (Linux and macOS)
 //   locale      : with a comma as the decimal point (LC_NUMERIC) the files, read_ims's numbers and the command line's
 //                 are the C locale's: a conversion with wavelengths, a float32 series plan, setup's and monoinit's
-//                 voxel sizes; a plan's numbers with a decimal point of two bytes too (Linux and macOS). Skipped when
-//                 no such locale is installed
+//                 voxel sizes, linkparts' thumbnail; a plan's numbers with a decimal point of two bytes too (Linux and
+//                 macOS). Skipped when no such locale is installed
 //   voxel sizes : 0, inf and NaN are refused by convert, writeVolumes and plans
 //   stale parts : a task removes from /dev/shm the parts of killed processes, under the names of 1.4.0 too, and
 //                 leaves those of running ones and of another container's processes (Linux, when it stages there)
@@ -590,6 +590,21 @@ static void localeTests(const fs::path& work){
     std::vector<float> f(X*Y*Z);
     for(size_t i = 0; i < f.size(); ++i) f[i] = (float)(i%977)*0.37f + 0.125f;
     std::string texts[2][3];
+    // For linkparts: two channels' parts. The thumbnail's shape comes from their extents, all below 1, and its values
+    // from their ColorRange.
+    const fs::path link = work/"loc_link";
+    writeZarr(dir/"CamB_t0000.zarr", volume(9));
+    bool parts = run({"setup", native(dir), "CamA,CamB", native(link), "64,64,64", "0.0033,0.0047,0.0111", "--store", "packs"}) == 0;
+    fs::create_directories(link/"parts");
+    for(int c = 0; c < 2; ++c){
+        const std::vector<uint16_t> data = volume(c ? 9 : 7);
+        piw::WriteOptions o; piw::Volume v;
+        o.outputFile = native(link/"parts"/("part_t0_c" + std::to_string(c) + ".ims")); o.dataType = piw::DataType::UInt16;
+        o.size[0] = X; o.size[1] = Y; o.size[2] = Z; o.voxelSize[0] = 0.0033f; o.voxelSize[1] = 0.0047f; o.voxelSize[2] = 0.0111f;
+        v.data = data.data(); v.stride[0] = 1; v.stride[1] = X; v.stride[2] = X*Y;
+        parts = piw::writeVolumes(o, {v}).ok() && parts;
+    }
+    check(parts, "setup and the parts for linkparts");
     for(int k = 0; k < 2; ++k){
         if(k) commaLocale();
         const std::string n = k ? "comma" : "point";
@@ -615,6 +630,7 @@ static void localeTests(const fs::path& work){
         check(run(s) == 0, std::string(what) + "setup with the voxel size 0.5,0.25,1.5");
         texts[k][0] = fileText(work/("loc_wd_" + n)/"manifest.json");
         manifestNumbers(texts[k][0], what);
+        check(run({"linkparts", native(link), native(link/(n + ".ims")), "parts"}) == 0, std::string(what) + "linkparts");
 #ifndef _WIN32
         const std::string wd = (work/("loc_mono_" + n)).string(), out = (work/("loc_series_" + n + ".ims")).string();
         check(run({"monoinit", wd, "1", "1", "0.37,1,1", "--start-time", "2021-03-04 05:06:07"}) == 0, std::string(what) + "monoinit with the voxel size 0.37,1,1");
@@ -626,6 +642,7 @@ static void localeTests(const fs::path& work){
     }
     same(work/"loc_point"/"u16.ims", work/"loc_comma"/"u16.ims", "the conversions' files are the same");
     same(work/"loc_f32_point.ims", work/"loc_f32_comma.ims", "the float32 files are the same");
+    same(link/"point.ims", link/"comma.ims", "linkparts' files are the same, with their thumbnails");
     check(texts[0][0] == texts[1][0] && !texts[0][0].empty(), "setup's manifests are the same");
     check(texts[0][1] == texts[1][1], "monoinit's manifests are the same");
     std::setlocale(LC_NUMERIC, "C");
