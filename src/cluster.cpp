@@ -601,20 +601,20 @@ Status clusterFinish(const std::string& workdir,const std::string& outputFile,co
         if(singleFile(pf)){
             MonoFinishOptions mo; mo.workdir=pf.wd; mo.outputFile=res.outputFile; mo.verify=options.verify; mo.numThreads=options.numThreads;
             s=monoFinish(mo,&res);
-            if(s.ok()&&!res.alreadyFinished){ std::string sd=pf.wd+"/stage";   // parts that killed tasks left in the workdir
+            if(s.ok()&&!res.alreadyFinished) try{ std::string sd=pf.wd+"/stage";   // parts that killed tasks left in the workdir
 #ifndef _WIN32
                 DIR* d=opendir(sd.c_str()); struct dirent* e;
                 if(d){ const std::unique_ptr<DIR,int(*)(DIR*)> close(d,closedir);
                     while((e=readdir(d))) if(!strncmp(e->d_name,"piw_part_",9)) unlink((sd+"/"+e->d_name).c_str());
                     rmdir(sd.c_str()); }
 #endif
-            }
+            }catch(const std::exception&){}   // no memory left: the file is complete all the same
         }
         else{
             s=detail::packsFinish(pf.wd,res.outputFile);
             res.totalSeconds=seconds()-t0;
         }
-        if(result) *result=res;
+        if(result) *result=std::move(res);   // (needs no memory: the file has its name)
         return s;
     }
     catch(const std::exception& e){ return internalError(e); }

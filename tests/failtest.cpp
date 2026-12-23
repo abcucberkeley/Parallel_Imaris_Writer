@@ -398,9 +398,9 @@ static void clusterSteps(const std::string& exe, const std::string& shim, const 
     step("packs: a tile's chunks that cannot be asked about", task(wdp, "level0"), "refuse:1:.pack.tmp", "", true, "Too many open files");
     step("packs: a tile's chunks", task(wdp, "level0"), "", "", false);
     others(wdp);
-    lost("packs: the output", finish(wdp, outp), "late:1:packs.ims", "60");                       // closeOutput
+    lost("packs: the output", finish(wdp, outp), "late:1:packs.ims", "60");                       // Output::finish
     check(!fs::exists(outp), "the output of a failed finish was left");
-    leave(outp);
+    leave(outp); leave(outp.string() + ".partial");
     again("packs: the output", finish(wdp, outp), "packs.ims");
     step("verify", {"verify", outp.string()}, "", "", false);
 #ifdef __APPLE__

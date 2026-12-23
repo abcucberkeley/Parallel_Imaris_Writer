@@ -17,7 +17,8 @@
 //   - the partial file: of two conversions to one output at the same time (the second in a process of its own) the
 //     first goes on and the second is refused; where there are no locks the one that lost its file says so and leaves
 //     the other's alone; a partial file that is deleted or replaced during the run is an error too, never a file under
-//     the final name; one that a killed conversion left is replaced;
+//     the final name; one that a killed conversion left is replaced. A file that is adopted (the cluster steps' single
+//     file) has one owner at a time, also while its lock is changed;
 //   - the ways of writing (PIW_ENGINE_IO: through the page cache, past it, and with the first direct write refused)
 //     give equal files; a cancel at any poll and a failed write in each end at once, with no file and no thread left.
 // The whole files are uint8 and uint16; enginefloattest.cpp has those of float32 and uint32.
@@ -53,6 +54,7 @@ int main(){ std::printf("the direct engine is not built on Windows: skipped\n");
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 
@@ -1126,7 +1128,82 @@ static void partialFileTests(const fs::path& work){
     check(s.ok() && !fs::exists(partial), "over what a killed conversion left: " + s.message);
     if(s.ok()) compareFiles(first, out, "over what a killed conversion left");
     fs::remove(out);
+    // killed while the file was made, on NFS 3: it is there, empty and without permissions
+    std::ofstream(partial.string()).close(); fs::permissions(partial, fs::perms::none);
+    s = write(out, []{});
+    check(s.ok() && !fs::exists(partial), "over an empty file without permissions: " + s.message);
+    if(s.ok()) compareFiles(first, out, "over an empty file without permissions");
+    fs::remove(out);
+    std::ofstream(partial.string()) << "another program's"; fs::permissions(partial, fs::perms::none);
+    s = writeSame<uint16_t>(out.string(), kShared, 1, 1, {{64, 64, 64}}, v.data());
+    check((s.code == piw::Code::WriteFailed && !fs::exists(out) && fs::file_size(partial) == 17) || geteuid() == 0, "over another file without permissions: " + s.message);
+    fs::remove(partial); fs::remove(out);
+    if(geteuid() != 0){   // the same file, but its conversion runs, and sets the permissions a moment later
+        std::atomic<bool> made{false}, over{false};
+        struct stat mine{}, after{};
+        std::thread creator([&]{
+            const int fd = open(partial.string().c_str(), O_RDWR | O_CREAT | O_EXCL, 0);
+            const bool locked = fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0;
+            made = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            const bool set = locked && fchmod(fd, 0640) == 0;
+            while(!over) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            check(set && fstat(fd, &mine) == 0, "the running conversion's file");
+            if(fd >= 0) close(fd); });
+        while(!made) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        s = writeSame<uint16_t>(out.string(), kShared, 1, 1, {{64, 64, 64}}, v.data());
+        const bool there = stat(partial.string().c_str(), &after) == 0;
+        over = true;
+        creator.join();
+        check(s.code == piw::Code::WriteFailed && s.message.find("another conversion is writing it") != std::string::npos && !fs::exists(out),
+              "over the empty file of a conversion that runs: " + s.message);
+        check(there && after.st_ino == mine.st_ino && (after.st_mode & 0777) == 0640, "the empty file of a conversion that runs was replaced or its permissions changed");
+        fs::remove(partial); fs::remove(out);
+    }
     fs::remove(first); fs::remove(other);
+}
+
+// The lock of a file that is completed in place (the cluster steps' single file): one at a time has it.
+static void adoptTests(const fs::path& work){
+    std::printf("[a file that is adopted]\n");
+    const fs::path file = work/"adopted.ims.partial";
+    const std::string name = file.string();
+    piw::detail::OwnFile none;
+    check(none.adopt(name).code == piw::Code::NotFound && !fs::exists(file), "a file that is not there is not made");
+    std::ofstream(name) << "\x89HDF";
+    {
+        piw::detail::OwnFile a, b, c;
+        piw::Status s = a.adopt(name);
+        check(s.ok(), "adopt: " + s.message);
+        s = b.adopt(name);
+        check(!s.ok() && s.message.find("another program") != std::string::npos, "a second adopt before share: " + s.message);
+        s = a.share();
+        check(s.ok() && a.check().ok(), "share: " + s.message);
+        s = b.adopt(name);
+        check(!s.ok(), "a second adopt after share");
+        const int reader = open(name.c_str(), O_RDONLY);
+        check(flock(reader, LOCK_SH | LOCK_NB) == 0, "a reader's lock after share");
+        close(reader);
+        a.unlock();
+        s = c.adopt(name);
+        check(s.ok(), "adopt after the first one gave the file up: " + s.message);
+        // the change of the lock gives up the old one first; what comes between the two has the file, and only that
+        flock(c.descriptor(), LOCK_UN);
+        s = b.adopt(name);
+        check(s.ok(), "adopt between a lock and the next: " + s.message);
+        s = c.share();
+        check(!s.ok() && s.message.find("another program has taken it") != std::string::npos, "share after another one took the file: " + s.message);
+        s = b.share();
+        check(s.ok() && b.check().ok(), "share of the one that took it: " + s.message);
+    }
+    std::string text;
+    std::ifstream(name) >> text;
+    check(text == "\x89HDF", "an adopted file keeps its first byte");
+    piw::detail::OwnFile a;
+    check(a.adopt(name).ok(), "adopt after the others ended");
+    fs::rename(file, work/"adopted.ims");
+    check(!a.check().ok(), "a file that was renamed is not under its name");
+    fs::remove(work/"adopted.ims");
 }
 
 int main(int argc, char** argv){
@@ -1158,6 +1235,7 @@ int main(int argc, char** argv){
     handOverTests(work);
     allocationTests(work);
     partialFileTests(work);
+    adoptTests(work);
     if(gFailures == 0){
         std::printf("enginetest PASSED (%d checks)\n", gChecks);
         fs::remove_all(work);

@@ -876,6 +876,14 @@ if(PIW_BUILD_TESTS)
     target_sources(lookupErrorTest PRIVATE $<TARGET_OBJECTS:piw_core>)
     target_include_directories(lookupErrorTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
 
+    # The cluster steps while something else happens: two finishes of one workdir, changed inputs, killed duplicates,
+    # failed writes, a finished workdir. Links the core like apiEquivalence and runs itself for each step. Reports
+    # "skipped" on Windows, where the single-file path is not supported.
+    piw_add_test(finish tests/finishtest.cpp LIBS ${PIW_LINK_LIBRARIES})
+    target_sources(finishTest PRIVATE $<TARGET_OBJECTS:piw_core>)
+    target_include_directories(finishTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
+    set_tests_properties(finish PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
     # imscompare: compares two .ims files chunk by chunk (--all: also the metadata),
     # --map (t,c) pairs between files, or checks one (--deep). A test and validation
     # tool (HDF5 + lz4 only): staged next to the test binaries, never released.

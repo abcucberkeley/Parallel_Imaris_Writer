@@ -11,6 +11,7 @@
 #include "imscore.h"
 #include "imsthumb.h"
 #include "mono.h"
+#include "engine.h"
 #include "monoclaim.h"
 #include "monoidx.h"
 #include "piwfile.h"
@@ -544,23 +545,59 @@ static Status writePackThumbnail(hid_t out,const Manifest& m,const std::string& 
     float ext[3]; imsExtentMax(m.X,m.Y,m.Z,m.vox,ext);
     return imsthumb::writeThumbnail(out,sizes,vol,display,ext);
 }
-// close the file; on any failure remove the half-written output
-static Status closeOutput(hid_t out,const std::string& outPath,Status s){
-    if(H5Fclose(out)<0&&s.ok()) s=Status::fail("cannot close "+outPath+" (HDF5 error above)");
-    const int lost=piw::detail::LostWrites::in(outPath,piw::detail::kLostLastPause);
-    if(lost&&s.ok()) s=Status::fail("cannot write "+outPath+": "+strerror(lost)+" (reported after the write)");
-    if(!s.ok()){ remove(outPath.c_str()); return Status::fail(s.message+"; removed "+outPath); }
-    return Status();
-}
-// The exception being handled, as the status an output is closed with.
+// An output of the merge, combineone and the links: written as <name>.partial and renamed once it is complete and closed,
+// so <name> is always a complete file. The partial file is held as the converter's is (engine.h's OwnFile; not on
+// Windows): a second one that writes the same output ends with an error. An exception closes and removes it too.
+struct Output {
+    const std::string name,partial;
+    hid_t file;
+#ifndef _WIN32
+    piw::detail::OwnFile own;
+#endif
+    explicit Output(const std::string& n):name(n),partial(n+".partial"),file(-1),made(false){}
+    ~Output(){ if(file>=0) H5Fclose(file); remove(); }
+    Status create(){
+        if(isDir(name)) return Status::fail("cannot write "+name+": it is a folder");
+#ifndef _WIN32
+        piw::Status s=own.create(partial); if(!s.ok()) return Status::fail(s.message);
+        if(hdf5Locks()) own.unlock();   // HDF5 locks the file itself then, against every other lock
+#endif
+        made=true; file=imsCreate(partial); if(file>=0) return Status();
+        remove(); return Status::fail("cannot create "+partial+" (HDF5 error above)"); }
+    // closes the file and gives it its name; on any failure the partial file is removed (an old <name> stays)
+    Status finish(Status s){
+        const hid_t f=file; file=-1;
+        if(H5Fclose(f)<0&&s.ok()) s=Status::fail("cannot close "+partial+" (HDF5 error above)");
+#ifndef _WIN32
+        // own's descriptor has been there since before the first write (piwfile.h)
+        if(const int lost=s.ok()?piw::detail::lostWrite(own.descriptor(),piw::detail::kLostLastPause):0) s=Status::fail("cannot write "+partial+": "+strerror(lost)+" (reported after the write)");
+        if(s.ok()){ piw::Status c=own.check(); if(!c.ok()) s=Status::fail(c.message); }
+#endif
+        if(s.ok()&&!renameReplace(partial,name)) s=Status::fail("cannot rename "+partial+" to "+name+": "+strerror(errno));
+        if(s.ok()) made=false;
+        else{ remove(); s=Status::fail(s.message+"; removed "+partial); }
+        return s; }
+private:
+    bool made;   // the partial file is this one's to remove
+    void remove() noexcept{
+        if(!made) return;
+        made=false;
+#ifndef _WIN32
+        own.remove();
+#else
+        try{ removeFileQuiet(partial); }catch(...){}
+#endif
+    }
+    Output(const Output&); Output& operator=(const Output&);
+};
+// The exception being handled, as the status an output is finished with.
 static Status caught(){ std::atomic<bool> failed(false); Status s; firstException(failed,s.message); s.failed=true; return s; }
-static int finishOutput(hid_t out,const std::string& outPath,Status s){ s=closeOutput(out,outPath,s); return s.ok()?0:fail(s); }
 
 // packs store: every tile's packs and histograms into one new .ims (checked by checkPacks first)
 static Status combinePacks(const Manifest& m,const std::string& wd,const std::string& outPath){
     std::string cd=wd+"/chunks"; int nT=m.nT, nC=m.nC, nR=(int)m.lev.size();
-    hid_t out=imsCreate(outPath); if(out<0) return Status::fail("cannot create "+outPath+" (HDF5 error above)");
-    Status s;
+    Output o(outPath); Status s=o.create(); if(!s.ok()) return s;
+    const hid_t out=o.file;
     try{   // an exception too must close the file and remove it
     const H5Handle lcpl(H5Pcreate(H5P_LINK_CREATE),H5Pclose); H5Pset_create_intermediate_group(lcpl,1);
     std::vector<ChannelDisplay> display;
@@ -570,7 +607,7 @@ static Status combinePacks(const Manifest& m,const std::string& wd,const std::st
     for(int r=0;r<nR&&s.ok();r++) for(int t=0;t<nT&&s.ok();t++) for(int c=0;c<nC&&s.ok();c++) s=writeOneDataset(out,m,cd,lcpl,dtype,r,t,c,t,c);
     if(s.ok()) s=writePackThumbnail(out,m,cd,iota0(nC),0,display);
     }catch(...){ s=caught(); }
-    return closeOutput(out,outPath,s);
+    return o.finish(s);
 }
 static int doCombine(const Manifest& m,const std::string& wd,const std::string& outPath){
     Status s=combinePacks(m,wd,outPath); if(!s.ok()) return fail(s);
@@ -586,7 +623,8 @@ static int combineOne(const std::string& wd,int T,int C,const std::string& outPa
     if(m.store!="packs") return fail(std::string(PACKS_ONLY)+"; "+wd+" uses the single-file store");
     std::string cd=wd+"/chunks"; int nR=(int)m.lev.size();
     if(T<0||T>=m.nT||C<0||C>=m.nC){ fprintf(stderr,"(t=%d,c=%d) out of range (nT=%d,nC=%d)\n",T,C,m.nT,m.nC); return 1; }
-    hid_t out=imsCreate(outPath); if(out<0){ fprintf(stderr,"cannot create %s\n",outPath.c_str()); return 1; }
+    Output o(outPath); s=o.create(); if(!s.ok()) return fail(s);
+    const hid_t out=o.file;
     try{   // an exception too must close the file and remove it
     const H5Handle lcpl(H5Pcreate(H5P_LINK_CREATE),H5Pclose); H5Pset_create_intermediate_group(lcpl,1);
     std::vector<ChannelDisplay> display;
@@ -595,7 +633,7 @@ static int combineOne(const std::string& wd,int T,int C,const std::string& outPa
     for(int r=0;r<nR&&s.ok();r++) s=writeOneDataset(out,m,cd,lcpl,dtype,r,T,C,0,0);
     if(s.ok()) s=writePackThumbnail(out,m,cd,std::vector<int>{C},T,display);
     }catch(...){ s=caught(); }
-    if(finishOutput(out,outPath,s)) return 1;
+    s=o.finish(s); if(!s.ok()) return fail(s);
     printf("combined (t=%d,c=%d) x %d levels -> %s\n",T,C,nR,outPath.c_str()); return 0;
 }
 static std::string partName(int t,int c){ char b[64]; snprintf(b,sizeof b,"part_t%d_c%d.ims",t,c); return b; }
@@ -677,7 +715,8 @@ static int buildLink(const std::string& wd,const std::string& outPath,const std:
     std::vector<Vec3> want; for(const Lev& L:m.lev) want.push_back(L.size);
     std::string outDir=dirOf(outPath), partDir=partRel.empty()?outDir:outDir+"/"+partRel;
     s=checkParts(partDir,nT,nC,want); if(!s.ok()) return fail(s.message+" (run combineone for every (t,c) first)");
-    hid_t out=imsCreate(outPath); if(out<0){ fprintf(stderr,"cannot create %s\n",outPath.c_str()); return 1; }
+    Output o(outPath); s=o.create(); if(!s.ok()) return fail(s);
+    const hid_t out=o.file;
     int made=0,failed=0;
     try{
     const H5Handle lcpl(H5Pcreate(H5P_LINK_CREATE),H5Pclose); H5Pset_create_intermediate_group(lcpl,1);
@@ -692,7 +731,7 @@ static int buildLink(const std::string& wd,const std::string& outPath,const std:
     }
     if(s.ok()&&failed) s=Status::fail(std::to_string(failed)+" external links could not be created (HDF5 error above)");
     }catch(...){ s=caught(); }
-    if(finishOutput(out,outPath,s)) return 1;
+    s=o.finish(s); if(!s.ok()) return fail(s);
     printf("link -> %s: %d external links (%d failed) into %s/part_t{t}_c{c}.ims\n",outPath.c_str(),made,failed,partRel.empty()?".":partRel.c_str());
     return 0;
 }
@@ -720,7 +759,8 @@ static int linkParts(const std::string& wd,const std::string& outPath,const std:
     if(!s.ok()) return fail(s);
     int nR=(int)sizes.size();
     s=checkParts(partDir,nT,nC,sizes); if(!s.ok()) return fail(s.message+" (every part must come from the same converter settings)");
-    hid_t out=imsCreate(outPath); if(out<0){ fprintf(stderr,"cannot create %s\n",outPath.c_str()); return 1; }
+    Output o(outPath); s=o.create(); if(!s.ok()) return fail(s);
+    const hid_t out=o.file;
     int failed=0,made=0;
     try{
     const H5Handle lcpl(H5Pcreate(H5P_LINK_CREATE),H5Pclose); H5Pset_create_intermediate_group(lcpl,1);
@@ -769,7 +809,7 @@ static int linkParts(const std::string& wd,const std::string& outPath,const std:
     if(!ok){ if(s.ok()) s=Status::fail("cannot write the link file's metadata (HDF5 error above)"); }
     else if(failed) s=Status::fail(std::to_string(failed)+" channel copies or external links failed (HDF5 error above)");
     }catch(...){ s=caught(); }
-    if(finishOutput(out,outPath,s)) return 1;
+    s=o.finish(s); if(!s.ok()) return fail(s);
     printf("linkparts -> %s: %d levels x %d tp x %d ch = %d external links (%d failed); DataSetInfo assembled from parts\n",
            outPath.c_str(),nR,nT,nC,made,failed);
     return 0;

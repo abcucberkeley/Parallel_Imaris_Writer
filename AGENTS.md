@@ -98,7 +98,7 @@ cluster steps) and `src/mono.h`: all `noexcept`, all return a `piw::Status` but 
 | Name | Effect |
 |---|---|
 | `OMP_NUM_THREADS` | default thread count of every call and step (unset: every CPU it may use) |
-| `PIW_TIMING` | `1`: the command line's conversion, `finish --verify` and `monofinish --verify` print a timing line on stderr (not Python's) |
+| `PIW_TIMING` | `1`: the command line's conversion and `--verify` print a timing line on stderr (not Python's) |
 | `PIW_CLAIM` | `fcntl`: cluster jobs claim with an `fcntl` lock instead of `link()` (where locks work across machines) |
 | `PIW_CHUNK_BYTES` | tile plans: output chunk size in bytes (default 1048576) |
 | `PIW_STORE` | `setup`'s default store, `mono` or `packs` (unset: `mono`; Windows `packs`); `--store` overrides it |
@@ -116,7 +116,7 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
   several files at once in separate processes, each with its share of the CPUs.
 - Without `-C` (`process_block_size`) a whole time point is held in memory, plus what waits to be
   written: about 0.6 GB (Linux, macOS), else at least 2 GB. `task` stages each part in `/dev/shm`
-  when it fits in the job's memory. `finish --verify` and `monofinish --verify` read the whole output file.
+  when it fits in the job's memory. `--verify` reads the whole output file.
 
 ### Limits and pitfalls
 
@@ -179,7 +179,7 @@ ctest --test-dir build --output-on-failure  # the suite: about 4 min on 8 cores
 ctest --test-dir build -R runtimeIsolation -V --no-tests=error  # what each binary binds to the readers
 ```
 
-- A pass: all pass; on Windows 7 report "skipped" by design. Before a commit: the suite.
+- A pass: all pass; on Windows 8 report "skipped" by design. Before a commit: the suite.
 - Python (Linux, after the build; macOS and Windows flags: the "Python tests" step of `tests.yml`),
   about 40 s; cases print `skip` unless cpp-zarr, cpp-tiff, scipy, h5py and hdf5plugin are installed:
 

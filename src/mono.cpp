@@ -4,6 +4,7 @@
 #include "mono.h"
 #include "imscore.h"
 #include "imsthumb.h"
+#include "engine.h"
 #include "monoclaim.h"
 #include "monobuild.h"
 #include "monoidx.h"
@@ -26,6 +27,7 @@
 #include <mutex>
 #include <thread>
 #ifndef _WIN32
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1159,16 +1161,78 @@ Status verifyFile(const detail::FileSpec& s,MonoFinishResult& res){
     res.verifySeconds=seconds()-tv;
     return Status();
 }
+// A network file system can go on answering from its cache that a file is not there, or still there, for some time after
+// another machine made or renamed it. After a change of its folder the listing comes from the server, and each name
+// in it replaces what was cached of it (NFS 3; the change alone was not enough).
+void lookAgainIn(const std::string& folder) noexcept{
+    try{ const std::string p=folder+"/look."+mono_unique_tag();
+        const int fd=::open(p.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0666); if(fd>=0){ ::close(fd); unlink(p.c_str()); } }catch(...){}   // no memory: only the listing
+    if(DIR* d=opendir(folder.c_str())){ while(readdir(d)){} closedir(d); }
+}
+bool isThere(const std::string& p,struct stat& s){
+    if(stat(p.c_str(),&s)==0) return true;
+    const size_t k=p.find_last_of('/'); lookAgainIn(k==std::string::npos?".":k?p.substr(0,k):"/");
+    return stat(p.c_str(),&s)==0;
+}
+// One finish at a time: the file is held (engine.h's OwnFile: a lock, which another machine sees too where the file system
+// has them) from before the first write to it until after the rename. Where there are no locks, finishFile's checks find a
+// second finish that took the file, unless it comes between the last of them and the rename.
+Status holdPartial(detail::OwnFile& own,const std::string& wd,const std::string& partial){
+    // Asked in a way that does not depend on what this machine has cached of the partial file's name: whether the file that
+    // is held now is the one that the last finish has recorded as its output.
+    const Status s=own.adopt(partial,[&wd](int fd){
+        lookAgainIn(monoDir(wd)); std::vector<uint8_t> b; struct stat x, y;
+        if(!mono_read_file(finishedPath(wd),b,NULL)||fstat(fd,&x)!=0) return false;
+        return isThere(std::string(b.begin(),b.end()),y)&&x.st_dev==y.st_dev&&x.st_ino==y.st_ino; });
+    if(s.ok()) return s;
+    if(s.code==Code::NotFound) return Status(Code::NotFound,"another finish of "+wd+" has renamed "+partial+" to its output meanwhile");
+    return Status(s.code,"another finish of "+wd+" is running, or "+partial+" cannot be written: "+s.message
+                  +" (if none is running, the lock of one that ended with its machine may remain, on NFS 3 until that machine is up again: see Restarting in the README)");
+}
+// For a workdir without its single file: whether a finish has renamed it, and then what a finish now returns.
+bool finishedBefore(const std::string& wd,MonoFinishResult& res,Status& s){
+    std::vector<uint8_t> b; struct stat x;
+    if(!isThere(finishedPath(wd),x)||!mono_read_file(finishedPath(wd),b,NULL)) return false;
+    res.alreadyFinished=true; res.outputFile.assign(b.begin(),b.end()); s=Status();
+    return true;
+}
+// The file's size and times as the server has them: opened, since a network file system answers a stat from its cache.
+bool statNow(const std::string& file,struct stat& s){
+    const int fd=::open(file.c_str(),O_RDONLY|O_CLOEXEC); if(fd<0) return false;
+    const bool ok=fstat(fd,&s)==0; ::close(fd); return ok;
+}
+std::pair<int64_t,int64_t> changeTime(const struct stat& s){
+#ifdef __APPLE__
+    return {(int64_t)s.st_mtimespec.tv_sec,(int64_t)s.st_mtimespec.tv_nsec};
+#else
+    return {(int64_t)s.st_mtim.tv_sec,(int64_t)s.st_mtim.tv_nsec};
+#endif
+}
 // Steps 3 to 6: build, check, verify, record the output and rename the file to it.
-Status finishFile(const detail::FileSpec& s,uint64_t rawEnd,bool verify,const std::vector<std::vector<uint8_t> >& thumbVol,MonoFinishResult& res,double t0){
-    MonoVfd vfd(rawEnd);
+Status finishFile(const detail::FileSpec& s,detail::OwnFile& own,uint64_t rawEnd,bool verify,const std::vector<std::vector<uint8_t> >& thumbVol,MonoFinishResult& res,double t0){
+    MonoVfd vfd(rawEnd); vfd.owned=own.descriptor();   // the driver takes this file only, and never creates one
     Status st=detail::buildFile(s,vfd,thumbVol,res,detail::Library::Take);
     if(!st.ok()) return Status(st.code,st.message+" (the placed chunks are untouched: monofinish can run again)");
+    const auto another=[&s](const Status& e){ return Status(e.code,e.message+" (another finish of "+s.wd+"?)"); };
+    struct stat built; const bool known=statNow(s.partial,built);
+    if(imscore::hdf5Locks()){ st=own.share(); if(!st.ok()) return another(st); }   // before HDF5 opens the file to read it
     st=detail::checkFile(s,vfd,res,detail::Library::Take); if(!st.ok()) return st;
     if(verify){ st=verifyFile(s,res); if(!st.ok()) return st; }
+    st=own.share(); if(st.ok()) st=own.check();
+    if(!st.ok()) return another(st);
+    // decoding takes long: the structure once more if the file was written to meanwhile, by another finish that saw no lock
+    struct stat now;
+    if(verify&&!(known&&statNow(s.partial,now)&&now.st_size==built.st_size&&changeTime(now)==changeTime(built))){ MonoFinishResult again; st=detail::checkFile(s,vfd,again,detail::Library::Take); if(!st.ok()) return st; }
     std::string e; const std::string& out=res.outputFile;
+    std::vector<uint8_t> before; if(exists(finishedPath(s.wd))) mono_read_file(finishedPath(s.wd),before,NULL);
     if(!mono_write_atomic(finishedPath(s.wd),out.data(),out.size(),&e)) return Status(Code::WriteFailed,e);
-    if(rename(s.partial.c_str(),out.c_str())!=0){ int re=errno; unlink(finishedPath(s.wd).c_str());
+    if(rename(s.partial.c_str(),out.c_str())!=0){ const int re=errno; lookAgainIn(s.wd);
+        if(re==ENOENT&&!exists(s.partial)){   // another finish has renamed it: its record stays
+            const std::string theirs(before.begin(),before.end());
+            if(!theirs.empty()&&exists(theirs)) mono_write_atomic(finishedPath(s.wd),theirs.data(),theirs.size(),&e);
+            else if(!exists(out)) unlink(finishedPath(s.wd).c_str());
+            return Status(Code::WriteFailed,"cannot rename "+s.partial+" to "+out+": it is gone (another finish of "+s.wd+" has renamed it?)"); }
+        unlink(finishedPath(s.wd).c_str());
         return Status(Code::WriteFailed,"cannot rename "+s.partial+" to "+out+": "+strerror(re)
                       +(re==EXDEV?" (the output must be on the workdir's filesystem)":"")+"; the finished file stays at "+s.partial); }
     res.totalSeconds=seconds()-t0;
@@ -1219,6 +1283,7 @@ Status finishParts(const MonoFinishOptions& o,const MonoManifest& m,const std::s
     if(!res.missing.empty())
         return Status(Code::NotFound,u64s(res.missing.size())+" of "+u64s(nP)+" parts are not placed yet: "+listOf(res.missing)+" (run monoplace for them)");
 
+    detail::OwnFile own; s=holdPartial(own,wd,partial); if(!s.ok()){ res.alreadyFinished=s.code==Code::NotFound||!exists(partial); return s; }
     // 2. each sidecar's range must be a claim of its owner in the journal; then seal: the raw region ends there
     MonoClaims claims;
     if(!claims.open(monoDir(wd),"",&e)) return Status(Code::ReadFailed,e);
@@ -1282,7 +1347,7 @@ Status finishParts(const MonoFinishOptions& o,const MonoManifest& m,const std::s
         std::string ie;
         if(!mono_index_dataset(vfd,g,"Data",mono_idx_geom(geo[r]),n,[base](size_t i,MonoChunk& ch){ ch=base[i]; },&ie)) return Status(Code::WriteFailed,ie);
         return Status(); };
-    return finishFile(fs,rawEnd,o.verify,thumbVol,res,t0);
+    return finishFile(fs,own,rawEnd,o.verify,thumbVol,res,t0);
 }
 
 // ---------------- tiles: the tile workers' sidecars (mono store; one per tile and level) ----------------
@@ -1353,6 +1418,7 @@ Status finishTiles(const MonoFinishOptions& o,const std::string& wd,const std::s
         return Status(Code::NotFound,u64s(res.missing.size())+" of "+u64s(all.size())+" tiles are not placed yet: "+listOf(res.missing)+" (run their workers)");
     for(int d=0;d<nD;d++) res.chunks+=dense[(size_t)d].off.size();
 
+    detail::OwnFile own; s=holdPartial(own,wd,partial); if(!s.ok()){ res.alreadyFinished=s.code==Code::NotFound||!exists(partial); return s; }
     // 2. each sidecar's range must be a claim of its owner; seal; then the blob ends and the thumbnail's voxels
     MonoClaims claims; std::vector<MonoClaim> recs; bool sealed=false;
     if(!claims.open(monoDir(wd),"",&e)||!claims.list(recs,&sealed,&e)) return Status(Code::ReadFailed,e);
@@ -1386,7 +1452,7 @@ Status finishTiles(const MonoFinishOptions& o,const std::string& wd,const std::s
         size_t n=0; MonoChunkAt at; denseAt(k,r,n,at); std::string ie;
         if(!mono_index_dataset(vfd,g,"Data",mono_idx_geom(geo[r]),n,at,&ie)) return Status(Code::WriteFailed,ie);
         return Status(); };
-    return finishFile(fs,rawEnd,o.verify,thumbVol,res,t0);
+    return finishFile(fs,own,rawEnd,o.verify,thumbVol,res,t0);
 }
 }  // namespace
 #endif
@@ -1420,14 +1486,8 @@ Status monoFinish(const MonoFinishOptions& o,MonoFinishResult* result) noexcept{
         const bool tiles=tilesWorkdir(wd,m);
         res.timepoints=m.nT; res.channels=m.nC;
         res.outputFile=!o.outputFile.empty()?o.outputFile:(!m.output.empty()?m.output:wd+"/output.ims");
-        std::string e;
         if(!exists(partial)){
-            std::vector<uint8_t> b;
-            if(exists(finishedPath(wd))&&mono_read_file(finishedPath(wd),b,&e)){
-                res.alreadyFinished=true; res.outputFile.assign(b.begin(),b.end());
-                if(result) *result=res;
-                return Status();
-            }
+            if(finishedBefore(wd,res,s)){ if(result) *result=res; return s; }
             return Status(Code::NotFound,"no "+partial+(tiles?": no tile was placed yet (run the workers first)":
                                                        undecidedWorkdir(wd,m)?": nothing was placed yet (run monoplace for the parts, or the tile workers)":
                                                        ": no part was placed yet (run monoplace first)"));
@@ -1435,7 +1495,9 @@ Status monoFinish(const MonoFinishOptions& o,MonoFinishResult* result) noexcept{
         if(!tiles&&exists(monoDir(wd)+"/tiles"))
             return Status(Code::InvalidArgument,wd+" holds both parts (monoplace) and tiles (worker): its single file cannot be finished (use a new workdir)");
         s=tiles?finishTiles(o,wd,partial,T,t0,res):finishParts(o,m,wd,partial,T,t0,res);
-        if(result) *result=res;
+        if(!s.ok()&&res.alreadyFinished){   // another finish has renamed the file, before this one wrote to it
+            res.alreadyFinished=false; finishedBefore(wd,res,s); }
+        if(result) *result=std::move(res);   // (needs no memory: the file has its name)
         return s;
 #endif
     }

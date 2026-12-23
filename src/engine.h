@@ -69,10 +69,17 @@ public:
 // knows nothing of all this: a conversion that it writes is not kept apart from another to the same output.
 class OwnFile {
 public:
-    OwnFile() : mFd(-1) {}
+    OwnFile() : mFd(-1), mAlone(false) {}
     ~OwnFile();   // gives up the lock and the descriptor; the file stays
     // Replaces what a killed conversion left under the name; fails when a running one has it.
     Status create(const std::string& file);
+    // A file that is there and is completed in place (the single file of the cluster steps, which holds the placed chunks):
+    // neither created nor removed. Fails when another program has it (NotFound: no such file). The lock is an exclusive
+    // one until share, before the rename: from then on a reader may lock the file too.
+    // renamed: asked with the lock, before anything is written, whether the open file has another name by now.
+    Status adopt(const std::string& file, const std::function<bool(int)>& renamed = nullptr);
+    Status share();            // fails when another program took the file while the lock was changed
+    void unlock() noexcept;    // only the lock: from here on check alone tells
     int descriptor() const { return mFd; }
     Status check() const;      // whether the name still is this file
     void remove() noexcept;    // the file, if the name still is this file
@@ -82,6 +89,7 @@ private:
     bool ours(int& error) const noexcept;
     std::string mFile;
     int mFd;
+    bool mAlone;               // adopt's exclusive lock is held
 };
 
 // For tests/enginetest.cpp alone, which sets it between conversions: 0 is the engine's own choice.

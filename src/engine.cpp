@@ -24,6 +24,9 @@ std::unique_ptr<Engine> openEngine(const EngineImage&, const OwnFile&, const std
 }
 OwnFile::~OwnFile(){}
 Status OwnFile::create(const std::string&){ return Status(Code::Unsupported, "The direct engine is not supported on this platform."); }
+Status OwnFile::adopt(const std::string&, const std::function<bool(int)>&){ return Status(Code::Unsupported, "Adopting a file is not supported on this platform."); }
+Status OwnFile::share(){ return Status(); }
+void OwnFile::unlock() noexcept {}
 Status OwnFile::check() const { return Status(); }
 void OwnFile::remove() noexcept {}
 bool OwnFile::ours(int&) const noexcept { return false; }
@@ -56,6 +59,7 @@ bool OwnFile::ours(int&) const noexcept { return false; }
 #include <thread>
 #include <utility>
 #include <vector>
+#include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/file.h>
@@ -1245,22 +1249,68 @@ OwnFile::~OwnFile(){
 namespace {
 // Whether another program has the file locked against kind (LOCK_SH, LOCK_EX); if not, it is locked now, where the
 // file system can (else the conversion goes on without: ENOLCK, ENOSYS, EOPNOTSUPP ...). EACCES: another SMB client.
-bool lockedByOther(int fd, int kind){
+// held: whether this program has the lock now.
+bool lockedByOther(int fd, int kind, bool* held = nullptr){
+    if(held) *held = false;
     if(engineProbe().noLocks) return false;
     int result;
     do result = flock(fd, kind | LOCK_NB); while(result != 0 && errno == EINTR);
+    if(held) *held = result == 0;
     return result != 0 && (errno == EWOULDBLOCK || errno == EACCES);
 }
 // On an SMB mount of Linux a shared lock is one on the bytes, which refuses this program's own writes too: at once, or
-// (cache=none, cache=loose) only when another client opens the file or the data reaches the server. Elsewhere a byte is
-// tried (the finish writes over it).
+// (cache=none, cache=loose) only when another client opens the file or the data reaches the server. Elsewhere the first
+// byte is written again as it is.
 bool lockRefusesWrites(int fd){
     if(engineProbe().lockRefusesWrites) return true;
 #if defined(__linux__)
     struct statfs fs;
     if(fstatfs(fd, &fs) == 0 && ((uint32_t)fs.f_type == 0xff534d42 || (uint32_t)fs.f_type == 0xfe534d42)) return true;
 #endif
-    return pwrite(fd, "", 1, 0) != 1 && errno == EACCES;
+    char first = 0;
+    if(pread(fd, &first, 1, 0) < 0) return errno == EACCES;
+    return pwrite(fd, &first, 1, 0) != 1 && errno == EACCES;
+}
+// Another machine may have renamed or replaced a file a moment ago, and a network file system goes on finding it under
+// its old name for some seconds. A change of its folder makes the next open ask the server again.
+// name: a new file's, beside it (made by the caller: nothing may throw while a descriptor is open).
+void lookAgain(const std::string& name) noexcept {
+    const int fd = ::open(name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if(fd >= 0){ ::close(fd); unlink(name.c_str()); }
+}
+// On NFS 3 the change alone is not enough: now and then a file that another machine had renamed was still opened under
+// its old name. So the folder is listed too: after a change of the folder by this machine the listing comes from the
+// server, whatever is cached of the names. Whether name is in it (true also when it cannot be read).
+bool listed(const char* folder, const char* name) noexcept {
+    DIR* const list = opendir(folder);
+    if(!list) return true;
+    bool there = false;
+    errno = 0;
+    while(const dirent* entry = readdir(list)) if(strcmp(entry->d_name, name) == 0) there = true;   // to the end: what is cached of each name is replaced
+    if(errno) there = true;
+    closedir(list);
+    return there;
+}
+// Opens the file that has the name of a new one, or -1 (errno ENOENT: there is none, any more).
+// NFS 3 makes a new file (O_EXCL) without permissions and sets them in a second request: a conversion that was killed
+// between the two leaves an empty file that not even its owner can open, which is removed here. One that runs sets them
+// within the time waited; the file's permissions are not touched, since they may be a running one's already.
+int openLeft(const std::string& file){
+    int fd = ::open(file.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    struct stat left;
+    bool again = false;
+    for(int tries = 0; fd < 0 && errno == EACCES && lstat(file.c_str(), &left) == 0 && S_ISREG(left.st_mode); ++tries){
+        const bool unset = (left.st_mode & 0777) == 0 && left.st_size == 0;
+        if(unset && tries == 20){
+            if(unlink(file.c_str()) == 0) errno = ENOENT;
+            break;
+        }
+        if(unset) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        else if(again){ errno = EACCES; break; }
+        else again = true;   // once more even so: they may have been set between the two calls
+        fd = ::open(file.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    }
+    return fd;
 }
 bool sameFile(int a, int b){
     struct stat x, y;
@@ -1272,7 +1322,8 @@ Status OwnFile::create(const std::string& file){
     const auto failed = [&file](const std::string& why){ return Status(Code::WriteFailed, "Could not create " + file + ": " + why); };
     const std::string running = "another conversion is writing it (if none is running, delete it).";
     mFile = file;
-    const int old = ::open(file.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    const std::string beside = file + "." + mono_unique_tag();
+    const int old = openLeft(file);
     if(old < 0 && errno != ENOENT) return failed(strerror(errno));
     struct stat link;   // not removed: there is no file to lock meanwhile, and another conversion's may take its place
     if(old < 0 && lstat(file.c_str(), &link) == 0 && S_ISLNK(link.st_mode)) return failed("it is a link to a file that does not exist; delete it.");
@@ -1281,6 +1332,7 @@ Status OwnFile::create(const std::string& file){
         const bool busy = lockedByOther(old, LOCK_EX);
         int error = 0;
         if(!busy){
+            lookAgain(beside);
             const int now = ::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
             if(now >= 0){
                 if(sameFile(old, now) && unlink(file.c_str()) != 0 && errno != ENOENT) error = errno;
@@ -1303,6 +1355,51 @@ Status OwnFile::create(const std::string& file){
     ::close(mFd);
     mFd = -1;
     return failed(error && error != ENOENT ? strerror(error) : running);
+}
+
+Status OwnFile::adopt(const std::string& file, const std::function<bool(int)>& renamed){
+    const std::string beside = file + "." + mono_unique_tag();
+    const size_t end = file.find_last_of('/');
+    const std::string folder = end == std::string::npos ? "." : file.substr(0, end + 1), name = end == std::string::npos ? file : file.substr(end + 1);
+    mFile = file;
+    mFd = ::open(file.c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    int error = mFd < 0 ? errno : 0;
+    bool busy = false;
+    // Looked at twice: first without the lock, so that a finished file that a network file system still shows under this
+    // name is not locked against its readers, and again with it, since the one before may have renamed it meanwhile.
+    const auto still = [&]{
+        lookAgain(beside);
+        if(!listed(folder.c_str(), name.c_str())){ error = ENOENT; return false; }
+        return ours(error);
+    };
+    if(!error && still()){
+        busy = lockedByOther(mFd, LOCK_EX, &mAlone);
+        if(!busy && still()){
+            if(renamed && renamed(mFd)) error = ENOENT;
+            else {
+                if(mAlone && lockRefusesWrites(mFd)) unlock();
+                return Status();
+            }
+        }
+    }
+    if(mFd >= 0){ unlock(); ::close(mFd); }
+    mFd = -1;
+    if(error == ENOENT) return Status(Code::NotFound, "Could not open " + file + ": it is not there (any more).");
+    return Status(Code::WriteFailed, "Could not take " + file + ": " + (error ? strerror(error) : "another program is completing it") + ".");
+}
+
+// A change of a lock gives up the old one before it takes the new one. Another adopt that comes between the two has the
+// file alone from then on, so the new lock fails here.
+Status OwnFile::share(){
+    if(!mAlone) return Status();
+    mAlone = false;
+    if(!lockedByOther(mFd, LOCK_SH)) return Status();
+    return Status(Code::WriteFailed, "Could not finish " + mFile + ": another program has taken it.");
+}
+
+void OwnFile::unlock() noexcept {
+    if(mFd >= 0) flock(mFd, LOCK_UN);
+    mAlone = false;
 }
 
 bool OwnFile::ours(int& error) const noexcept {
