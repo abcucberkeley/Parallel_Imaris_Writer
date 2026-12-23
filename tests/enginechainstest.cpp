@@ -5,9 +5,12 @@
 //   - the histograms of level 0 and of a level above, counted by 1 to 4 threads that take the chains and hand in the
 //     chunks in any order, against ImarisWriter's builders filled in the simulated order: random float32 and uint32
 //     voxels, also NaN and outliers, sources of any axis order;
+//   - time points in one display range (imscore::channelColorHistMulti): a value just below the upper limit, whose place
+//     rounds to one past the last bin, counts in the last bin;
 //   - a chunk that was never handed in: the region is not finished, and there is no histogram.
 //   usage: enginechainsTest <not used> <not used> [images] [seed]
 #include "enginechains.h"
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -301,6 +304,19 @@ static void unfinishedTest(){
     std::printf("[unfinished chains]\n");
 }
 
+// The first time point is of -1 to 1, all values of the second are one float below 1 or 1: of -1 to 1 that is 2 in float.
+static void lastBinTest(){
+    const float below = std::nextafter(1.f, 0.f);
+    const imscore::ColorHist wide = {std::vector<uint64_t>(1000, 1), -1.f, 1.f}, narrow = {std::vector<uint64_t>(1000, 5), below, 1.f};
+    check(below < 1.f && imscore::layoutBin(below, -1.f, 1.f, 0.f) == 65536, "the value's place is not one past the last bin");
+    const imscore::ColorHist h = imscore::channelColorHistMulti({wide, narrow}, true);
+    uint64_t all = 0;
+    for(const uint64_t n : h.bins) all += n;
+    check(h.bins.size() == 1024 && all == 6000 && h.bins.back() >= 5000,
+          "of 6000 values " + std::to_string(all) + " are counted, " + std::to_string(h.bins.empty() ? 0 : h.bins.back()) + " of them in the last bin");
+    std::printf("[the last bin of several time points]\n");
+}
+
 int main(int argc, char** argv){
     const int images = argc > 3 ? std::atoi(argv[3]) : 10000;
     std::mt19937 rng(argc > 4 ? (unsigned)std::atoi(argv[4]) : 1u);
@@ -308,6 +324,7 @@ int main(int argc, char** argv){
     countTest<float>(std::max(1, images/20), rng);
     countTest<uint32_t>(std::max(1, images/20), rng);
     unfinishedTest();
+    lastBinTest();
     std::printf("%d failures\n", gFailures);
     return gFailures ? 1 : 0;
 }
