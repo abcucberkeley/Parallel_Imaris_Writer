@@ -21,9 +21,10 @@ namespace numbertext {
 
 // For the JSON parser, which asks localeconv for the decimal point, knows any of one byte, and calls strtod. While one
 // lives, this thread has the C locale if its decimal point has more than one byte. On macOS it has the process's locale
-// else: there localeconv and printf take the point of the thread's own locale (uselocale), but strtod the process's, and
-// a C++ stream, which writes with printf, sets only the process's to C for that. So whatever uses two of these needs one
-// there. Nothing on Windows, whose threads share the locale.
+// else: there localeconv and printf take the point of the thread's own locale (uselocale), but strtod the process's
+// (so measured on macOS 13; the strtod of macOS 15 seems to take the thread's), and a C++ stream, which writes with printf,
+// sets only the process's to C for that. So whatever uses two of these needs one there. Nothing on Windows, whose threads
+// share the locale.
 class PointLocale {
 public:
     PointLocale();

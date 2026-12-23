@@ -167,7 +167,9 @@ struct MonoFinishResult {
 // ColorRange minimum differs by at most d + R/1024 and the maximum by at most 1.4 (d + R/1024) + 1 (its integer
 // cut; about 2 if the error takes a range of 10 to the other side of 10), R = the channel's value range over all
 // timepoints; usually it is the same. The /Thumbnail is coloured with that ColorRange's value; with one timepoint that
-// is the text, not ImarisWriter's exact float, so a few thumbnail bytes can differ by 1.
+// is the text, not ImarisWriter's exact float, so a few thumbnail bytes can differ by 1. Not so for an image of one value,
+// whose range has no width: its thumbnail is black in a single-node conversion, but white here where the text is less
+// than the value.
 Status monoFinish(const MonoFinishOptions& options, MonoFinishResult* result = nullptr) noexcept;
 
 namespace detail {
