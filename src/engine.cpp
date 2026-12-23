@@ -61,9 +61,6 @@ bool OwnFile::ours(int&) const noexcept { return false; }
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/vfs.h>
-#else
-#include <sys/mount.h>
-#include <sys/param.h>
 #endif
 
 namespace piw {
@@ -72,7 +69,7 @@ namespace {
 
 const size_t kPage = 4096;                     // O_DIRECT wants addresses, lengths and offsets in multiples of it
 const size_t kSegmentBytes = (size_t)4 << 20;  // a segment is written once it holds this much
-const int kDirectWriters = 12;                 // threads writing to network storage: more gain nothing
+const int kDirectWriters = 12;                 // threads writing past the page cache: more gain nothing
 const int kBufferedWriters = 1;                // through the page cache: more only contend for it
 // Full segments waiting for a writer. Network storage is the slowest step, and what waits is written while the next
 // input is read, so many may wait (0.5 GB; twice that gained nothing); a page cache that cannot keep up gains nothing
@@ -166,13 +163,14 @@ struct Segment {
     uint64_t chunks = 0;
 };
 
-// Whether file is on network storage. There writing past the page cache is what makes several writers faster than
-// one. On a local disk or in memory the page cache takes the data at once, as it does for ImarisWriter, and a
-// conversion need not wait for the disk.
-bool onNetworkStorage(int fd){
+// Whether to write past the page cache. On network storage that is what makes several writers faster than one. On a
+// local disk or in memory Linux's page cache takes the data at once, as it does for ImarisWriter, and a conversion
+// need not wait for the disk. macOS's now and then held the one writer up for seconds, and the last close of the
+// file for tenths of a second: there every disk is written past it.
+bool pastPageCache(int fd){
+#if defined(__linux__)
     struct statfs fs;
     if(fstatfs(fd, &fs) != 0) return false;
-#if defined(__linux__)
     switch((uint32_t)fs.f_type){
         case 0x6969:       // NFS
         case 0x0bd00bd0:   // Lustre
@@ -186,7 +184,8 @@ bool onNetworkStorage(int fd){
             return false;
     }
 #else
-    return (fs.f_flags & MNT_LOCAL) == 0;
+    (void)fd;
+    return true;
 #endif
 }
 
@@ -213,11 +212,11 @@ public:
         mCapacity = (kSegmentBytes + largest + kPage - 1)/kPage*kPage;
         mFd = fcntl(own.descriptor(), F_DUPFD_CLOEXEC, 0);
         if(mFd < 0) return Status(Code::WriteFailed, "Could not open " + file + ": " + strerror(errno));
-        // Tests only: buffered = as on a local disk; direct = as on network storage; einval = that, with the first
-        // write refused as some file systems do that accept the flag.
+        // Tests only: buffered = through the page cache; direct = past it; einval = that, with the first write refused
+        // as some file systems do that accept the flag.
         const char* io = getenv("PIW_ENGINE_IO");
         const std::string mode = io ? io : "";
-        if(mode == "direct" || mode == "einval" || (mode != "buffered" && onNetworkStorage(mFd))) mDirect = setDirect(true);
+        if(mode == "direct" || mode == "einval" || (mode != "buffered" && pastPageCache(mFd))) mDirect = setDirect(true);
         mRefuse = mDirect && mode == "einval";
         mWriters = mDirect ? kDirectWriters : kBufferedWriters;
         mMaxBuffers = (size_t)holders + (size_t)mWriters + (mDirect ? kDirectBacklog : kBufferedBacklog);
