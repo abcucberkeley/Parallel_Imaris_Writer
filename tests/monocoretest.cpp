@@ -15,6 +15,7 @@
 //               every process's claims once; idempotent re-claims, a size mismatch, a claimer that died before
 //               writing its receipt, find() without a receipt, the seal (idempotent; later claims fail).
 //               And 4 threads of one process that claim at once, each with its own object.
+//               And a claim beside temporary files whose names differ from its own in the random part only.
 //
 //   usage: monoCoreTest <workdir>
 //          monoCoreTest --bench <file> <cz,cy,cx> [-v] <count:nz,ny,nx>...   index-pass benchmark: count
@@ -468,6 +469,17 @@ static void testThreadClaims(const std::string& work,const std::string& mode){
     MonoClaims cl; std::vector<MonoClaim> all; bool sealed=false;
     CHECK(cl.open(dir,"",&e)&&cl.list(all,&sealed,&e)&&all.size()==(size_t)(NT*NCLAIMS),"%s claims of %d threads: %zu records of %d (%s)",mode.c_str(),NT,all.size(),NT*NCLAIMS,e.c_str());
 }
+// Another machine or container can have the same host name, process id and count (all of the name of a claim's temporary
+// file but its random part), and can be claiming for the same owner: its files are in the way of a name without that part.
+static void testClaimNames(const std::string& work){
+    const std::string dir=work+"/claim_names/mono"; std::string e; MonoClaims cl; MonoClaim c;
+    CHECK(cl.open(dir,"link",&e),"open link: %s",e.c_str());
+    std::string tag=mono_unique_tag();                                              // <host>.<pid>.<count>.<random>, no other point
+    const size_t dot=tag.find('.',tag.find('.')+1); const long count=atol(tag.c_str()+dot+1); tag.resize(dot);
+    std::vector<std::string> taken(1,tag); for(long k=count+1;k<=count+8;k++) taken.push_back(tag+"."+std::to_string(k));
+    for(const std::string& t:taken){ FILE* f=fopen((dir+"/tmp/a."+t).c_str(),"wb"); CHECK(f!=NULL,"cannot write %s",t.c_str()); if(f) fclose(f); }
+    CHECK(count>0&&cl.claim("a",4096,c,&e),"a claim beside another machine's temporary files of the same owner: %s",e.c_str());
+}
 static void testClaims(const std::string& work,const std::string& mode){
     const int NPROC=8; const uint64_t NCLAIMS=200;
     std::printf("[claims %s] %d processes x %llu claims\n",mode.c_str(),NPROC,(unsigned long long)NCLAIMS);
@@ -606,6 +618,7 @@ int main(int argc,char** argv){
     testClaims(work,"fcntl");
     testThreadClaims(work,"link");
     testThreadClaims(work,"fcntl");
+    testClaimNames(work);
     std::printf("monocoretest %s (%d failures, %.1f s)\n",gFail?"FAILED":"PASSED",gFail,secs()-t0);
     if(!gFail) rmrf(work);
     return gFail?1:0;
