@@ -146,7 +146,7 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
 ```text
 src/                       the converter, the command line (cli.cpp), the cluster steps, the API headers
 python/                    the Python package, its bindings, setup.py, tests/ and tools/
-src/engine.cpp             writes uint8 and uint16 files (Linux, macOS); ImarisWriter writes all others
+src/engine.cpp             writes uint8 and uint16 files (Linux, macOS); ImarisWriter all others
 tests/                     the C++ tests: each makes its data; most run the release folder's program
 third_party/imariswriter/  changed ImarisWriter files (see its README)
 licenses/                  third-party license files (copies in python/)
@@ -179,7 +179,7 @@ ctest --test-dir build -R runtimeIsolation -V --no-tests=error     # what each b
 ```
 
 - A pass: every test passes; on Windows 6 report "skipped" by design. Before a commit: the suite.
-- Python (Linux, after the build; macOS and Windows flags: the "Python tests" step of `.github/workflows/tests.yml`),
+- Python (Linux, after the build; macOS and Windows flags: the "Python tests" step of `tests.yml`),
   about 40 s; cases print `skip` unless cpp-zarr, cpp-tiff, scipy, h5py and hdf5plugin are installed:
 
 ```sh
@@ -192,13 +192,13 @@ PYTHONPATH=python python python/tests/test_python.py
 
 ### Tests that CI does not run
 
-| Tests | Need | Run |
+| Tests | Need | Run, after changes to |
 |---|---|---|
-| the engine's long matrix | 1 to 3 min | `PIW_ENGINETEST_LONG=1` and `ctest -R engine`: after changes to `src/engine.cpp` |
-| sanitizers | a fresh build folder, `-DPIW_SANITIZE=address` or `thread`, `-DCMAKE_BUILD_TYPE=RelWithDebInfo` | the suite: after changes to threads, buffers or error paths |
-| the finisher at scale | disk for a sparse file of the raw size | `monoScaleTest` with a size (`tests/monoscaletest.cpp`): after changes to `src/mono.cpp` |
-| many machines | a shared POSIX file system, a job system | the README's cluster examples: after changes to claims, staging or the finish |
-| Imaris | Imaris (a licence; a person) | open the outputs: after changes to the file's structure or metadata |
+| the engine's long matrix | 1 to 3 min | `PIW_ENGINETEST_LONG=1` and `ctest -R engine`: `src/engine.cpp` |
+| sanitizers | a fresh build folder, `-DPIW_SANITIZE=address` or `thread`, `-DCMAKE_BUILD_TYPE=RelWithDebInfo` | the suite: threads, buffers or error paths |
+| the finisher at scale | disk for a sparse file of the raw size | `monoScaleTest` with a size (`tests/monoscaletest.cpp`): `src/mono.cpp` |
+| many machines | a shared POSIX file system, a job system | the README's cluster examples: claims, staging or the finish |
+| Imaris | Imaris (a licence; a person) | open the outputs: the file's structure or metadata |
 
 ### CI
 
@@ -208,7 +208,7 @@ PYTHONPATH=python python python/tests/test_python.py
 - `.github/workflows/wheels.yml`: tags `v*`, by hand. cibuildwheel, CPython 3.9 to 3.15: Linux x86-64
   (manylinux_2_28), macOS arm64 (macos-15 runner: macosx_15_0), Windows AMD64; 3.14t and 3.15t on Linux and
   macOS. Tests and checks each wheel (`python/tools/check_wheel.py`), then tests it next to `cpp-tiff` and
-  `cpp-zarr` from PyPI (Python 3.12, 3.14, 3.15). Keeps the wheels as artifacts; uploads nothing. About 15 minutes.
+  `cpp-zarr` from PyPI (Python 3.12, 3.14, 3.15). Keeps the wheels as artifacts, uploads none. About 15 minutes.
 
 ### Conventions
 
@@ -232,13 +232,12 @@ PYTHONPATH=python python python/tests/test_python.py
   maintainer uploads, and macOS from the maintainers' release builds, built for macOS 13 or newer.
 - Wheels from a clone: `cibuildwheel python --output-dir wheelhouse` (Linux: Docker or Podman; about 10 min for
   all Pythons on 4 cores; `CIBW_BUILD=cp312-*` for one).
-- Agents prepare a release; the rest needs a maintainer's go ("Never").
 
 ## Never
 
 - Never commit data files, credentials, or a site's host names, paths, user names or dataset names.
 - Never loosen a test, comparison or timeout to make it pass: find the cause.
-- Never tag, publish or upload without a maintainer's go for that release; never force-push.
+- Agents only prepare a release: never tag, publish or upload without a maintainer's go for it. Never force-push.
 - Never add a `.claude/CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.override.md`, or a `CLAUDE.md` other than a root
   one whose first line is `@AGENTS.md`: tools would read it in place of this file.
 
