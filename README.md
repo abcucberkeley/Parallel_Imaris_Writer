@@ -174,7 +174,7 @@ if __name__ == '__main__':
 #### Read back and compare
 ````
 whole = piw.read_ims('volume.ims')                                          # (z, y, x)
-region = piw.read_ims('volume.ims', start_coords=(0, 0, 0), end_coords=(16, 128, 128))
+region = piw.read_ims('volume.ims', start_coords=(0, 0, 0), end_coords=(16, 128, 128))   # reads only the chunks it needs
 coarse = piw.read_ims('series.ims', resolution_level=1, timepoint=1, channel=0)
 print(np.array_equal(whole, im))                                           # True
 
@@ -186,7 +186,7 @@ a = piw.ims_info('volume.ims', checksums=True)
 b = piw.ims_info('matlab.ims', checksums=True)
 print([d['crc'] for d in a['datasets']] == [d['crc'] for d in b['datasets']])   # True
 ````
-`ims_info` also returns every attribute of the file (`info['attributes']`). An attribute or object that cannot be read is an error; what lies behind a link to another file that cannot be opened is left out of that list. With the same `start_time` two such files have the same attributes too.
+A file that another HDF5 program has open for writing is an error, and so is one on network storage (NFS, on Linux) that another program changed while it was read: read it again when that program is done. Such a change is told from the file's size and times, so these are not noticed: a single write call that was under way when the read began, a change through a memory map, two changes within one step of the server's clock, a file left half written by a program that pauses for longer than the read takes, and any when `HDF5_DRIVER` names a driver of HDF5. A file that was removed, renamed or replaced while it was read gives the voxels it had, or an error. In a damaged file a part of an image can be an error although its own chunks are sound, when the damage is elsewhere in the image's index of chunks: read by the damaged index, a chunk could be the wrong one. `ims_info` also returns every attribute of the file (`info['attributes']`). An attribute or object that cannot be read is an error; what lies behind a link to another file that cannot be opened is left out of that list. With the same `start_time` two such files have the same attributes too.
 
 #### The command line
 ````

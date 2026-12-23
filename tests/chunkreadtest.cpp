@@ -1,0 +1,812 @@
+// readIms and imsInfo's checksums on files made here with HDF5 directly, whose every voxel is known:
+//   many    : an image of 262,144 chunks, some of them not stored: a plane (in under 5 s: looking each chunk up from the
+//             index's start took ten times that), small regions and the whole;
+//   filters : chunks that left out the shuffle, LZ4 or both, read among all chunks and alone;
+//   foreign : big-endian samples and fill values other than 0, as other programs may write them, read whole and in part;
+//   layouts : every sample type into outputs of every axis order, with gaps, which must stay as they were;
+//   grown   : a dataset that can grow along z, y or x (libver='latest': an extensible array, which HDF5's walk through the
+//             index gives wrong offsets for when it is y or x), with and without gaps, whole and in part;
+//   user    : a file with a block of 512 bytes of its own in front of the HDF5 file;
+//   driver  : with HDF5_DRIVER set to a driver whose handle is no descriptor, HDF5 does the reading;
+//   damaged : records in the wrong order, outside the dataset, on each other, and sizes above what a chunk can have, each
+//             of which one check alone notices; bits flipped in the chunks' sizes, addresses and offsets in the index,
+//             absurd values there, and a file cut short: an error, or the right voxels, with 1 and 8 threads. Bits flipped
+//             in a chunk's data: an error, or other voxels in that chunk alone (the format has no checksum that could tell);
+//   changed : a file cut, or replaced by another one, while it is read: an error, or the right voxels;
+//   cut     : a file cut between the look-up of a few chunks and their reading: an error;
+//   watched : (Linux) a file treated as one on network storage: an error if it changed while it was read, or while another
+//             process has it locked for writing, none for a chmod or a hard link, the voxels of the first try when it was
+//             removed, renamed or replaced by another one, the right ones when its times were set back; the same for a part
+//             of a link file, also when only the part is on network storage; a writer that is done when the lock is taken
+//             is none; and HDF5_USE_FILE_LOCKING. The state is asked for without fsync, which would take a writer's error
+//             from it. What needs network storage and two machines is not covered here: that the lock and the change of a
+//             writer on another machine are seen, and that changes this machine holds are written out before the file is
+//             compared and their errors stay the writer's.
+//   usage: chunkReadTest <path-to-parallelimariswriter (not used)> [workdir]
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <functional>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <lz4.h>
+#include "hdf5.h"
+#include "parallelimariswriter.h"
+#if defined(__linux__)
+#include <cstdarg>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#endif
+#include "readwatch.h"
+
+namespace fs = std::filesystem;
+
+static int gFailures = 0;
+static void check(bool ok, const std::string& what){
+    std::printf("  %s: %s\n", ok ? "ok" : "FAIL", what.c_str());
+    std::fflush(stdout);
+    gFailures += !ok;
+}
+
+static const char* const GROUP = "/DataSet/ResolutionLevel 0/TimePoint 0/Channel 0";
+
+// An image: its size, its chunks' size, its sample type; one in gap chunks is not stored (0: all are).
+struct Image {
+    uint64_t size[3], chunk[3];
+    piw::DataType type;
+    uint64_t gap;
+    unsigned mask;        // the filters that some chunks (number % 5 == 3) leave out
+    uint32_t fill = 0;    // the dataset's fill value (its bits)
+    bool big = false;     // big-endian samples
+    int grows = -1;       // the dimension (0: z, 1: y, 2: x) without a largest size
+    unsigned user = 0;    // the bytes of a user block, in front of the HDF5 file
+    size_t bytes() const { return type == piw::DataType::UInt8 ? 1 : type == piw::DataType::UInt16 ? 2 : 4; }
+    bool stored(uint64_t cx, uint64_t cy, uint64_t cz) const {
+        const uint64_t nx = (size[0] + chunk[0] - 1)/chunk[0], ny = (size[1] + chunk[1] - 1)/chunk[1];
+        return !gap || ((cz*ny + cy)*nx + cx)%gap != gap/2;
+    }
+    uint32_t written(uint64_t x, uint64_t y, uint64_t z) const {   // a different value for the neighbours along every axis
+        const uint64_t v = 1 + x*3 + y*7 + z*13 + x/8*31 + y/8*57 + z/8*101;
+        return bytes() == 1 ? (uint32_t)(v%255 + 1) : bytes() == 2 ? (uint32_t)(v%65535 + 1) : (uint32_t)(v*65537 + 1);
+    }
+    uint32_t voxel(uint64_t x, uint64_t y, uint64_t z) const {
+        return stored(x/chunk[0], y/chunk[1], z/chunk[2]) ? written(x, y, z) : fill;
+    }
+};
+
+static void put(uint8_t* to, uint32_t v, size_t bytes){ for(size_t b = 0; b < bytes; ++b) to[b] = (uint8_t)(v >> (8*b)); }
+static uint32_t get(const uint8_t* from, size_t bytes){ uint32_t v = 0; for(size_t b = 0; b < bytes; ++b) v |= (uint32_t)from[b] << (8*b); return v; }
+
+static bool textAttribute(hid_t object, const std::string& name, const std::string& text){
+    const hsize_t n = text.size();
+    const hid_t space = H5Screate_simple(1, &n, NULL), a = H5Acreate2(object, name.c_str(), H5T_C_S1, space, H5P_DEFAULT, H5P_DEFAULT);
+    const bool ok = a >= 0 && H5Awrite(a, H5T_C_S1, text.data()) >= 0;
+    if(a >= 0) H5Aclose(a);
+    H5Sclose(space);
+    return ok;
+}
+
+// The bytes of a chunk as the pipeline (shuffle for 2 and 4 bytes, lz4) stores them, without the filters of mask.
+static void encode(const std::vector<uint8_t>& raw, size_t bytes, unsigned mask, std::vector<uint8_t>& out){
+    std::vector<uint8_t> shuffled(raw);
+    const size_t n = raw.size()/bytes;
+    const unsigned lz4Bit = bytes > 1 ? 2 : 1;
+    if(bytes > 1 && !(mask & 1)) for(size_t k = 0; k < n; ++k) for(size_t b = 0; b < bytes; ++b) shuffled[b*n + k] = raw[k*bytes + b];
+    if(mask & lz4Bit){ out = shuffled; return; }
+    out.resize(16 + (size_t)LZ4_compressBound((int)raw.size()));
+    const int stored = LZ4_compress_default((const char*)shuffled.data(), (char*)out.data() + 16, (int)shuffled.size(), (int)out.size() - 16);
+    for(int b = 0; b < 8; ++b) out[(size_t)b] = (uint8_t)((uint64_t)raw.size() >> (8*(7 - b)));
+    for(int b = 0; b < 4; ++b) out[8 + (size_t)b] = (uint8_t)(raw.size() >> (8*(3 - b)));
+    for(int b = 0; b < 4; ++b) out[12 + (size_t)b] = (uint8_t)((unsigned)stored >> (8*(3 - b)));
+    out.resize(16 + (size_t)stored);
+}
+
+// An .ims file as far as readIms and imsInfo look at it.
+static bool writeFile(const std::string& path, const Image& m){
+    const hid_t access = H5Pcreate(H5P_FILE_ACCESS);
+    if(m.grows < 0) H5Pset_libver_bounds(access, H5F_LIBVER_V18, H5F_LIBVER_V18);   // as the converter: a version-1 B-tree
+    else H5Pset_libver_bounds(access, H5F_LIBVER_LATEST, H5F_LIBVER_LATEST);
+    const hid_t block512 = H5Pcreate(H5P_FILE_CREATE);
+    H5Pset_userblock(block512, m.user);
+    const hid_t file = H5Fcreate(path.c_str(), H5F_ACC_TRUNC, block512, access);
+    H5Pclose(block512);
+    H5Pclose(access);
+    if(file < 0) return false;
+    const hid_t links = H5Pcreate(H5P_LINK_CREATE), create = H5Pcreate(H5P_DATASET_CREATE);
+    H5Pset_create_intermediate_group(links, 1);
+    const hsize_t size[3] = {m.size[2], m.size[1], m.size[0]}, chunk[3] = {m.chunk[2], m.chunk[1], m.chunk[0]};
+    H5Pset_chunk(create, 3, chunk);
+    if(m.bytes() > 1) H5Pset_shuffle(create);
+    const unsigned block = 0;
+    H5Pset_filter(create, (H5Z_filter_t)32004, H5Z_FLAG_OPTIONAL, 1, &block);
+    hsize_t most[3] = {size[0], size[1], size[2]};
+    if(m.grows >= 0) most[m.grows] = H5S_UNLIMITED;
+    const hid_t space = H5Screate_simple(3, size, most);
+    const hid_t little = m.type == piw::DataType::UInt8 ? H5T_STD_U8LE : m.type == piw::DataType::UInt16 ? H5T_STD_U16LE :
+                         m.type == piw::DataType::UInt32 ? H5T_STD_U32LE : H5T_IEEE_F32LE;
+    const hid_t type = !m.big ? little : m.type == piw::DataType::UInt16 ? H5T_STD_U16BE :
+                       m.type == piw::DataType::UInt32 ? H5T_STD_U32BE : H5T_IEEE_F32BE;
+    uint8_t fill[4];
+    put(fill, m.fill, 4);
+    if(m.fill) H5Pset_fill_value(create, little, fill);
+    const hid_t data = H5Dcreate2(file, (std::string(GROUP) + "/Data").c_str(), type, space, links, create, H5P_DEFAULT);
+    H5D_chunk_index_t index;
+    bool ok = data >= 0 && H5Dget_chunk_index_type(data, &index) >= 0 && index == (m.grows < 0 ? H5D_CHUNK_IDX_BTREE : H5D_CHUNK_IDX_EARRAY);
+    std::vector<uint8_t> raw((size_t)(m.chunk[0]*m.chunk[1]*m.chunk[2])*m.bytes()), stored;
+    uint64_t number = 0;
+    for(uint64_t z = 0; ok && z < m.size[2]; z += m.chunk[2]) for(uint64_t y = 0; ok && y < m.size[1]; y += m.chunk[1])
+        for(uint64_t x = 0; ok && x < m.size[0]; x += m.chunk[0], ++number){
+            if(!m.stored(x/m.chunk[0], y/m.chunk[1], z/m.chunk[2])) continue;
+            size_t i = 0;
+            for(uint64_t c = 0; c < m.chunk[2]; ++c) for(uint64_t b = 0; b < m.chunk[1]; ++b) for(uint64_t a = 0; a < m.chunk[0]; ++a, i += m.bytes())
+                put(raw.data() + i, m.written(x + a, y + b, z + c), m.bytes());
+            if(m.big) for(size_t k = 0; k < raw.size(); k += m.bytes()) std::reverse(raw.begin() + (std::ptrdiff_t)k, raw.begin() + (std::ptrdiff_t)(k + m.bytes()));
+            const unsigned mask = number%5 == 3 ? m.mask : 0;
+            encode(raw, m.bytes(), mask, stored);
+            const hsize_t offset[3] = {z, y, x};
+            ok = H5Dwrite_chunk(data, H5P_DEFAULT, mask, offset, stored.size(), stored.data()) >= 0;
+        }
+    const hid_t g = H5Gopen2(file, GROUP, H5P_DEFAULT);
+    static const char* const names[3] = {"ImageSizeX", "ImageSizeY", "ImageSizeZ"};
+    for(int a = 0; a < 3; ++a) ok = ok && textAttribute(g, names[a], std::to_string(m.size[a]));
+    if(g >= 0) H5Gclose(g);
+    if(data >= 0) H5Dclose(data);
+    H5Sclose(space); H5Pclose(create); H5Pclose(links);
+    return H5Fclose(file) >= 0 && ok;
+}
+
+struct Region { uint64_t start[3], end[3]; };
+static Region whole(const Image& m){ return Region{{0, 0, 0}, {m.size[0], m.size[1], m.size[2]}}; }
+
+// Reads a region into an output with its axes in this order (order[0] runs fastest) and gap - 1 samples between two;
+// wrong: the voxels that are not the written ones, not counting those in the chunk that holds `except`.
+struct Result { piw::Status status; uint64_t wrong = 0; bool gaps = true; double seconds = 0; };
+static Result read(const std::string& path, const Image& m, const Region& r, int threads, const int order[3], uint64_t gap = 1,
+                   const uint64_t* except = NULL){
+    const uint64_t n[3] = {r.end[0] - r.start[0], r.end[1] - r.start[1], r.end[2] - r.start[2]};
+    int64_t stride[3];
+    uint64_t all = gap;
+    for(int k = 0; k < 3; ++k){ stride[order[k]] = (int64_t)all; all *= n[order[k]]; }
+    const size_t bytes = m.bytes();
+    std::vector<uint8_t> v((size_t)all*bytes, 0xee);
+    Result out;
+    const auto t = std::chrono::steady_clock::now();
+    out.status = piw::readIms(path, 0, 0, 0, r.start, r.end, m.type, v.data(), stride, threads);
+    out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+    if(!out.status.ok()) return out;
+    for(uint64_t z = 0; z < n[2]; ++z) for(uint64_t y = 0; y < n[1]; ++y) for(uint64_t x = 0; x < n[0]; ++x){
+        const uint8_t* at = v.data() + (size_t)((int64_t)x*stride[0] + (int64_t)y*stride[1] + (int64_t)z*stride[2])*bytes;
+        const uint64_t p[3] = {r.start[0] + x, r.start[1] + y, r.start[2] + z};
+        if(except && p[0]/m.chunk[0] == except[0]/m.chunk[0] && p[1]/m.chunk[1] == except[1]/m.chunk[1] && p[2]/m.chunk[2] == except[2]/m.chunk[2]) continue;
+        out.wrong += get(at, bytes) != m.voxel(p[0], p[1], p[2]);
+        for(size_t k = bytes; k < gap*bytes; ++k) out.gaps = out.gaps && at[k] == 0xee;
+    }
+    return out;
+}
+static const int XYZ[3] = {0, 1, 2}, YXZ[3] = {1, 0, 2};
+static std::string text(const Result& r){ return r.status.ok() ? std::to_string(r.wrong) + " wrong voxels" : r.status.message; }
+
+static bool readBytes(const std::string& path, std::string& b){
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if(!f) return false;
+    b.clear();
+    char part[1 << 16];
+    for(size_t n; (n = std::fread(part, 1, sizeof part, f)) > 0;) b.append(part, n);
+    return std::fclose(f) == 0;
+}
+static bool writeBytes(const std::string& path, const std::string& b){
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if(!f) return false;
+    const bool ok = std::fwrite(b.data(), 1, b.size(), f) == b.size();
+    return std::fclose(f) == 0 && ok;
+}
+static uint64_t littleEndian(const std::string& b, size_t at, int n){
+    uint64_t v = 0;
+    for(int i = n - 1; i >= 0; --i) v = v << 8 | (uint8_t)b[at + (size_t)i];
+    return v;
+}
+
+// An entry of the chunk index's leaves ("TREE", 1, 0, the entries (2 bytes), two siblings of 8 bytes, then the entries):
+// the chunk's stored size and filter mask (4 bytes each), its offsets z, y, x and a 0 (8 bytes each) and its address (8).
+struct Entry { size_t at; uint64_t size, origin[3], address; };
+static std::vector<Entry> entries(const std::string& b){
+    std::vector<Entry> v;
+    for(size_t p = b.find("TREE"); p != std::string::npos; p = b.find("TREE", p + 4)){
+        if(p + 24 > b.size() || b[p + 4] != 1 || b[p + 5] != 0) continue;
+        const uint64_t n = littleEndian(b, p + 6, 2);
+        for(uint64_t i = 0; i < n && p + 24 + 48*(i + 1) <= b.size(); ++i){
+            const size_t at = p + 24 + 48*(size_t)i;
+            const Entry e = {at, littleEndian(b, at, 4), {littleEndian(b, at + 24, 8), littleEndian(b, at + 16, 8), littleEndian(b, at + 8, 8)},
+                             littleEndian(b, at + 40, 8)};
+            v.push_back(e);
+        }
+    }
+    return v;
+}
+
+static void many(const fs::path& work){
+    const Image m = {{512, 512, 512}, {8, 8, 8}, piw::DataType::UInt16, 97, 0};
+    const std::string file = (work/"many.ims").string();
+    check(writeFile(file, m), "a file of 262,144 chunks, one in 97 not stored");
+    const Region plane = {{0, 0, 300}, {512, 512, 301}}, small = {{100, 200, 300}, {133, 216, 317}}, one = {{8, 16, 24}, {16, 24, 32}};
+    for(int threads : {1, 4}){
+        const std::string with = ", " + std::to_string(threads) + " thread(s): ";
+        Result r = read(file, m, plane, threads, YXZ);
+        check(r.status.ok() && !r.wrong && r.seconds < 5, "many: a plane of 4096 chunks in " + std::to_string(r.seconds) + " s" + with + text(r));
+        r = read(file, m, small, threads, XYZ);
+        check(r.status.ok() && !r.wrong, "many: a small region" + with + text(r));
+        r = read(file, m, one, threads, XYZ);
+        check(r.status.ok() && !r.wrong, "many: one chunk" + with + text(r));
+    }
+    const Result r = read(file, m, whole(m), 4, YXZ);
+    check(r.status.ok() && !r.wrong, "many: the whole in " + std::to_string(r.seconds) + " s: " + text(r));
+    std::error_code ec;
+    fs::remove(file, ec);
+}
+
+static void filters(const fs::path& work){
+    for(piw::DataType type : {piw::DataType::UInt8, piw::DataType::UInt16, piw::DataType::Float32}) for(unsigned mask = 1; mask < 4; ++mask){
+        if(type == piw::DataType::UInt8 && mask > 1) continue;
+        const Image m = {{130, 125, 60}, {13, 11, 7}, type, 0, mask};   // 1080 chunks
+        const std::string file = (work/"filters.ims").string();
+        bool ok = writeFile(file, m);
+        for(const int* order : {XYZ, YXZ}){
+            Result r = read(file, m, whole(m), 3, order);
+            ok = ok && r.status.ok() && !r.wrong;
+            for(uint64_t c = 0; c < 6; ++c){           // one chunk alone, with its filters and without
+                const Region one = {{13*c, 11, 7}, {13*c + 13, 22, 14}};
+                r = read(file, m, one, 2, order);
+                ok = ok && r.status.ok() && !r.wrong;
+            }
+        }
+        check(ok, "filters: " + std::to_string(m.bytes()) + "-byte samples, chunks that leave out the filters of mask " + std::to_string(mask));
+    }
+}
+
+static void foreign(const fs::path& work){
+    static const piw::DataType types[4] = {piw::DataType::UInt8, piw::DataType::UInt16, piw::DataType::UInt32, piw::DataType::Float32};
+    static const uint32_t fills[4] = {7, 777, 70000, 0x3fc00000};        // the last: 1.5
+    const std::string file = (work/"foreign.ims").string();
+    for(int t = 0; t < 4; ++t) for(int big = 0; big < (t ? 2 : 1); ++big) for(int filled = 0; filled < 2; ++filled){
+        const Image m = {{130, 100, 90}, {16, 16, 8}, types[t], 7, big ? 3u : 0u, filled ? fills[t] : 0, big != 0};
+        const Region part = {{20, 30, 40}, {21, 47, 60}}, one = {{33, 33, 33}, {40, 40, 40}};   // `one` lies in one chunk
+        bool ok = writeFile(file, m);
+        std::string what;
+        for(const Region& r : {whole(m), part, one}) for(int threads : {1, 8}){
+            const Result got = read(file, m, r, threads, threads == 1 ? XYZ : YXZ);
+            if(!got.status.ok() || got.wrong){ ok = false; what = ": " + text(got); }
+        }
+        check(ok, "foreign: type " + std::to_string(t) + (big ? ", big-endian" : "") + (filled ? ", a fill value" : "") + what);
+    }
+}
+
+static void layouts(const fs::path& work){
+    std::mt19937 random(7);
+    int orders[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
+    for(piw::DataType type : {piw::DataType::UInt8, piw::DataType::UInt16, piw::DataType::UInt32, piw::DataType::Float32}){
+        const Image m = {{150, 131, 40}, {64, 48, 16}, type, 11, 0};
+        const std::string file = (work/"layouts.ims").string();
+        bool ok = writeFile(file, m);
+        for(int i = 0; i < 90; ++i){
+            Region r = whole(m);
+            if(i >= 12) for(int a = 0; a < 3; ++a){
+                r.start[a] = random()%m.size[a];
+                r.end[a] = r.start[a] + 1 + random()%(m.size[a] - r.start[a]);
+            }
+            const Result got = read(file, m, r, 1 + i%5, orders[i%6], 1 + (uint64_t)(i/6)%2);
+            ok = ok && got.status.ok() && !got.wrong && got.gaps;
+        }
+        check(ok, "layouts: 90 regions in every axis order, with and without gaps, sample type " + std::to_string((int)type));
+    }
+}
+
+static void grown(const fs::path& work){
+    const std::string file = (work/"grown.ims").string();
+    for(int grows = 0; grows < 3; ++grows) for(uint64_t gap : {0, 7}){
+        const Image m = {{170, 120, 90}, {16, 10, 7}, piw::DataType::UInt16, gap, 1, gap ? 77u : 0u, false, grows};   // 11 x 12 x 13 chunks
+        bool ok = writeFile(file, m);
+        const Region part = {{20, 30, 40}, {120, 47, 81}}, one = {{33, 33, 33}, {40, 40, 35}};   // `one` lies in one chunk
+        std::string what;
+        for(const Region& r : {whole(m), part, one}) for(int threads : {1, 6}){
+            const Result got = read(file, m, r, threads, threads == 1 ? XYZ : YXZ);
+            if(!got.status.ok() || got.wrong){ ok = false; what += ": " + text(got); }
+        }
+        check(ok, std::string("grown: a dataset that can grow along ") + "zyx"[grows] + (gap ? ", with gaps" : "") + what);
+    }
+}
+
+static void user(const fs::path& work){
+    const std::string file = (work/"user.ims").string();
+    const Image m = {{170, 120, 90}, {16, 10, 7}, piw::DataType::UInt16, 7, 1, 0, false, -1, 512};
+    const Region one = {{33, 33, 33}, {40, 40, 35}};
+    bool ok = writeFile(file, m);
+    std::string what;
+    for(const Region& r : {whole(m), one}){
+        const Result got = read(file, m, r, 4, YXZ);
+        if(!got.status.ok() || got.wrong){ ok = false; what += ": " + text(got); }
+    }
+    check(ok, "user: a file with a user block" + what);
+}
+
+#ifndef _WIN32
+static void driver(const fs::path& work, const char* self){   // HDF5 looks at the variable once, when it starts: another process
+    const Image m = {{96, 80, 64}, {16, 16, 8}, piw::DataType::UInt16, 7, 0};
+    bool ok = writeFile((work/"driver.ims").string(), m);
+    const std::string call = "HDF5_DRIVER=stdio \"" + std::string(self) + "\" - \"" + work.string() + "\" driver";
+    ok = ok && std::system(call.c_str()) == 0;
+    check(ok, "driver: another process, HDF5_DRIVER=stdio");
+}
+static int driverChild(const fs::path& work){
+    const Image m = {{96, 80, 64}, {16, 16, 8}, piw::DataType::UInt16, 7, 0};
+    const Result r = read((work/"driver.ims").string(), m, whole(m), 3, YXZ);
+    const hid_t access = H5Pcreate(H5P_FILE_ACCESS);
+    const bool other = H5Pget_driver(access) != H5FD_SEC2;
+    H5Pclose(access);
+    if(!other || !r.status.ok() || r.wrong) std::printf("    %s, %s\n", other ? "another driver" : "HDF5's default driver", text(r).c_str());
+    std::fflush(stdout);
+    return other && r.status.ok() && !r.wrong ? 0 : 1;
+}
+#endif
+
+static void damaged(const fs::path& work){
+    const Image m = {{96, 80, 64}, {16, 16, 8}, piw::DataType::UInt16, 0, 0};   // 240 chunks: one alone is looked up by HDF5
+    const std::string file = (work/"good.ims").string(), bad = (work/"bad.ims").string();
+    std::string good;
+    check(writeFile(file, m) && readBytes(file, good), "damaged: the file is written");
+    const std::vector<Entry> all = entries(good);
+    check(all.size() == 240, "damaged: its index has " + std::to_string(all.size()) + " entries");
+    if(all.size() != 240) return;
+
+    // reads the damaged file whole and its damaged chunk alone; mustFail: right voxels are not enough
+    auto survives = [&](const std::string& b, const Entry& e, bool mustFail, bool dataOnly) -> bool {
+        if(!writeBytes(bad, b)) return false;
+        bool ok = true;
+        const Region one = {{e.origin[0], e.origin[1], e.origin[2]}, {e.origin[0] + 16, e.origin[1] + 16, e.origin[2] + 8}};
+        for(int threads : {1, 8}) for(int alone = 0; alone < 2; ++alone){
+            const Result r = read(bad, m, alone ? one : whole(m), threads, YXZ, 1, dataOnly ? e.origin : NULL);
+            const bool right = r.status.ok() ? !mustFail && !r.wrong : !r.status.message.empty();
+            if(!right) std::printf("    entry at %zu, %d thread(s), %s: %s\n", e.at, threads, alone ? "alone" : "whole", text(r).c_str());
+            ok = ok && right;
+        }
+        return ok;
+    };
+    auto with = [&](size_t at, uint64_t value, int n){
+        std::string b = good;
+        for(int i = 0; i < n; ++i) b[at + (size_t)i] = (char)(value >> (8*i));
+        return b;
+    };
+    const Entry& e = all[137];
+    check(survives(with(e.at, 0xffffffffu, 4), e, true, false), "damaged: a stored size of 4 GB");
+    check(survives(with(e.at, 0, 4), e, true, false), "damaged: a stored size of 0");
+    check(survives(with(e.at, 20, 4), e, true, false), "damaged: a stored size too small");
+    check(survives(with(e.at + 40, good.size() + 4096, 8), e, true, false), "damaged: an address past the end");
+    check(survives(with(e.at + 40, good.size() - 10, 8), e, true, false), "damaged: an address just in front of the end");
+    check(survives(with(e.at + 40, 0xffffffffffffff00ull, 8), e, true, false), "damaged: an address of nearly 2^64");
+    check(survives(with(e.at + 40, 0xffffffffffffffffull, 8), e, true, false), "damaged: no address");
+    check(survives(with(e.at + 32, 2, 8), e, true, false), "damaged: a fourth offset other than 0");
+    // Damage that leaves every record with a chunk that decodes. (A chunk alone cannot be told from another one.)
+    auto refused = [&](const std::string& b, const Image& of, const std::string& what){
+        writeBytes(bad, b);
+        const Result r = read(bad, of, whole(of), 4, XYZ);
+        check(!r.status.ok(), "damaged: " + what + ": " + text(r));
+    };
+    auto copy = [&](std::string& b, const Entry& from, const Entry& to, size_t at, size_t n){   // bytes of a record
+        std::copy(good.begin() + (std::ptrdiff_t)(from.at + at), good.begin() + (std::ptrdiff_t)(from.at + at + n), b.begin() + (std::ptrdiff_t)(to.at + at));
+    };
+    std::string b = good;
+    copy(b, all[20], e, 0, 4);
+    copy(b, all[20], e, 40, 8);
+    refused(b, m, "the size and the address of another chunk");      // in order: only the overlap shows it
+    b = good;
+    copy(b, all[136], e, 8, 24);
+    copy(b, e, all[136], 8, 24);
+    refused(b, m, "two chunks' offsets exchanged");                  // no overlap: only the order shows it
+    {   // Above the most that a chunk can take in the file, and all of it there: only the limit shows it. The last chunk,
+        // so that it lies on no other one; it would decode, as the bytes behind an LZ4 block are not looked at.
+        const Entry last = *std::max_element(all.begin(), all.end(), [](const Entry& x, const Entry& y){ return x.address < y.address; });
+        const uint64_t most = 8*(16*16*8*2) + 1024;
+        for(uint64_t over = 0; over < 2; ++over){
+            std::string longer = with(last.at, most + over, 4);
+            longer.resize((size_t)(last.address + most + 4096), '\0');
+            check(survives(longer, last, over != 0, false), over ? "damaged: a stored size one byte above the most" : "damaged: the largest stored size");
+        }
+    }
+    {   // A dataset with chunks not stored: one more missing is no damage, unless a record says it is outside.
+        const Image holes = {{96, 80, 64}, {16, 16, 8}, piw::DataType::UInt16, 7, 0};
+        const std::string sound = good;
+        std::vector<Entry> some;
+        if(writeFile(file, holes) && readBytes(file, good)) some = entries(good);
+        check(some.size() > 200 && some.size() < 240, "damaged: a file with " + std::to_string(some.size()) + " chunks");
+        if(some.size() > 200) refused(with(some.back().at + 8, 64, 8), holes, "the last chunk outside the dataset");
+        good = sound;
+    }
+    std::mt19937 random(3);
+    int wrong = 0;
+    for(int i = 0; i < 400; ++i){
+        const Entry& f = all[random()%all.size()];
+        static const int fields[4][2] = {{0, 4}, {40, 8}, {8, 32}, {0, 4}};
+        const int* field = fields[i%4];
+        b = good;
+        b[f.at + (size_t)field[0] + random()%(unsigned)field[1]] ^= (char)(1u << random()%8);
+        wrong += !survives(b, f, false, false);
+    }
+    check(!wrong, "damaged: 400 bits flipped in the sizes, addresses and offsets of the index, " + std::to_string(wrong) + " read wrong");
+    wrong = 0;
+    for(int i = 0; i < 400; ++i){
+        const Entry& f = all[random()%all.size()];
+        b = good;
+        const size_t at = i%2 ? random()%16 : random()%(size_t)f.size;    // half of them in the lz4 filter's header
+        b[(size_t)f.address + at] ^= (char)(1u << random()%8);
+        wrong += !survives(b, f, false, true);
+    }
+    check(!wrong, "damaged: 400 bits flipped in the chunks, " + std::to_string(wrong) + " reached other chunks");
+    wrong = 0;
+    for(int i = 0; i < 40; ++i) wrong += !survives(good.substr(0, 1 + random()%(good.size() - 1)), e, true, false);
+    check(!wrong, "damaged: a file cut short in 40 places, " + std::to_string(wrong) + " read without an error");
+    for(int i = 0; i < 20; ++i){          // the checksums read the same chunks: an error or not, the call ends
+        const Entry& f = all[random()%all.size()];
+        writeBytes(bad, with(f.at + (i%2 ? 40 : 0), random()*(uint64_t)4097, i%2 ? 8 : 4));
+        piw::ImsInfo info;
+        (void)piw::imsInfo(bad, info, true);
+    }
+    check(true, "damaged: imsInfo with checksums ends");
+}
+
+#ifndef _WIN32
+static void changed(const fs::path& work){
+    const Image m = {{512, 512, 128}, {32, 32, 16}, piw::DataType::UInt16, 0, 0};
+    const Image other = {{512, 512, 128}, {64, 16, 16}, piw::DataType::UInt16, 0, 0};
+    const std::string file = (work/"stable.ims").string(), copy = (work/"changing.ims").string(), next = (work/"next.ims").string();
+    std::string good, second;
+    check(writeFile(file, m) && writeFile(next, other) && readBytes(file, good) && readBytes(next, second), "changed: the files are written");
+    int wrong = 0, errors = 0;
+    std::mt19937 random(5);
+    for(int i = 0; i < 60; ++i){
+        const int how = i%3;               // cut, replaced by another file, or the other file renamed over it
+        writeBytes(copy, good);
+        if(how == 2) writeBytes(next, second);
+        const uint64_t cut = random()%good.size();
+        const int wait = (int)(random()%12000);
+        std::atomic<bool> started(false);
+        std::thread change([&]{
+            started = true;
+            std::this_thread::sleep_for(std::chrono::microseconds(wait));
+            std::error_code ec;
+            if(how == 0) fs::resize_file(copy, cut, ec);
+            else if(how == 1) fs::remove(copy, ec);
+            else fs::rename(next, copy, ec);
+        });
+        while(!started) std::this_thread::yield();
+        const Region small = {{64, 64, 32}, {96, 96, 48}};
+        const Result r = read(copy, m, i%4 == 3 ? small : whole(m), 1 + i%8, YXZ);
+        change.join();
+        errors += !r.status.ok();
+        wrong += r.status.ok() && r.wrong;      // (the other file has the same voxels in chunks of another size)
+    }
+    check(!wrong, "changed: 60 reads of files cut, removed or replaced meanwhile, " + std::to_string(errors) + " ended with an error, " +
+                  std::to_string(wrong) + " wrong");
+}
+#endif
+
+#ifndef _WIN32
+using piw::detail::ReadStep;
+static std::vector<ReadStep> gSteps;            // the steps of the call so far
+static size_t gAt = 0;                          // the one that runs gChange (1: the first), 0: none
+static std::function<void()> gChange;
+static void step(ReadStep s){ gSteps.push_back(s); if(gSteps.size() == gAt) gChange(); }
+
+static void cut(const fs::path& work){          // by HDF5, which gives zeros behind the end of a file
+    const Image m = {{128, 128, 128}, {16, 16, 8}, piw::DataType::UInt16, 0, 3};     // every fifth chunk has no filters
+    const std::string file = (work/"cut.ims").string();
+    std::string good;
+    check(writeFile(file, m) && readBytes(file, good), "cut: the file is written");
+    Entry plain = {0, 0, {0, 0, 0}, 0};
+    for(const Entry& e : entries(good)) if(e.size == 16*16*8*2 && e.address > plain.address) plain = e;
+    const Region one = {{plain.origin[0], plain.origin[1], plain.origin[2]}, {plain.origin[0] + 16, plain.origin[1] + 16, plain.origin[2] + 8}};
+    piw::detail::gReadWatchTest.step = step;
+    gChange = [&]{ std::error_code ec; fs::resize_file(file, plain.address, ec); };
+    for(size_t at = 0; at < 2; ++at){
+        gAt = at; gSteps.clear();
+        const Result r = read(file, m, one, 1, XYZ);
+        const bool looked = gSteps == std::vector<ReadStep>{ReadStep::LookedUp};
+        check(looked && (at ? !r.status.ok() : r.status.ok() && !r.wrong), std::string("cut: a chunk without filters") + (at ? ", the file cut in front of it: " : ": ") + text(r));
+    }
+    piw::detail::gReadWatchTest.step = NULL;
+}
+#endif
+
+#if defined(__linux__)
+static bool writeAt(const std::string& path, uint64_t at, const std::string& bytes){
+    const int fd = open(path.c_str(), O_WRONLY);
+    const bool ok = fd >= 0 && pwrite(fd, bytes.data(), bytes.size(), (off_t)at) == (ssize_t)bytes.size();
+    if(fd >= 0) close(fd);
+    return ok;
+}
+// The file's bytes, as if written an hour ago: the clock of a file's times advances in steps of some milliseconds, and the
+// next change must be seen.
+static bool writeOld(const std::string& path, const std::string& b){
+    const bool ok = writeBytes(path, b);
+    struct timespec t[2];
+    clock_gettime(CLOCK_REALTIME, &t[0]);
+    t[0].tv_sec -= 3600;
+    t[1] = t[0];
+    return ok && utimensat(AT_FDCWD, path.c_str(), t, 0) == 0;
+}
+static void nextTick(){ std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
+// Writes into a file and sets its times back.
+static bool writeUnseen(const std::string& path, uint64_t at, const std::string& bytes){
+    struct stat was;
+    nextTick();
+    if(stat(path.c_str(), &was) != 0 || !writeAt(path, at, bytes)) return false;
+    const struct timespec t[2] = {was.st_atim, was.st_mtim};
+    return utimensat(AT_FDCWD, path.c_str(), t, 0) == 0;
+}
+
+// What the library asks the system for: every fsync of a file that is only open for reading, every return of a lock that
+// nobody holds, and what to do right before a lock is taken (flock); noLocks: as a file system without locks. (The library's calls come here, since the program's own functions go first.)
+static struct { long syncs, returns; bool noLocks; std::function<void()> beforeLock; } gCalls;
+static bool onlyRead(int fd){ return (syscall(SYS_fcntl, fd, F_GETFL) & O_ACCMODE) == O_RDONLY; }
+extern "C" int fsync(int fd){
+    gCalls.syncs += onlyRead(fd);
+    return (int)syscall(SYS_fsync, fd);
+}
+extern "C" int fcntl(int fd, int command, ...){
+    va_list list;
+    va_start(list, command);
+    void* const value = va_arg(list, void*);
+    va_end(list);
+    gCalls.returns += command == F_OFD_SETLK && ((const struct flock*)value)->l_type == F_UNLCK;
+    return (int)syscall(SYS_fcntl, fd, command, value);
+}
+extern "C" int flock(int fd, int how) noexcept {
+    if(gCalls.noLocks){ errno = ENOSYS; return -1; }
+    if(!(how & LOCK_UN) && gCalls.beforeLock) gCalls.beforeLock();
+    return (int)syscall(SYS_flock, fd, how);
+}
+
+// Where the lock is taken: a writer right before it, and what is asked of the system.
+static void borders(const fs::path& work, const std::string& good, const Image& m){
+    piw::detail::ReadWatchTest& t = piw::detail::gReadWatchTest;
+    const std::string file = (work/"borders.ims").string();
+    for(int longer = 0; longer < 2; ++longer){
+        writeOld(file, good);
+        int calls = 0;
+        gCalls.beforeLock = [&]{ ++calls; nextTick(); writeAt(file, longer ? good.size() : good.size()/2, longer ? "x" : good.substr(good.size()/2, 1)); };
+        const Result r = read(file, m, whole(m), 2, XYZ);
+        gCalls.beforeLock = nullptr;
+        check(r.status.ok() && !r.wrong && calls == 1, "watched: a writer that is done just before the lock is taken, " + std::to_string(calls) + " locks: " + text(r));
+    }
+    writeOld(file, good);
+    const long syncs = gCalls.syncs, returns = gCalls.returns;
+    const Result r = read(file, m, whole(m), 2, XYZ);
+    check(r.status.ok() && !r.wrong && gCalls.syncs == syncs && gCalls.returns >= returns + 2,
+          "watched: a read calls fsync " + std::to_string(gCalls.syncs - syncs) + " times and gives a lock that nobody holds back " + std::to_string(gCalls.returns - returns) + " times: " + text(r));
+    (void)t;
+}
+
+static void watched(const fs::path& work){
+    const Image m = {{128, 128, 64}, {32, 32, 16}, piw::DataType::UInt16, 0, 3};      // chunk 3 has no filters
+    const std::string file = (work/"watched.ims").string(), next = (work/"next.ims").string(), link = (work/"link.ims").string();
+    std::string good;
+    bool ok = writeFile(file, m) && readBytes(file, good) && writeOld(file, good);
+    const hid_t f = H5Fcreate(link.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT), links = H5Pcreate(H5P_LINK_CREATE);
+    H5Pset_create_intermediate_group(links, 1);
+    ok = ok && H5Lcreate_external("watched.ims", GROUP, f, GROUP, links, H5P_DEFAULT) >= 0;
+    H5Pclose(links);
+    ok = H5Fclose(f) >= 0 && ok;
+    uint64_t plain = 0;                                       // the address of a chunk without filters
+    for(const Entry& e : entries(good)) if(e.size == 32*32*16*2) plain = e.address;
+    check(ok && plain, "watched: a file and a link file");
+    const std::string said = "was changed by another program while it was read";
+    piw::detail::ReadWatchTest& t = piw::detail::gReadWatchTest;
+    t.everyFile = true;
+    borders(work, good, m);
+    t.step = step;
+    const Region small = {{40, 40, 20}, {50, 50, 30}};
+    for(int linked = 0; linked < 2; ++linked){
+        const std::string path = linked ? link : file, name = linked ? "watched, a linked part: " : "watched: ";
+        const auto call = [&](int which){      // 0: all voxels, 1: a small region, 2: info, 3: info with checksums, 4: the size
+            Result r;
+            if(which < 2) return read(path, m, which ? small : whole(m), which ? 1 : 4, YXZ);
+            piw::ImsInfo info;
+            uint64_t size[3] = {7, 7, 7};
+            piw::DataType type;
+            r.status = which < 4 ? piw::imsInfo(path, info, which == 3) : piw::imsDataset(path, 0, 0, 0, size, type);
+            if(!r.status.ok()) r.wrong = !info.datasets.empty() || size[0] != 7;      // an error leaves the outputs alone
+            return r;
+        };
+        const auto begin = [&]{ gAt = 0; gSteps.clear(); };
+        for(int which = 0; which < 5; ++which){
+            const std::string what = name + "call " + std::to_string(which) + ": ";
+            begin();
+            const long b = t.taken;
+            Result r = call(which);
+            const std::vector<ReadStep> steps = gSteps;
+            check(r.status.ok() && !r.wrong && steps.size() >= 3 && t.taken > b,
+                  what + std::to_string(steps.size()) + " steps: " + text(r));
+            // a change of the file right after every opening, before every comparison and after every closing
+            int unseen = 0, tried = 0, between = 0;
+            std::string unlike;
+            for(size_t at = 1; at <= steps.size(); ++at) for(int how = 0; how < 2; ++how){
+                begin();
+                gAt = at;
+                gChange = [&]{ writeAt(file, how ? good.size() : good.size()/2, how ? "x" : good.substr(good.size()/2, 1)); };   // the same byte again; a longer file
+                r = call(which);
+                ++tried;
+                // A link file is opened first and closed last: a change before the part's first opening and one after its
+                // last closing are none. After a closing in between, only the next opening shows it.
+                const bool outside = linked ? at == 1 || at + 2 >= steps.size() : at == steps.size();
+                between += !outside && steps[at - 1] == ReadStep::Closed;
+                if(r.status.ok() ? !outside : r.status.message.find(said) == std::string::npos || r.wrong){ ++unseen; unlike = std::to_string(at) + ": " + text(r); }
+                writeOld(file, good);
+            }
+            check(!unseen && (!linked || which == 4 || between), what + std::to_string(tried) + " changes, " + std::to_string(between) + " of them between two openings, " +
+                                                                 std::to_string(unseen) + " not reported " + unlike);
+        }
+        static const char* const names[5] = {"chmod", "a new hard link", "another file renamed over it", "removed", "renamed"};
+        for(int how = 0; how < 5; ++how){
+            if(linked && how >= 2) continue;            // (a link file opens its part many times: it must stay there)
+            writeBytes(next, "another file");
+            begin();
+            gAt = linked || how >= 3 ? 2 : 1;           // (HDF5 looks at the name once more at the end of its opening)
+            gChange = [&]{
+                std::error_code ec;
+                if(how == 0) chmod(file.c_str(), 0600);
+                else if(how == 1) fs::create_hard_link(file, file + ".2", ec);
+                else if(how == 2) fs::rename(next, file, ec);
+                else if(how == 3) fs::remove(file, ec);
+                else fs::rename(file, next, ec);
+            };
+            const Result r = call(0);
+            check(r.status.ok() && !r.wrong, name + names[how] + ": " + text(r));
+            fs::remove(file + ".2");
+            fs::remove(file);
+            writeOld(file, good);
+        }
+        {   // A writer that sets the times back when it is done: zeros in a chunk without filters, and its bytes again.
+            // The first try of the call reads the zeros, and only the status tells.
+            begin();
+            call(0);
+            const size_t last = gSteps.size();
+            begin();
+            gAt = linked ? 2 : 1;
+            bool damaged = false;
+            gChange = [&]{
+                damaged = !damaged;
+                writeUnseen(file, plain, damaged ? std::string(32*32*16*2, '\0') : good.substr((size_t)plain, 32*32*16*2));
+                gAt = damaged ? last : 0;
+            };
+            const Result r = call(0);
+            check(!damaged && r.status.ok() && !r.wrong, name + "a chunk overwritten and written again, the times set back: " + text(r));
+            writeOld(file, good);
+            begin();
+            gAt = 1;
+            gChange = [&]{ nextTick(); chmod(file.c_str(), gAt%2 ? 0600 : 0644); ++gAt; };
+            const Result r2 = call(0);
+            check(!r2.status.ok() && r2.status.message.find(said) != std::string::npos, name + "a status that changes all the time: " + text(r2));
+        }
+        {   // a writer's lock: flock, as HDF5's writers do
+            writeOld(file, good);
+            begin();
+            int ready[2], done[2];
+            const bool pipes = pipe(ready) == 0 && pipe(done) == 0;
+            const pid_t child = pipes ? fork() : -1;
+            if(child == 0){                                 // a writer: a lock on the whole file, until the parent is through
+                const int fd = open(file.c_str(), O_RDWR);
+                char c = fd >= 0 && flock(fd, LOCK_EX) == 0 ? 'y' : 'n';
+                close(done[1]);
+                if(write(ready[1], &c, 1) != 1 || ::read(done[0], &c, 1) < 0) _exit(1);
+                _exit(0);
+            }
+            char c = 'n';
+            const bool held = child > 0 && ::read(ready[0], &c, 1) == 1 && c == 'y';
+            const Result refused = call(0);
+            close(done[1]);
+            int status = 0;
+            if(child > 0) waitpid(child, &status, 0);
+            close(done[0]); close(ready[0]); close(ready[1]);
+            const Result after = call(0);
+            check(held && !refused.status.ok() && refused.status.message.find(said) == std::string::npos, name + "a writer's lock: " + text(refused));
+            check(after.status.ok() && !after.wrong, name + "once it is gone: " + text(after));
+        }
+    }
+    // Only the part is on network storage: the link file's driver is the one that sees its changes.
+    t.only = "watched.ims";
+    gAt = 0; gSteps.clear();
+    const Result part = read(link, m, whole(m), 4, YXZ);
+    gAt = gSteps.size() - 1;
+    gSteps.clear();
+    gChange = [&]{ writeAt(file, good.size()/2, good.substr(good.size()/2, 1)); };
+    const Result seen = read(link, m, whole(m), 4, YXZ);
+    check(part.status.ok() && !part.wrong && gSteps.size() >= 3 && seen.status.message.find(said) != std::string::npos, "watched, a linked part on network storage and a link file that is not: " + text(part) + ", then changed: " + text(seen));
+    gAt = 0;
+    t = {false, NULL, 0, NULL};
+}
+
+// With HDF5_USE_FILE_LOCKING set, which HDF5 reads when it starts: FALSE: no lock, and a writer's is no error; TRUE: the
+// lock is taken by every read. A change is an error all the same.
+static int lockingChild(const fs::path& work, const std::string& setting){
+    const Image m = {{128, 128, 64}, {32, 32, 16}, piw::DataType::UInt16, 0, 3};
+    const std::string file = (work/"locking.ims").string(), as = "watched, HDF5_USE_FILE_LOCKING=" + setting + ": ";
+    std::string good;
+    piw::detail::ReadWatchTest& t = piw::detail::gReadWatchTest;
+    t = {true, step, 0, NULL};
+    check(writeFile(file, m) && readBytes(file, good) && writeOld(file, good), as + "the file");
+    const bool none = setting == "FALSE";
+    for(int i = 0; i < 3; ++i){
+        gSteps.clear();
+        const Result r = read(file, m, whole(m), 2, YXZ);
+        check(r.status.ok() && !r.wrong && gSteps.size() == (none ? 2 : 3) && t.taken == (none ? 0 : i + 1),
+              as + std::to_string(gSteps.size()) + " steps, " + std::to_string(t.taken) + " locks, " + text(r));
+    }
+    gAt = gSteps.size() - 1;
+    gSteps.clear();
+    gChange = [&]{ writeAt(file, good.size()/2, good.substr(good.size()/2, 1)); };
+    const Result r = read(file, m, whole(m), 2, YXZ);
+    check(r.status.message.find("was changed by another program") != std::string::npos, as + "a change: " + text(r));
+    gAt = 0;
+    const int fd = open(file.c_str(), O_RDWR);
+    check(fd >= 0 && flock(fd, LOCK_EX) == 0 && read(file, m, whole(m), 2, YXZ).status.ok() == none, as + "a writer's lock");
+    close(fd);
+    return gFailures ? 1 : 0;
+}
+static void locking(const fs::path& work, const char* self){
+    for(const char* setting : {"FALSE", "TRUE"}){
+        const pid_t child = fork();
+        if(child == 0){
+            setenv("HDF5_USE_FILE_LOCKING", setting, 1);
+            execl("/proc/self/exe", self, "-", work.string().c_str(), "locking", setting, (char*)NULL);
+            _exit(127);
+        }
+        int status = 1;
+        check(child > 0 && waitpid(child, &status, 0) == child && status == 0, std::string("watched: with HDF5_USE_FILE_LOCKING=") + setting + ", another process");
+    }
+}
+#endif
+
+int main(int argc, char** argv){
+    const fs::path work = argc > 2 ? fs::path(argv[2]) : fs::path("chunkread_work");
+    #ifndef _WIN32
+    if(argc > 3 && std::string(argv[3]) == "driver") return driverChild(work);
+    #endif
+    #if defined(__linux__)
+    if(argc > 4 && std::string(argv[3]) == "locking") return lockingChild(work, argv[4]);
+    #endif
+    std::error_code ec;
+    fs::remove_all(work, ec);
+    fs::create_directories(work);
+    many(work);
+    filters(work);
+    foreign(work);
+    layouts(work);
+    grown(work);
+    user(work);
+    damaged(work);
+    #ifndef _WIN32
+    driver(work, argv[0]);
+    cut(work);
+    changed(work);
+    #endif
+    #if defined(__linux__)
+    watched(work);
+    locking(work, argv[0]);
+    #endif
+    fs::remove_all(work, ec);
+    std::printf(gFailures ? "%d CHECKS FAILED\n" : "all checks passed\n", gFailures);
+    return gFailures ? 1 : 0;
+}

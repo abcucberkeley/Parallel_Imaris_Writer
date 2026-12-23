@@ -5,14 +5,16 @@
 // chunked 3-D Data dataset (dims z, y, x) next to its Histogram datasets, and /DataSetInfo holds
 // the metadata as string attributes. ImarisWriter compresses every chunk itself (byte shuffle for
 // 2- and 4-byte integers, then LZ4 in the HDF5 lz4 filter format, id 32004) and writes it with
-// H5Dwrite_chunk, so the chunks are read raw here (H5Dread_chunk) and decoded here: no HDF5
-// filter needs to be registered. Raw reads are serial; decoding runs in an OpenMP loop.
+// H5Dwrite_chunk, so the chunks are read raw here and decoded here: no HDF5 filter needs to be
+// registered. HDF5 says where the chunks are; threads then read them from the file themselves and
+// decode them (src/chunkread.h), or, where that is not possible, HDF5 reads them one by one.
 // Like the rest of the core: no printing (HDF5's error stack is silenced for each call), no exit,
 // errors come back as a Status, and every call holds the library mutex (HDF5 here is not
 // thread-safe). verifyIms opens the file through a read-only driver that prefetches the nodes of
 // the chunk indexes (Prefetch, below).
 #include "parallelimariswriter.h"
-#include "lz4block.h"    // the blocks of the lz4 filter
+#include "readwatch.h"   // ReadWatchTest: for the tests
+#include "chunkread.h"   // chunks read, decoded and placed on several threads
 #include "imscore.h"     // GetOptimalImagePyramid: the levels ImarisWriter makes
 #include "numbertext.h"
 #include "processlock.h"
@@ -30,6 +32,7 @@
 #include <unistd.h>
 #endif
 #if defined(__linux__)
+#include <sys/file.h>
 #include <sys/vfs.h>
 #endif
 #include <algorithm>
@@ -37,8 +40,11 @@
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <fstream>
 #include <map>
 #include <mutex>
+#include <new>
+#include <sstream>
 #include <thread>
 #include <string>
 #include <vector>
@@ -46,6 +52,7 @@
 namespace piw {
 namespace detail {
 std::mutex& libraryMutex();   // src/converter.cpp
+ReadWatchTest gReadWatchTest = {false, NULL, 0, NULL};
 Status verifyImsLocked(const std::string& aFile, ImsVerifyResult& aResult);
 }
 
@@ -144,14 +151,71 @@ Status findObject(hid_t aFile, const std::string& aPath, bool& aFound){
 const size_t kPrefetchThreads = 16;
 const size_t kPrefetchBytes = (size_t)128 << 20;
 
+// What this driver and the one that watches a file (watchedDriver) have in common: files opened for reading only.
+struct DriverFile {
+    H5FD_t pub;                                          // first: HDF5 casts between the two
+    int fd;
+    haddr_t eoa, eof;
+    dev_t dev;
+    ino_t ino;
+};
+
+// A new File (which begins with a DriverFile, all else zero) for the open descriptor, NULL without the memory.
+template<class File> File* newDriverFile(int aFd, const struct stat& aInfo){
+    File* vFile = (File*)calloc(1, sizeof(File));
+    if(!vFile) return NULL;
+    vFile->file.fd = aFd;
+    vFile->file.eof = (haddr_t)aInfo.st_size;
+    vFile->file.dev = aInfo.st_dev;
+    vFile->file.ino = aInfo.st_ino;
+    return vFile;
+}
+
+int openToRead(const char* aName, unsigned aFlags){
+    if(aFlags & (H5F_ACC_RDWR | H5F_ACC_TRUNC | H5F_ACC_CREAT | H5F_ACC_EXCL)) return -1;
+    return open(aName, O_RDONLY | O_CLOEXEC);
+}
+
+int driverCmp(const H5FD_t* aA, const H5FD_t* aB){
+    const DriverFile& a = *(const DriverFile*)aA;
+    const DriverFile& b = *(const DriverFile*)aB;
+    if(a.dev != b.dev) return a.dev < b.dev ? -1 : 1;
+    if(a.ino != b.ino) return a.ino < b.ino ? -1 : 1;
+    return 0;
+}
+
+// The file descriptor, with which HDF5 finds the folder of a file that is opened through a symbolic link: the files of
+// its external links are beside the file, not the symbolic link.
+herr_t driverGetHandle(H5FD_t* aFile, hid_t, void** aHandle){ *aHandle = &((DriverFile*)aFile)->fd; return 0; }
+haddr_t driverGetEoa(const H5FD_t* aFile, H5FD_mem_t){ return ((const DriverFile*)aFile)->eoa; }
+herr_t driverSetEoa(H5FD_t* aFile, H5FD_mem_t, haddr_t aAddress){ ((DriverFile*)aFile)->eoa = aAddress; return 0; }
+haddr_t driverGetEof(const H5FD_t* aFile, H5FD_mem_t){ return ((const DriverFile*)aFile)->eof; }
+herr_t driverWrite(H5FD_t*, H5FD_mem_t, hid_t, haddr_t, size_t, const void*){ return -1; }   // read-only
+
+// Registers a driver once; aClass has its number, name, open, close, query, read, lock and unlock.
+hid_t registerDriver(H5FD_class_t& aClass, hid_t& aId){
+    if(aId >= 0 && H5Iis_valid(aId) > 0) return aId;
+    aClass.version = H5FD_CLASS_VERSION;
+    aClass.maxaddr = (haddr_t)INT64_MAX;
+    aClass.fc_degree = H5F_CLOSE_WEAK;
+    aClass.cmp = driverCmp;
+    aClass.get_eoa = driverGetEoa;
+    aClass.set_eoa = driverSetEoa;
+    aClass.get_eof = driverGetEof;
+    aClass.get_handle = driverGetHandle;
+    aClass.write = driverWrite;
+    const H5FD_mem_t vMap[H5FD_MEM_NTYPES] = H5FD_FLMAP_DICHOTOMY;
+    memcpy(aClass.fl_map, vMap, sizeof vMap);
+    aId = H5FDregister(&aClass);
+    return aId;
+}
+
 // The read-ahead state of one open file.
 struct Prefetcher {
     enum State { Queued, Reading, Ready };
     struct Entry { State state; std::vector<char> bytes; };
-    int fd = -1;
-    haddr_t eoa = 0, eof = 0;
-    dev_t dev = 0;
-    ino_t ino = 0;
+    const DriverFile& file;
+    explicit Prefetcher(const DriverFile& aFile) : file(aFile) {}
     std::mutex mutex;
     std::condition_variable changed;
     std::map<haddr_t, Entry> entries;                    // by address; the queue holds the Queued ones
@@ -161,7 +225,7 @@ struct Prefetcher {
     std::vector<std::thread> threads;
 };
 struct PrefetchFile {
-    H5FD_t pub;                                          // first: HDF5 casts between the two
+    DriverFile file;                                     // first
     Prefetcher* p;
 };
 Prefetcher& stateOf(const H5FD_t* aFile){ return *((const PrefetchFile*)aFile)->p; }
@@ -169,7 +233,7 @@ Prefetcher& stateOf(const H5FD_t* aFile){ return *((const PrefetchFile*)aFile)->
 bool preadAll(int aFd, char* aBuffer, size_t aSize, haddr_t aAddress){
     size_t vGot = 0;
     while(vGot < aSize){
-        const ssize_t k = pread(aFd, aBuffer + vGot, aSize - vGot, (off_t)(aAddress + vGot));
+        const ssize_t k = pread(aFd, aBuffer + vGot, std::min(aSize - vGot, detail::kMostRead), (off_t)(aAddress + vGot));
         if(k < 0 && errno == EINTR) continue;
         if(k < 0) return false;
         if(k == 0) break;
@@ -196,7 +260,7 @@ void queueChildren(Prefetcher& aState, const char* aNode, size_t aSize){
         const unsigned char* vChild = (const unsigned char*)aNode + 24 + 40*(i + 1) + 8*i;
         haddr_t vAddress = 0;
         for(int b = 7; b >= 0; --b) vAddress = vAddress << 8 | vChild[b];
-        if(!vAddress || vAddress >= aState.eof || aSize > aState.eof - vAddress) return;   // not what it seemed
+        if(!vAddress || vAddress >= aState.file.eof || aSize > aState.file.eof - vAddress) return;   // not what it seemed
         if(aState.entries.count(vAddress)) continue;
         aState.entries[vAddress].state = Prefetcher::Queued;
         aState.queue.push_back(std::make_pair(vAddress, aSize));
@@ -228,7 +292,7 @@ void prefetchWorker(Prefetcher* aState){
             it->second.state = Prefetcher::Reading;
             s.held += vSize;
             vLock.unlock();
-            const bool vRead = preadAll(s.fd, vBytes.data(), vSize, vAddress);
+            const bool vRead = preadAll(s.file.fd, vBytes.data(), vSize, vAddress);
             vLock.lock();
             it = s.entries.find(vAddress);               // still there: only this thread removes a Reading entry
             if(vRead){
@@ -253,13 +317,15 @@ void prefetchWorker(Prefetcher* aState){
     }
 }
 
+#if defined(__linux__)
+const long kNfs = 0x6969;   // NFS_SUPER_MAGIC
+#endif
+
 H5FD_t* prefetchOpen(const char* aName, unsigned aFlags, hid_t, haddr_t){
-    if(aFlags & (H5F_ACC_RDWR | H5F_ACC_TRUNC | H5F_ACC_CREAT | H5F_ACC_EXCL)) return NULL;   // read-only
-    const int vFd = open(aName, O_RDONLY | O_CLOEXEC);
+    const int vFd = openToRead(aName, aFlags);
     if(vFd < 0) return NULL;
     #if defined(__linux__)
     struct statfs vFs;
-    const long kNfs = 0x6969;   // NFS_SUPER_MAGIC
     if(fstatfs(vFd, &vFs) == 0 && (long)vFs.f_type == kNfs){
         const int vFlags = fcntl(vFd, F_GETFL);
         if(vFlags != -1) fcntl(vFd, F_SETFL, vFlags | O_DIRECT);   // if refused: buffered reads
@@ -269,17 +335,12 @@ H5FD_t* prefetchOpen(const char* aName, unsigned aFlags, hid_t, haddr_t){
     PrefetchFile* vFile = NULL;
     try{
         if(fstat(vFd, &vInfo) < 0) throw 0;
-        vFile = (PrefetchFile*)calloc(1, sizeof(PrefetchFile));
+        vFile = newDriverFile<PrefetchFile>(vFd, vInfo);
         if(!vFile) throw 0;
-        vFile->p = new Prefetcher();
+        vFile->p = new Prefetcher(vFile->file);
     }
     catch(...){ free(vFile); close(vFd); return NULL; }
-    Prefetcher& s = *vFile->p;
-    s.fd = vFd;
-    s.eof = (haddr_t)vInfo.st_size;
-    s.dev = vInfo.st_dev;
-    s.ino = vInfo.st_ino;
-    return &vFile->pub;
+    return &vFile->file.pub;
 }
 
 herr_t prefetchClose(H5FD_t* aFile){
@@ -291,32 +352,16 @@ herr_t prefetchClose(H5FD_t* aFile){
     }
     vState->changed.notify_all();
     for(size_t i = 0; i < vState->threads.size(); ++i) vState->threads[i].join();
-    const int vClosed = close(vState->fd);
+    const int vClosed = close(vFile->file.fd);
     delete vState;
     free(vFile);
     return vClosed == 0 ? 0 : -1;
-}
-
-int prefetchCmp(const H5FD_t* aA, const H5FD_t* aB){
-    const Prefetcher& a = stateOf(aA);
-    const Prefetcher& b = stateOf(aB);
-    if(a.dev != b.dev) return a.dev < b.dev ? -1 : 1;
-    if(a.ino != b.ino) return a.ino < b.ino ? -1 : 1;
-    return 0;
 }
 
 herr_t prefetchQuery(const H5FD_t*, unsigned long* aFlags){
     if(aFlags) *aFlags = H5FD_FEAT_AGGREGATE_METADATA | H5FD_FEAT_DATA_SIEVE | H5FD_FEAT_DEFAULT_VFD_COMPATIBLE | H5FD_FEAT_POSIX_COMPAT_HANDLE;
     return 0;
 }
-
-// The file descriptor, with which HDF5 finds the folder of a file that is opened through a symbolic link: the files of
-// its external links are beside the file, not the symbolic link.
-herr_t prefetchGetHandle(H5FD_t* aFile, hid_t, void** aHandle){ *aHandle = &stateOf(aFile).fd; return 0; }
-
-haddr_t prefetchGetEoa(const H5FD_t* aFile, H5FD_mem_t){ return stateOf(aFile).eoa; }
-herr_t prefetchSetEoa(H5FD_t* aFile, H5FD_mem_t, haddr_t aAddress){ stateOf(aFile).eoa = aAddress; return 0; }
-haddr_t prefetchGetEof(const H5FD_t* aFile, H5FD_mem_t){ return stateOf(aFile).eof; }
 
 herr_t prefetchRead(H5FD_t* aFile, H5FD_mem_t aType, hid_t, haddr_t aAddress, size_t aSize, void* aBuffer){
     Prefetcher& s = stateOf(aFile);
@@ -339,7 +384,7 @@ herr_t prefetchRead(H5FD_t* aFile, H5FD_mem_t aType, hid_t, haddr_t aAddress, si
             s.entries.erase(it);
         }
         vLock.unlock();
-        if(!preadAll(s.fd, (char*)aBuffer, aSize, aAddress)) return -1;
+        if(!preadAll(s.file.fd, (char*)aBuffer, aSize, aAddress)) return -1;
         if(aType == H5FD_MEM_BTREE){
             vLock.lock();
             queueChildren(s, (const char*)aBuffer, aSize);
@@ -349,41 +394,241 @@ herr_t prefetchRead(H5FD_t* aFile, H5FD_mem_t aType, hid_t, haddr_t aAddress, si
     catch(...){ return -1; }
 }
 
-herr_t prefetchWrite(H5FD_t*, H5FD_mem_t, hid_t, haddr_t, size_t, const void*){ return -1; }   // read-only
 herr_t prefetchLock(H5FD_t*, hbool_t){ return 0; }
 herr_t prefetchUnlock(H5FD_t*){ return 0; }
 
 hid_t prefetchDriver(){
     static hid_t vId = H5I_INVALID_HID;
-    if(vId >= 0 && H5Iis_valid(vId) > 0) return vId;
     static H5FD_class_t vClass;
-    memset(&vClass, 0, sizeof vClass);
-    vClass.version = H5FD_CLASS_VERSION;
     vClass.value = (H5FD_class_value_t)302;   // 256-511: drivers that are not registered with The HDF Group
     vClass.name = "piw_prefetch";
-    vClass.maxaddr = (haddr_t)INT64_MAX;
-    vClass.fc_degree = H5F_CLOSE_WEAK;
     vClass.open = prefetchOpen;
     vClass.close = prefetchClose;
-    vClass.cmp = prefetchCmp;
     vClass.query = prefetchQuery;
-    vClass.get_eoa = prefetchGetEoa;
-    vClass.set_eoa = prefetchSetEoa;
-    vClass.get_eof = prefetchGetEof;
-    vClass.get_handle = prefetchGetHandle;
     vClass.read = prefetchRead;
-    vClass.write = prefetchWrite;
     vClass.lock = prefetchLock;
     vClass.unlock = prefetchUnlock;
-    const H5FD_mem_t vMap[H5FD_MEM_NTYPES] = H5FD_FLMAP_DICHOTOMY;
-    memcpy(vClass.fl_map, vMap, sizeof vMap);
-    vId = H5FDregister(&vClass);
-    return vId;
+    return registerDriver(vClass, vId);
 }
 #endif
 
-// aPrefetch: through the Prefetch driver (POSIX), else HDF5's default one. External links (a link
-// file's parts) are opened with the same driver.
+// Files that another program may change while they are read. HDF5 takes a shared lock on every file it opens, which keeps
+// other HDF5 programs from opening it for writing, but no other program from changing it. On network storage, where the
+// writer may be on any machine, such a read is therefore an error. On Linux every file is opened through the driver below,
+// since HDF5 opens the parts of a link file with the link file's driver, and they may be on network storage when that file
+// is not. Of a file on an NFS mount, whatever the mount's options, the driver takes the state (its size and the times of
+// its last change) from the server before anything is read, and compares it with the server's when the file is closed,
+// after the last byte: if they differ, the call ends with an error. Before each question the changes that programs on this
+// machine made and that are still in its memory are written out, or the server's times would not be those of the bytes
+// read here. Where HDF5's lock is taken, the first state is the one under it, and HDF5 gives it back by closing the
+// file: a writer that gave it back just now, or waits for it, changes nothing in between. Files on other file systems are
+// opened, locked and read as HDF5's own driver does it.
+// A server's clock advances in steps of some milliseconds, and two changes within a step leave the same times.
+#if defined(__linux__)
+struct FileState {
+    dev_t dev; ino_t ino; int64_t size;
+    int64_t seconds; uint32_t nanoseconds;               // of the last change of its bytes
+    int64_t statusSeconds; uint32_t statusNanoseconds;   // and of those, its name, owner, mode or times
+    // The status alone changes with a rename or a chmod, but also when a program sets the time of the last change back
+    // after it wrote (as a copy that keeps the times does).
+    bool sameBytes(const FileState& b) const {
+        return dev == b.dev && ino == b.ino && size == b.size && seconds == b.seconds && nanoseconds == b.nanoseconds;
+    }
+    bool same(const FileState& b) const { return sameBytes(b) && statusSeconds == b.statusSeconds && statusNanoseconds == b.statusNanoseconds; }
+};
+
+// The state the server has for an open file: fstat may give the one the client remembers. Through the descriptor, so
+// that a file that took over the name is not taken for this one.
+bool serverState(int aFd, FileState& aState){
+    struct stat vInfo;
+    {
+        // The NFS client writes all programs' changes out before it gives a lock back. This one nobody has: no lock changes,
+        // and an error of those writes stays for the writer's own fsync or close, which an fsync here would take from it.
+        struct flock vNone;
+        memset(&vNone, 0, sizeof vNone);
+        vNone.l_type = F_UNLCK;
+        vNone.l_whence = SEEK_SET;
+        (void)fcntl(aFd, F_OFD_SETLK, &vNone);
+    }
+    #ifdef AT_STATX_FORCE_SYNC
+    const unsigned kWanted = STATX_SIZE | STATX_MTIME | STATX_CTIME;
+    struct statx vNew;
+    if(statx(aFd, "", AT_EMPTY_PATH | AT_STATX_FORCE_SYNC, kWanted, &vNew) == 0 && (vNew.stx_mask & kWanted) == kWanted){
+        if(fstat(aFd, &vInfo) != 0) return false;
+        const FileState vState = {vInfo.st_dev, vInfo.st_ino, (int64_t)vNew.stx_size, vNew.stx_mtime.tv_sec, vNew.stx_mtime.tv_nsec,
+                                  vNew.stx_ctime.tv_sec, vNew.stx_ctime.tv_nsec};
+        aState = vState;
+        return true;
+    }
+    #endif
+    const int vFd = open(("/proc/self/fd/" + std::to_string(aFd)).c_str(), O_RDONLY | O_CLOEXEC);   // open asks the server
+    const bool vGot = fstat(vFd < 0 ? aFd : vFd, &vInfo) == 0;   // (without /proc: as the client remembers it)
+    if(vFd >= 0) close(vFd);
+    if(!vGot) return false;
+    const FileState vState = {vInfo.st_dev, vInfo.st_ino, (int64_t)vInfo.st_size, vInfo.st_mtim.tv_sec, (uint32_t)vInfo.st_mtim.tv_nsec,
+                              vInfo.st_ctim.tv_sec, (uint32_t)vInfo.st_ctim.tv_nsec};
+    aState = vState;
+    return true;
+}
+
+struct WatchedFile {
+    DriverFile file;                 // first
+    bool watched;                    // on NFS: compared at the end
+    bool known;                      // the state was taken
+    FileState* state;
+    std::string* name;
+};
+
+// One call of the library: what it found out about the files it opened.
+struct ReadWatch {
+    std::map<std::string, FileState> seen;      // the files opened, some parts of a link file many times
+    std::string changed;                        // the first file that was changed
+    std::string touched;                        // the first one of which only the status did
+    bool noMemory;                              // a file was not opened, or not compared, for want of memory
+    ReadWatch* before;
+    ReadWatch();
+    ~ReadWatch();
+    static bool onNetwork(const char* aName){
+        struct statfs vFs;
+        const char* const vOnly = detail::gReadWatchTest.only;
+        return (detail::gReadWatchTest.everyFile && (!vOnly || strstr(aName, vOnly))) || statfs(aName, &vFs) != 0 || (long)vFs.f_type == kNfs;
+    }
+    void compare(const std::string& aName, const FileState& aBefore, const FileState& aNow){
+        if(!aNow.sameBytes(aBefore)){ if(changed.empty()) changed = aName; }
+        else if(!aNow.same(aBefore) && touched.empty() && named(aName, aNow)) touched = aName;
+    }
+    // Whether the file still has its name. One that was removed, renamed or replaced meanwhile has another status for that
+    // reason, and its bytes are those that were read.
+    static bool named(const std::string& aName, const FileState& aState){
+        struct stat vInfo;
+        return stat(aName.c_str(), &vInfo) != 0 ? errno != ENOENT : vInfo.st_dev == aState.dev && vInfo.st_ino == aState.ino;
+    }
+};
+ReadWatch* gReadWatch = NULL;        // the running call's (one at a time: the library mutex)
+ReadWatch::ReadWatch() : noMemory(false), before(gReadWatch) { gReadWatch = this; }
+ReadWatch::~ReadWatch(){ gReadWatch = before; }
+
+void testStep(detail::ReadStep aStep){ if(detail::gReadWatchTest.step) detail::gReadWatchTest.step(aStep); }
+
+// The state of a file that is about to be read.
+bool firstState(WatchedFile& aFile){
+    try{ aFile.known = serverState(aFile.file.fd, *aFile.state); }
+    catch(...){ gReadWatch->noMemory = true; }   // called by HDF5: nothing may throw
+    if(!aFile.known) return false;
+    aFile.file.eof = (haddr_t)aFile.state->size;
+    return true;
+}
+
+// Compares the state that a file has after it was read with the one before, and that with the one of its first opening.
+void lastState(WatchedFile& aFile, ReadWatch& aWatch){
+    if(!aFile.known || !aWatch.changed.empty()) return;   // (not known: nothing was read)
+    FileState vNow;
+    try{
+        testStep(detail::ReadStep::Compared);
+        aWatch.compare(*aFile.name, aWatch.seen.insert(std::make_pair(*aFile.name, *aFile.state)).first->second, *aFile.state);
+        if(serverState(aFile.file.fd, vNow)) aWatch.compare(*aFile.name, *aFile.state, vNow);
+        else aWatch.changed = *aFile.name;
+    }
+    catch(...){ aWatch.noMemory = true; }   // called by HDF5: nothing may throw
+}
+
+H5FD_t* watchedOpen(const char* aName, unsigned aFlags, hid_t, haddr_t){
+    const int vFd = gReadWatch ? openToRead(aName, aFlags) : -1;
+    if(vFd < 0) return NULL;
+    struct stat vInfo;
+    WatchedFile* vFile = NULL;
+    try{
+        if(fstat(vFd, &vInfo) < 0) throw 0;
+        vFile = newDriverFile<WatchedFile>(vFd, vInfo);
+        if(!vFile) throw std::bad_alloc();
+        vFile->name = new std::string(aName);
+        vFile->state = new FileState();
+        vFile->watched = ReadWatch::onNetwork(aName);
+        return &vFile->file.pub;
+    }
+    catch(const std::bad_alloc&){ gReadWatch->noMemory = true; }   // called by HDF5: nothing may throw
+    catch(...){}
+    if(vFile){ delete vFile->name; delete vFile->state; free(vFile); }
+    close(vFd);
+    return NULL;
+}
+
+herr_t watchedClose(H5FD_t* aFile){
+    WatchedFile* vFile = (WatchedFile*)aFile;
+    const bool vWatched = vFile->watched && gReadWatch;
+    if(vWatched) lastState(*vFile, *gReadWatch);
+    const int vClosed = close(vFile->file.fd);
+    delete vFile->name;
+    delete vFile->state;
+    free(vFile);
+    if(vWatched) testStep(detail::ReadStep::Closed);
+    return vClosed == 0 ? 0 : -1;
+}
+
+herr_t watchedQuery(const H5FD_t*, unsigned long* aFlags){
+    if(aFlags) *aFlags = H5FD_FEAT_AGGREGATE_METADATA | H5FD_FEAT_ACCUMULATE_METADATA | H5FD_FEAT_DATA_SIEVE |
+                         H5FD_FEAT_AGGREGATE_SMALLDATA | H5FD_FEAT_POSIX_COMPAT_HANDLE | H5FD_FEAT_DEFAULT_VFD_COMPATIBLE;
+    return 0;
+}
+
+herr_t watchedRead(H5FD_t* aFile, H5FD_mem_t, hid_t, haddr_t aAddress, size_t aSize, void* aBuffer){
+    WatchedFile* vFile = (WatchedFile*)aFile;
+    if(vFile->watched && !vFile->known && !firstState(*vFile)) return -1;   // HDF5_USE_FILE_LOCKING=FALSE: no lock was asked for
+    return preadAll(((DriverFile*)aFile)->fd, (char*)aBuffer, aSize, aAddress) ? 0 : -1;
+}
+
+// Whether a file system without locks is no error: as HDF5's own driver has it.
+bool ignoresNoLocks(){
+    const char* const vSet = getenv("HDF5_USE_FILE_LOCKING");
+    return !vSet || (strcmp(vSet, "TRUE") != 0 && strcmp(vSet, "1") != 0 && strcmp(vSet, "FALSE") != 0 && strcmp(vSet, "0") != 0);
+}
+
+// HDF5 calls it right after the file is opened, before it reads.
+herr_t watchedLock(H5FD_t* aFile, hbool_t aWrite){
+    WatchedFile* vFile = (WatchedFile*)aFile;
+    if(flock(vFile->file.fd, (aWrite ? LOCK_EX : LOCK_SH) | LOCK_NB) != 0 && !(errno == ENOSYS && ignoresNoLocks())) return -1;
+    if(!vFile->watched) return 0;
+    if(!firstState(*vFile)) return -1;   // not before: what a writer did until it gave the lock back is no change
+    ++detail::gReadWatchTest.taken;
+    testStep(detail::ReadStep::Opened);
+    return 0;
+}
+herr_t watchedUnlock(H5FD_t* aFile){
+    return flock(((WatchedFile*)aFile)->file.fd, LOCK_UN) == 0 || errno == ENOSYS ? 0 : -1;
+}
+
+hid_t watchedDriver(){
+    static hid_t vId = H5I_INVALID_HID;
+    static H5FD_class_t vClass;
+    vClass.value = (H5FD_class_value_t)303;   // as the prefetch driver's
+    vClass.name = "piw_watched";
+    vClass.open = watchedOpen;
+    vClass.close = watchedClose;
+    vClass.query = watchedQuery;
+    vClass.read = watchedRead;
+    vClass.lock = watchedLock;
+    vClass.unlock = watchedUnlock;
+    return registerDriver(vClass, vId);
+}
+#else
+struct ReadWatch { std::string changed, touched; bool noMemory = false; };
+#endif
+
+// Runs a call that opens files with openFile and closes them all; one that was changed meanwhile is its error, whatever
+// else the call says. If only a file's status changed, which does not tell whether its bytes did, the call runs again.
+template<class Call> Status watched(const Call& aCall){
+    for(int vTry = 1;; ++vTry){
+        ReadWatch vWatch;
+        const Status vStatus = aCall();
+        if(vWatch.noMemory) throw std::bad_alloc();
+        if(vWatch.changed.empty() && vWatch.touched.empty()) return vStatus;
+        if(vWatch.changed.empty() && vTry < 3) continue;
+        return Status(Code::ReadFailed, (vWatch.changed.empty() ? vWatch.touched : vWatch.changed) + " was changed by another program while it was read; read it again when that program is done");
+    }
+}
+
+// aPrefetch: through the Prefetch driver (POSIX); else, on Linux, through the one above, unless HDF5_DRIVER names another
+// one; else HDF5's default one. External links (a link file's parts) are opened with the same driver.
 Status openFile(const std::string& aFile, Hid& aId, bool aPrefetch = false){
     struct stat vInfo;
     if(stat(aFile.c_str(), &vInfo) != 0) return Status(Code::NotFound, aFile + " does not exist.");
@@ -396,6 +641,13 @@ Status openFile(const std::string& aFile, Hid& aId, bool aPrefetch = false){
     }
     #else
     (void)aPrefetch;
+    #endif
+    #if defined(__linux__)
+    if(!aPrefetch && gReadWatch){
+        const hid_t vDriver = watchedDriver();
+        vFapl.reset(H5Pcreate(H5P_FILE_ACCESS), H5Pclose);
+        if(vDriver < 0 || !vFapl.valid() || H5Pget_driver(vFapl) != H5FD_SEC2 || H5Pset_driver(vFapl, vDriver, NULL) < 0) vFapl.reset(-1, NULL);
+    }
     #endif
     hid_t vId = H5Fopen(aFile.c_str(), H5F_ACC_RDONLY, vFapl.valid() ? (hid_t)vFapl : H5P_DEFAULT);
     if(vId < 0) return Status(Code::ReadFailed, "could not open " + aFile + " as an HDF5 file");
@@ -614,31 +866,12 @@ Status pipelineOf(hid_t aDataset, const std::string& aPath, Pipeline& aPipeline)
     return Status();
 }
 
-uint64_t readBigEndian(const uint8_t* aBytes, int aCount){
-    uint64_t vValue = 0;
-    for(int i = 0; i < aCount; ++i) vValue = (vValue << 8) | aBytes[i];
-    return vValue;
-}
-
-// Undoes the lz4 filter: [8 B raw size][4 B block size], then per block [4 B compressed size]
-// [data], all big-endian; which blocks are not compressed: src/lz4block.h.
-bool lz4Decode(const std::vector<uint8_t>& aIn, std::vector<uint8_t>& aOut){
-    if(aIn.size() < 12) return false;
-    const uint64_t vTotal = readBigEndian(aIn.data(), 8), vBlock = readBigEndian(aIn.data() + 8, 4);
-    if(!vBlock || vTotal > ((uint64_t)1 << 40)) return false;
-    aOut.resize((size_t)vTotal);
-    size_t vIn = 12, vOut = 0;
-    while(vOut < vTotal){
-        const size_t vWant = (size_t)std::min<uint64_t>(vBlock, vTotal - vOut);
-        if(vIn + 4 > aIn.size()) return false;
-        const size_t vCompressed = (size_t)readBigEndian(aIn.data() + vIn, 4);
-        vIn += 4;
-        if(vIn + vCompressed > aIn.size()) return false;
-        if(!detail::lz4BlockTo(aIn.data() + vIn, vCompressed, aOut.data() + vOut, vWant)) return false;
-        vIn += vCompressed;
-        vOut += vWant;
-    }
-    return true;
+// Undoes the lz4 filter; false if it does not decode or gives more than aLimit bytes.
+bool lz4Decode(const std::vector<uint8_t>& aIn, std::vector<uint8_t>& aOut, uint64_t aLimit){
+    uint64_t vRaw = 0;
+    if(!detail::lz4Header(aIn.data(), aIn.size(), vRaw) || vRaw > aLimit) return false;
+    aOut.resize((size_t)vRaw);
+    return detail::lz4DecodeTo(aIn.data(), aIn.size(), aOut.data(), aOut.size());
 }
 
 // Undoes the HDF5 byte shuffle: byte b of element k was stored at b*n + k.
@@ -653,13 +886,13 @@ void unshuffle(const std::vector<uint8_t>& aIn, std::vector<uint8_t>& aOut, size
     if(vN*aBytes < aIn.size()) memcpy(aOut.data() + vN*aBytes, aIn.data() + vN*aBytes, aIn.size() - vN*aBytes);
 }
 
-// Decodes one stored chunk into aOut (aWork is scratch); false if it does not decode to aBytes.
+// Decodes one stored chunk in place (aWork is scratch), whatever its filters; false if it does not decode to aBytes.
 bool decodeChunk(const Pipeline& aPipeline, unsigned aMask, std::vector<uint8_t>& aChunk, std::vector<uint8_t>& aWork,
                  size_t aBytes){
     for(int i = (int)aPipeline.filters.size() - 1; i >= 0; --i){
         if(aMask & (1u << i)) continue;   // bit i set: filter i was skipped for this chunk
         if(aPipeline.filters[i] == kFilterLZ4){
-            if(!lz4Decode(aChunk, aWork)) return false;
+            if(!lz4Decode(aChunk, aWork, detail::storedLimit(aBytes))) return false;
         } else if(aPipeline.shuffleBytes > 1){
             unshuffle(aChunk, aWork, aPipeline.shuffleBytes);
         } else continue;
@@ -708,6 +941,75 @@ void scatterChunk(size_t aBytes, const void* aData, const uint64_t aChunk[3], co
     if(aBytes == 1) scatterChunk((const uint8_t*)aData, aChunk, aOrigin, aStart, aEnd, (uint8_t*)aOut, aStride);
     else if(aBytes == 2) scatterChunk((const uint16_t*)aData, aChunk, aOrigin, aStart, aEnd, (uint16_t*)aOut, aStride);
     else scatterChunk((const uint32_t*)aData, aChunk, aOrigin, aStart, aEnd, (uint32_t*)aOut, aStride);
+}
+
+// --- stored chunks ---
+
+// The descriptor of the file that holds a dataset's chunks (a link file's are in another one) at the addresses HDF5
+// gives for them, or -1: with another driver than HDF5's default one or the one that watches the file, with a user block
+// in front of the file, and on Windows, HDF5 reads the chunks. Never the descriptor of the Prefetch driver, though HDF5
+// gives that one too: it can be open for direct reads (O_DIRECT), which take aligned addresses and buffers only.
+int chunkDescriptor(hid_t aDataset){
+    #ifndef _WIN32
+    Hid vFile(H5Iget_file_id(aDataset), H5Fclose);
+    if(!vFile.valid()) return -1;
+    Hid vFcpl(H5Fget_create_plist(vFile), H5Pclose), vFapl(H5Fget_access_plist(vFile), H5Pclose);
+    hsize_t vUser = 1;
+    if(!vFcpl.valid() || !vFapl.valid() || H5Pget_userblock(vFcpl, &vUser) < 0 || vUser != 0) return -1;
+    bool vOwn = H5Pget_driver(vFapl) == H5FD_SEC2;
+    #if defined(__linux__)
+    vOwn = vOwn || H5Pget_driver(vFapl) == watchedDriver();
+    #endif
+    if(!vOwn) return -1;
+    void* vHandle = NULL;
+    if(H5Fget_vfd_handle(vFile, vFapl, &vHandle) < 0 || !vHandle) return -1;
+    return *(int*)vHandle;
+    #else
+    (void)aDataset;
+    return -1;
+    #endif
+}
+
+// Has HDF5 read aN chunks one after the other and calls aUse(thread, i, bytes, size, mask, text) for them on several
+// threads, 256 MiB of stored bytes at a time. aOffset(i, offset) gives a chunk's offset (z, y, x), aSize(i) its stored
+// size; with aMissing the sizes are looked up here, each by a descent of the index, and *aMissing is set, and nothing
+// more read, when a chunk is not stored, or cannot be looked up or read (HDF5 does not say which).
+template<class Offset, class Size, class Use>
+void readThroughHdf5(hid_t aDataset, size_t aN, uint64_t aLimit, int aThreads, const Offset& aOffset, const Size& aSize,
+                     const Use& aUse, detail::ReadFailure& aFailure, bool* aMissing = NULL){
+    const size_t kBatchBytes = (size_t)256 << 20;
+    struct Stored { size_t at, size; uint32_t mask; };
+    std::vector<Stored> vBatch;
+    detail::RawBuffer vBytes;
+    auto fail = [&](){ if(aMissing) *aMissing = true; else { aFailure.failed = true; aFailure.error = EIO; } };
+    for(size_t vFrom = 0; vFrom < aN && !aFailure.failed; vFrom += vBatch.size()){
+        vBatch.clear();
+        size_t vAll = 0;
+        hsize_t vOffset[3];
+        while(vFrom + vBatch.size() < aN && vBatch.size() < 4096 && vAll < kBatchBytes){
+            const size_t i = vFrom + vBatch.size();
+            hsize_t vSize = 0;
+            if(aMissing){
+                aOffset(i, vOffset);
+                if(H5Dget_chunk_storage_size(aDataset, vOffset, &vSize) < 0 || !vSize) return fail();
+            }
+            else vSize = aSize(i);
+            if(vSize > aLimit) return fail();
+            const Stored vOne = {vAll, (size_t)vSize, 0};
+            vBatch.push_back(vOne);
+            vAll += (size_t)vSize;
+        }
+        uint8_t* vTo = vBytes.get(vAll);
+        if(aMissing && detail::gReadWatchTest.step) detail::gReadWatchTest.step(detail::ReadStep::LookedUp);
+        for(size_t k = 0; k < vBatch.size(); ++k){
+            aOffset(vFrom + k, vOffset);
+            if(vBatch[k].size && piwReadRawChunk(aDataset, vOffset, &vBatch[k].mask, vTo + vBatch[k].at, vBatch[k].size) < 0) return fail();
+        }
+        detail::runTeam(vBatch.size(), std::min<int>(aThreads, (int)vBatch.size()), [&](int aThread, size_t k, std::string& aText){
+            aUse(aThread, vFrom + k, vTo + vBatch[k].at, vBatch[k].size, vBatch[k].mask, aText);
+            return 0;
+        }, aFailure);
+    }
 }
 
 // --- checksums ---
@@ -1085,31 +1387,175 @@ Status datasetLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepo
     return dataTypeOf(vData, vPath, aType);
 }
 
-// The stored size of the chunk at aOffset (z, y, x), 0 for one that was never written: HDF5 finds that without an error
-// and gives no address and no size. A failure is a chunk index that cannot be read, which does not say whether the chunk
-// is there, and so is a record with only one of the two.
-Status lookUpChunk(hid_t aDataset, const std::string& aPath, const hsize_t aOffset[3], hsize_t& aStored){
-    unsigned vMask = 0;
-    haddr_t vAddress = HADDR_UNDEF;
-    aStored = 0;
-    if(H5Dget_chunk_info_by_coord(aDataset, aOffset, &vMask, &vAddress, &aStored) < 0 || (vAddress == HADDR_UNDEF) != (aStored == 0)){
-        return Status(Code::ReadFailed, "could not look up a chunk of " + aPath + " at (x, y, z) " + std::to_string(aOffset[2]) + "," +
-                      std::to_string(aOffset[1]) + "," + std::to_string(aOffset[0]) + ": its chunk index is damaged or cannot be read");
-    }
-    return Status();
+std::string chunkAt(const std::string& aPath, const uint64_t aOrigin[3]){
+    return "a chunk of " + aPath + " at (x, y, z) " + std::to_string(aOrigin[0]) + "," + std::to_string(aOrigin[1]) + "," + std::to_string(aOrigin[2]);
 }
 
-// For a chunk that was not found: whether the index nevertheless holds as many chunks as the dataset has places for, so
-// that it is damaged and the chunk isn't one that was never written. Walks the index once, as the lookup did.
-Status checkMissing(hid_t aDataset, hid_t aSpace, const std::string& aPath, const hsize_t aDims[3], const hsize_t aChunk[3], const hsize_t aOffset[3]){
+// The records of a chunk index in the order in which H5Dchunk_iter gives them. A version-1 B-tree, the index of every .ims
+// file and the only one without checksums of its own, holds them in the order of their offsets (z, y, x and, in units
+// of the samples' bytes, a 0), all inside the dataset: another one is damaged.
+struct IndexOrder {
+    const bool ordered;          // a version-1 B-tree
+    bool disorder;               // from the first record on that is out of order
+    uint64_t count;              // the records
+    hsize_t last[3], extent[3];  // the offsets of the last one in order; the dataset's dims
+    IndexOrder(hid_t aDataset, const hsize_t aExtent[3]) : ordered(isBtree(aDataset)), disorder(false), count(0) {
+        std::copy(aExtent, aExtent + 3, extent);
+        std::fill(last, last + 3, 0);
+    }
+    static bool isBtree(hid_t aDataset){
+        H5D_chunk_index_t vIndex;
+        return H5Dget_chunk_index_type(aDataset, &vIndex) >= 0 && vIndex == H5D_CHUNK_IDX_BTREE;
+    }
+    bool behindLast(const hsize_t aOffset[3]) const { return !count || std::lexicographical_compare(last, last + 3, aOffset, aOffset + 3); }
+    bool add(const hsize_t* aOffset){   // whether all is in order up to this record
+        if(ordered && !disorder){
+            disorder = !behindLast(aOffset) || aOffset[3] != 0;
+            for(int a = 0; a < 3; ++a) disorder = disorder || aOffset[a] >= extent[a];
+            if(!disorder) std::copy(aOffset, aOffset + 3, last);
+        }
+        ++count;
+        return !disorder;
+    }
+};
+
+// Whether two of the chunks, sorted by their address, share bytes of the file.
+template<class Chunk> bool overlap(const std::vector<Chunk>& aChunks){
+    for(size_t i = 1; i < aChunks.size(); ++i) if(aChunks[i].address - aChunks[i - 1].address < aChunks[i - 1].size) return true;
+    return false;
+}
+Status onEachOther(const std::string& aPath){
+    return Status(Code::ReadFailed, "two chunks of " + aPath + " lie on each other in the file: its chunk index is damaged");
+}
+
+// Whether HDF5's walk through the index may give wrong offsets: an extensible array whose growing dimension is not the
+// first one. It stores the chunks with that dimension first, and H5Dchunk_iter (2.3.0) does not turn the offsets back.
+// The calls that look one chunk up by its offset (H5Dget_chunk_storage_size, H5Dread_chunk) do.
+bool turnedIndex(hid_t aDataset){
+    H5D_chunk_index_t vIndex;
+    hsize_t vDims[3], vMost[3];
+    Hid vSpace(H5Dget_space(aDataset), H5Sclose);
+    return H5Dget_chunk_index_type(aDataset, &vIndex) >= 0 && vIndex == H5D_CHUNK_IDX_EARRAY && vSpace.valid() &&
+           H5Sget_simple_extent_ndims(vSpace) == 3 && H5Sget_simple_extent_dims(vSpace, vDims, vMost) == 3 && vMost[0] != H5S_UNLIMITED;
+}
+
+// Looks the chunks 0 to aPlaces - 1 up one after the other, until all that the index holds are found: aOffset(i, offset)
+// gives chunk i's offset (z, y, x), aFound(i, size) takes the stored ones. HDF5 does not say whether a chunk that it does
+// not find is not stored or cannot be looked up; but all of the index can be read if its chunks can be counted, and that
+// is done first. aCount: the chunks it holds. False if they cannot be counted.
+template<class Offset, class Found> bool lookUpEach(hid_t aDataset, uint64_t aPlaces, const Offset& aOffset, const Found& aFound, uint64_t& aCount){
     hsize_t vCount = 0;
-    if(H5Dget_num_chunks(aDataset, aSpace, &vCount) < 0) return Status(Code::ReadFailed, "could not count the chunks of " + aPath);
-    hsize_t vPlaces = 1;
-    for(int i = 0; i < 3; ++i) vPlaces *= aDims[i]/aChunk[i] + (aDims[i]%aChunk[i] ? 1 : 0);
-    if(vCount < vPlaces) return Status();
-    return Status(Code::ReadFailed, "the chunk index of " + aPath + " is damaged: it holds " + std::to_string(vCount) +
-                  " chunks, as many as the dataset has, but none at (x, y, z) " + std::to_string(aOffset[2]) + "," +
-                  std::to_string(aOffset[1]) + "," + std::to_string(aOffset[0]));
+    if(H5Dget_num_chunks(aDataset, H5S_ALL, &vCount) < 0) return false;
+    aCount = vCount;
+    uint64_t vFound = 0;
+    for(uint64_t i = 0; i < aPlaces && vFound < vCount; ++i){
+        hsize_t vOffset[3], vSize = 0;
+        aOffset(i, vOffset);
+        if(H5Dget_chunk_storage_size(aDataset, vOffset, &vSize) < 0 || !vSize) continue;
+        aFound(i, vSize);
+        ++vFound;
+    }
+    return true;
+}
+
+// The chunks that hold a region, numbered with X running fastest.
+struct ChunkRegion {
+    uint64_t chunk[3], first[3], count[3], total;   // a chunk's size; the first chunk's number and the chunks along X, Y, Z
+    ChunkRegion(const uint64_t aChunk[3], const uint64_t aStart[3], const uint64_t aEnd[3]) : total(1) {
+        for(int a = 0; a < 3; ++a){
+            chunk[a] = aChunk[a];
+            first[a] = aStart[a]/aChunk[a];
+            count[a] = (aEnd[a] - 1)/aChunk[a] - first[a] + 1;
+            total *= count[a];
+        }
+    }
+    void origin(uint64_t i, uint64_t aOrigin[3]) const {   // X, Y, Z of the first voxel of chunk i
+        aOrigin[0] = (first[0] + i%count[0])*chunk[0];
+        aOrigin[1] = (first[1] + i/count[0]%count[1])*chunk[1];
+        aOrigin[2] = (first[2] + i/count[0]/count[1])*chunk[2];
+    }
+    void offset(uint64_t i, hsize_t aOffset[3]) const {   // the same as z, y, x
+        uint64_t vOrigin[3];
+        origin(i, vOrigin);
+        for(int a = 0; a < 3; ++a) aOffset[2 - a] = vOrigin[a];
+    }
+};
+
+// Where the stored chunks of a region are, from one walk through the dataset's chunk index. (Asking HDF5 for a chunk's
+// address, H5Dget_chunk_info_by_coord, walks the index from its first chunk on in every call.) The walk ends when every
+// chunk of the region is found.
+struct RegionChunk { uint64_t address; uint32_t size, mask; uint64_t number; };
+struct RegionWalk {
+    const ChunkRegion& region;
+    IndexOrder order;
+    std::vector<RegionChunk> found;
+    std::vector<uint64_t> stored;       // a bit for every chunk of the region
+    uint64_t bad;                       // a wrong record's chunk
+    bool noMemory;
+    RegionWalk(const ChunkRegion& aRegion, hid_t aDataset, const hsize_t aExtent[3])
+        : region(aRegion), order(aDataset, aExtent), stored((size_t)((aRegion.total + 63)/64), 0), bad(aRegion.total), noMemory(false) {
+        found.reserve((size_t)std::min<uint64_t>(aRegion.total, 1u << 24));
+    }
+    bool has(uint64_t i) const { return stored[(size_t)(i/64)] >> (i%64) & 1; }
+    bool behindLast(uint64_t i) const {   // whether chunk i comes behind the last one the walk passed
+        uint64_t o[3];
+        region.origin(i, o);
+        const hsize_t vOffset[3] = {o[2], o[1], o[0]};
+        return order.behindLast(vOffset);
+    }
+    void add(uint64_t i, uint64_t aAddress, uint64_t aSize, unsigned aMask){
+        const RegionChunk vChunk = {aAddress, (uint32_t)aSize, aMask, i};
+        found.push_back(vChunk);
+        stored[(size_t)(i/64)] |= (uint64_t)1 << (i%64);
+    }
+};
+
+int walkChunk(const hsize_t* aOffset, unsigned aMask, haddr_t aAddress, hsize_t aSize, void* aUser){   // called by HDF5: nothing may throw
+    RegionWalk& w = *(RegionWalk*)aUser;
+    const ChunkRegion& r = w.region;
+    if(aAddress == HADDR_UNDEF && !w.order.ordered) return 0;    // an index that lists the chunks not stored too
+    if(!w.order.add(aOffset)) return 0;                    // only counts the rest
+    uint64_t vAt[3];
+    for(int a = 0; a < 3; ++a){
+        vAt[a] = aOffset[2 - a]/r.chunk[a] - r.first[a];   // wraps round in front of the region
+        if(vAt[a] >= r.count[a]) return 0;
+    }
+    const uint64_t i = (vAt[2]*r.count[1] + vAt[1])*r.count[0] + vAt[0];
+    if(aAddress == HADDR_UNDEF || !aSize || aSize > UINT32_MAX || w.has(i)){ w.bad = i; return -1; }
+    try{ w.add(i, aAddress, aSize, aMask); }
+    catch(...){ w.noMemory = true; return -1; }
+    return w.found.size() == r.total ? 1 : 0;
+}
+
+// Fills aWalk, its chunks in the order of their addresses. An error that names a chunk: an index that HDF5 cannot read, a
+// record with only an address or only a size, records in the wrong order, and an index that holds as many chunks as the
+// dataset has places for but not one of the region's, which therefore isn't one that was never written. aLookUp: each
+// chunk is looked up by itself (turnedIndex), which gives no addresses; the chunks are then in the order of their numbers.
+Status walkRegion(hid_t aDataset, const std::string& aPath, bool aLookUp, RegionWalk& aWalk){
+    const ChunkRegion& r = aWalk.region;
+    bool vRight;
+    if(aLookUp) vRight = lookUpEach(aDataset, r.total, [&](uint64_t i, hsize_t aOffset[3]){ r.offset(i, aOffset); },
+                                    [&](uint64_t i, uint64_t aSize){ aWalk.add(i, i, std::min<uint64_t>(aSize, UINT32_MAX), 0); }, aWalk.order.count);
+    else vRight = H5Dchunk_iter(aDataset, H5P_DEFAULT, walkChunk, &aWalk) >= 0;
+    if(aWalk.noMemory) throw std::bad_alloc();
+    if(!vRight || aWalk.order.disorder || aWalk.found.size() < r.total){
+        uint64_t vPlaces = 1, i = aWalk.bad, vOrigin[3];
+        for(int a = 0; a < 3; ++a) vPlaces *= (aWalk.order.extent[2 - a] + r.chunk[a] - 1)/r.chunk[a];
+        const bool vFull = vRight && aWalk.order.count >= vPlaces;
+        const bool vLost = aLookUp && r.total == vPlaces && aWalk.found.size() < aWalk.order.count;   // looked up all: one was not found
+        if(!vRight || aWalk.order.disorder || vFull || vLost){
+            if(i == r.total) for(i = 0; i < r.total && (aWalk.has(i) || !aWalk.behindLast(i)); ++i){}
+            if(i == r.total) for(i = 0; i + 1 < r.total && aWalk.has(i); ++i){}
+            r.origin(i, vOrigin);
+            if(vFull) return Status(Code::ReadFailed, "the chunk index of " + aPath + " is damaged: it holds " + std::to_string(aWalk.order.count) +
+                                    " chunks, as many as the dataset has, but none at (x, y, z) " + std::to_string(vOrigin[0]) + "," +
+                                    std::to_string(vOrigin[1]) + "," + std::to_string(vOrigin[2]));
+            return Status(Code::ReadFailed, "could not look up " + chunkAt(aPath, vOrigin) + ": its chunk index is damaged or cannot be read");
+        }
+    }
+    std::vector<RegionChunk>& c = aWalk.found;
+    std::sort(c.begin(), c.end(), [](const RegionChunk& a, const RegionChunk& b){ return a.address < b.address; });
+    return aLookUp || !overlap(c) ? Status() : onEachOther(aPath);
 }
 
 Status readLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepoint, unsigned aChannel,
@@ -1150,7 +1596,6 @@ Status readLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepoint
     const uint64_t vChunk[3] = {vDims[2], vDims[1], vDims[0]};   // X, Y, Z
     const size_t vBytes = dataTypeBytes(vType);
     const size_t vChunkBytes = (size_t)(vChunk[0]*vChunk[1]*vChunk[2])*vBytes;
-    const int vThreads = aThreads > 0 ? aThreads : omp_get_max_threads();
 
     // What files of other programs may have: fewer voxels than ImageSizeX/Y/Z say (an error), big-endian samples
     // (swapped below), and a fill value other than 0, the value of every voxel of a chunk that is not stored.
@@ -1178,82 +1623,90 @@ Status readLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepoint
     }
     const uint8_t* const vMissing = vFill.empty() ? NULL : vFill.data();
 
-    // Chunks in (z, y, x) order, read in batches of about 256 MiB of stored bytes; each batch is
-    // decoded and copied out in parallel.
-    struct Raw { uint64_t origin[3]; unsigned mask; bool stored; std::vector<uint8_t> bytes; };
-    std::vector<Raw> vBatch;
-    size_t vBatchBytes = 0;
-    const size_t kBatchBytes = (size_t)256 << 20;
-    const uint64_t vFirst[3] = {aStart[0]/vChunk[0], aStart[1]/vChunk[1], aStart[2]/vChunk[2]};
-    const uint64_t vLast[3] = {(aEnd[0] - 1)/vChunk[0], (aEnd[1] - 1)/vChunk[1], (aEnd[2] - 1)/vChunk[2]};
-    bool vCounted = false;        // checkMissing is done once
-    std::string vError;
-    std::exception_ptr vThrown;   // the first exception of a decoding thread: none may leave the parallel region
-    auto flush = [&](){
-        const int vN = (int)vBatch.size();
-        const int vUse = std::max(1, std::min(vThreads, vN));
-        #pragma omp parallel num_threads(vUse)
-        {
-            std::vector<uint8_t> vWork;
-            #pragma omp for schedule(dynamic)
-            for(int i = 0; i < vN; ++i){
-                Raw& vRaw = vBatch[i];
-                try{
-                    if(vRaw.stored && !decodeChunk(vPipeline, vRaw.mask, vRaw.bytes, vWork, vChunkBytes)){
-                        std::string vText = "a chunk of " + vPath + " at (x, y, z) " + std::to_string(vRaw.origin[0]) + "," +
-                                            std::to_string(vRaw.origin[1]) + "," + std::to_string(vRaw.origin[2]) + " does not decode";
-                        #pragma omp critical(piwReadError)
-                        { if(vError.empty()) vError.swap(vText); }
-                        continue;
-                    }
-                    if(vRaw.stored && vSwap) swapBytes(vRaw.bytes, vBytes);
-                    scatterChunk(vBytes, vRaw.stored ? vRaw.bytes.data() : vMissing, vChunk, vRaw.origin, aStart, aEnd, aOut, aStride);
-                    std::vector<uint8_t>().swap(vRaw.bytes);
-                }
-                catch(...){
-                    #pragma omp critical(piwReadError)
-                    { if(!vThrown) vThrown = std::current_exception(); }
-                }
+    const ChunkRegion vRegion(vChunk, aStart, aEnd);
+    uint64_t vStoredChunks = 1;   // of the whole dataset, when every one is stored
+    for(int a = 0; a < 3; ++a) vStoredChunks *= (vSize[a] + vChunk[a] - 1)/vChunk[a];
+
+    // Threads that decode one chunk each and copy its part of the region out. The two pipelines of .ims files, LZ4
+    // alone and shuffle and LZ4, are decoded in one step; a chunk that left a filter out, other pipelines and big-endian
+    // samples, step by step.
+    struct Work { detail::RawBuffer raw, plane; };
+    const int vThreads = detail::threadsFor(aThreads > 0 ? aThreads : omp_get_max_threads(), (size_t)vRegion.total, 2*vChunkBytes);
+    std::vector<Work> vWork((size_t)vThreads);
+    const std::vector<H5Z_filter_t>& vFilters = vPipeline.filters;
+    const bool vShuffled = vFilters.size() == 2 && vFilters[0] == H5Z_FILTER_SHUFFLE && vPipeline.shuffleBytes == vBytes && vBytes > 1;
+    const bool vOneStep = !vSwap && !vFilters.empty() && vFilters.back() == kFilterLZ4 && (vFilters.size() == 1 || vShuffled);
+    auto place = [&](int aThread, uint64_t aNumber, const uint8_t* aStored, size_t aSize, unsigned aMask, std::string& aText){
+        uint64_t vOrigin[3];
+        vRegion.origin(aNumber, vOrigin);
+        bool vRight = false;
+        if(vOneStep && !aMask){
+            Work& vMine = vWork[(size_t)aThread];
+            uint64_t vRaw = 0;
+            if(detail::lz4Header(aStored, aSize, vRaw) && vRaw == vChunkBytes){
+                uint8_t* vData = vMine.raw.get(vChunkBytes);
+                vRight = detail::lz4DecodeTo(aStored, aSize, vData, vChunkBytes);
+                if(vRight && vBytes == 1) detail::placeChunk(vData, false, vChunk, vOrigin, aStart, aEnd, (uint8_t*)aOut, aStride, vMine.plane);
+                if(vRight && vBytes == 2) detail::placeChunk(vData, vShuffled, vChunk, vOrigin, aStart, aEnd, (uint16_t*)aOut, aStride, vMine.plane);
+                if(vRight && vBytes == 4) detail::placeChunk(vData, vShuffled, vChunk, vOrigin, aStart, aEnd, (uint32_t*)aOut, aStride, vMine.plane);
             }
+        } else {
+            std::vector<uint8_t> vData(aStored, aStored + aSize), vScratch;
+            vRight = decodeChunk(vPipeline, aMask, vData, vScratch, vChunkBytes);
+            if(vRight && vSwap) swapBytes(vData, vBytes);
+            if(vRight) scatterChunk(vBytes, vData.data(), vChunk, vOrigin, aStart, aEnd, aOut, aStride);
         }
-        if(vThrown) std::rethrow_exception(vThrown);
-        vBatch.clear();
-        vBatchBytes = 0;
+        if(!vRight) aText = chunkAt(vPath, vOrigin) + " does not decode";
     };
-    for(uint64_t vZ = vFirst[2]; vZ <= vLast[2] && vError.empty(); ++vZ){
-        for(uint64_t vY = vFirst[1]; vY <= vLast[1] && vError.empty(); ++vY){
-            for(uint64_t vX = vFirst[0]; vX <= vLast[0]; ++vX){
-                hsize_t vOffset[3] = {vZ*vChunk[2], vY*vChunk[1], vX*vChunk[0]};
-                hsize_t vStored = 0;
-                vBatch.push_back(Raw());
-                Raw& vRaw = vBatch.back();
-                vRaw.origin[0] = vOffset[2];
-                vRaw.origin[1] = vOffset[1];
-                vRaw.origin[2] = vOffset[0];
-                vRaw.mask = 0;
-                vStatus = lookUpChunk(vData, vPath, vOffset, vStored);
-                if(!vStatus.ok()) return vStatus;
-                vRaw.stored = vStored > 0;
-                if(!vRaw.stored && !vCounted && vOffset[0] < vExtent[0] && vOffset[1] < vExtent[1] && vOffset[2] < vExtent[2]){
-                    vCounted = true;
-                    vStatus = checkMissing(vData, vSpace, vPath, vExtent, vDims, vOffset);
-                    if(!vStatus.ok()) return vStatus;
-                }
-                if(vRaw.stored){
-                    vRaw.bytes.resize((size_t)vStored);
-                    uint32_t vReadMask = 0;
-                    if(piwReadRawChunk(vData, vOffset, &vReadMask, vRaw.bytes.data(), vRaw.bytes.size()) < 0){
-                        return Status(Code::ReadFailed, "could not read a chunk of " + vPath);
-                    }
-                    vRaw.mask = vReadMask;
-                    vBatchBytes += (size_t)vStored;
-                }
-                if(vBatchBytes >= kBatchBytes || vBatch.size() >= 4096) flush();
-            }
-        }
+    const bool vTurned = turnedIndex(vData);
+    const int vFd = vTurned ? -1 : chunkDescriptor(vData);
+    const uint64_t vLimit = detail::storedLimit(vChunkBytes);
+    detail::ReadFailure vFailure;
+    auto failure = [&](){ return Status(Code::ReadFailed, vFailure.error ? "could not read a chunk of " + vPath : vFailure.text); };
+
+    // A few chunks of many: HDF5 looks each one up by a descent of the index and reads it. (A walk through the whole
+    // index passes about 200 chunks in the time that takes.)
+    if(vRegion.total <= (vStoredChunks - 1)/200){
+        bool vGap = false;
+        #ifndef _WIN32
+        struct stat vBefore, vAfter;
+        const bool vKnown = vFd >= 0 && fstat(vFd, &vBefore) == 0;
+        #endif
+        readThroughHdf5(vData, (size_t)vRegion.total, vLimit, vThreads, [&](size_t i, hsize_t aOffset[3]){ vRegion.offset(i, aOffset); }, [](size_t){ return (uint64_t)0; }, place, vFailure, &vGap);
+        #ifndef _WIN32   // HDF5 gives zeros behind the end of a file that was cut meanwhile
+        if(vKnown && (fstat(vFd, &vAfter) != 0 || vAfter.st_size < vBefore.st_size)) return Status(Code::ReadFailed, "could not read a chunk of " + vPath);
+        #endif
+        if(vFailure.failed) return failure();
+        if(!vGap) return Status();   // else the walk tells which chunks are not stored, or what is wrong
     }
-    if(vError.empty() && !vBatch.empty()) flush();
-    if(!vError.empty()) return Status(Code::ReadFailed, vError);
+    RegionWalk vWalk(vRegion, vData, vExtent);
+    vStatus = walkRegion(vData, vPath, vTurned, vWalk);
+    if(!vStatus.ok()) return vStatus;
+    const std::vector<RegionChunk>& vChunks = vWalk.found;
+    if(!vChunks.empty()){
+        auto sizeOf = [&](size_t i){ return (uint64_t)vChunks[i].size; };
+        const int vUse = std::min<int>(vThreads, (int)std::min<size_t>(vChunks.size(), INT_MAX));
+        #ifndef _WIN32
+        if(vFd >= 0) detail::readChunks(vFd, vChunks.size(), vLimit, vUse, [&](size_t i){ return vChunks[i].address; }, sizeOf,
+                                        [&](int aThread, size_t i, const uint8_t* aBytes, std::string& aText){
+            place(aThread, vChunks[i].number, aBytes, vChunks[i].size, vChunks[i].mask, aText);
+        }, vFailure);
+        #endif
+        if(vFd < 0) readThroughHdf5(vData, vChunks.size(), vLimit, vUse, [&](size_t i, hsize_t aOffset[3]){ vRegion.offset(vChunks[i].number, aOffset); }, sizeOf, [&](int aThread, size_t i, const uint8_t* aBytes, size_t aSize, uint32_t aMask, std::string& aText){
+            place(aThread, vChunks[i].number, aBytes, aSize, aMask, aText);
+        }, vFailure);
+        if(vFailure.failed) return failure();
+    }
+    // A chunk that was never written holds the fill value.
+    if(vChunks.size() < vRegion.total) detail::runTeam(vWalk.stored.size(), vThreads, [&](int, size_t aWord, std::string&){
+        for(uint64_t i = (uint64_t)aWord*64; i < std::min<uint64_t>(((uint64_t)aWord + 1)*64, vRegion.total); ++i){
+            if(vWalk.has(i)) continue;
+            uint64_t vOrigin[3];
+            vRegion.origin(i, vOrigin);
+            scatterChunk(vBytes, vMissing, vChunk, vOrigin, aStart, aEnd, aOut, aStride);
+        }
+        return 0;
+    }, vFailure);
     return Status();
 }
 
@@ -1263,7 +1716,10 @@ Status imsInfo(const std::string& file, ImsInfo& info, bool checksums) noexcept{
     try{
         std::lock_guard<std::mutex> vLock(detail::libraryMutex());
         QuietErrors vQuiet;
-        return withFile(file, infoLocked(file, info, checksums));
+        ImsInfo vInfo;
+        const Status vStatus = withFile(file, watched([&]{ return infoLocked(file, vInfo, checksums); }));
+        if(vStatus.ok()) std::swap(info, vInfo);   // nothing that can fail: an error leaves the output alone
+        return vStatus;
     }
     catch(const std::exception& vError){ return internalError(vError); }
     catch(...){ return internalError("unknown exception"); }
@@ -1302,7 +1758,13 @@ Status imsDataset(const std::string& file, unsigned level, unsigned timepoint, u
         if(!size) return Status(Code::InvalidArgument, "imsDataset needs an output for the size.");
         std::lock_guard<std::mutex> vLock(detail::libraryMutex());
         QuietErrors vQuiet;
-        return withFile(file, datasetLocked(file, level, timepoint, channel, size, dataType));
+        uint64_t vSize[3];
+        DataType vType = DataType::UInt16;
+        const Status vStatus = withFile(file, watched([&]{ return datasetLocked(file, level, timepoint, channel, vSize, vType); }));
+        if(!vStatus.ok()) return vStatus;
+        std::copy(vSize, vSize + 3, size);
+        dataType = vType;
+        return vStatus;
     }
     catch(const std::exception& vError){ return internalError(vError); }
     catch(...){ return internalError("unknown exception"); }
@@ -1323,7 +1785,7 @@ Status readIms(const std::string& file, unsigned level, unsigned timepoint, unsi
         if(numThreads < 0) return Status(Code::InvalidArgument, "The number of threads cannot be negative.");
         std::lock_guard<std::mutex> vLock(detail::libraryMutex());
         QuietErrors vQuiet;
-        return withFile(file, readLocked(file, level, timepoint, channel, start, end, dataType, out, stride, numThreads));
+        return withFile(file, watched([&]{ return readLocked(file, level, timepoint, channel, start, end, dataType, out, stride, numThreads); }));
     }
     catch(const std::exception& vError){ return internalError(vError); }
     catch(...){ return internalError("unknown exception"); }

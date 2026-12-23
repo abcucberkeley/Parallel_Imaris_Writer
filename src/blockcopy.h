@@ -50,7 +50,7 @@ inline void forBlockRows(uint64_t nRows, uint64_t blockBytes, const F& fn){
 }
 
 // Copies one K x K tile, transposed: d[i + j*ds] = s[i*ss + j] for i, j < K. Scalar here; SSE2
-// versions (always there on x86-64) for 2- and 4-byte samples below.
+// versions (always there on x86-64) below.
 template<typename T>
 struct TransposeTile {
     static const int K = 8;
@@ -60,6 +60,22 @@ struct TransposeTile {
     }
 };
 #if defined(__SSE2__)
+template<>
+struct TransposeTile<uint8_t> {
+    static const int K = 16;
+    static void copy(const uint8_t* s, int64_t ss, uint8_t* d, uint64_t ds){
+        __m128i a[16], b[16];
+        for(int i = 0; i < 16; ++i) a[i] = _mm_loadu_si128((const __m128i*)(s + i*ss));
+        for(int round = 0; round < 4; ++round){   // interleaving row i with row i + 8 four times transposes the tile
+            for(int i = 0; i < 8; ++i){
+                b[2*i] = _mm_unpacklo_epi8(a[i], a[i + 8]);
+                b[2*i + 1] = _mm_unpackhi_epi8(a[i], a[i + 8]);
+            }
+            for(int i = 0; i < 16; ++i) a[i] = b[i];
+        }
+        for(int j = 0; j < 16; ++j) _mm_storeu_si128((__m128i*)(d + j*ds), a[j]);
+    }
+};
 template<>
 struct TransposeTile<uint16_t> {
     static const int K = 8;

@@ -231,10 +231,15 @@ struct ImsVerifyResult {
 // wrong attribute or dataset, named), Unsupported (a sample type this library does not write).
 PIW_API Status verifyIms(const std::string& file, ImsVerifyResult* result = nullptr) noexcept;
 
+// readIms, imsInfo and imsDataset: a file that another HDF5 program has open for writing is ReadFailed. On Linux a file on
+// NFS that another program changed before the call returns is ReadFailed, too.
+
 // Reads the region [start, end) of one dataset into out: element (x, y, z) of the region goes to
 // out[(x - start[0])*stride[0] + (y - start[1])*stride[1] + (z - start[2])*stride[2]] (strides
-// positive, in elements). dataType must be the file's. numThreads > 0 sets the number of decoding
-// threads of this call (no OpenMP setting changes); 0 uses the calling thread's OpenMP default.
+// positive, in elements). dataType must be the file's. numThreads > 0 sets the number of threads
+// that read and decode chunks in this call (no OpenMP setting changes; on Windows HDF5 reads them
+// on one); 0 uses the calling thread's OpenMP default. A chunk never written reads as the
+// dataset's fill value (0 in files of this library); one that cannot be found, read or decoded is ReadFailed.
 PIW_API Status readIms(const std::string& file, unsigned level, unsigned timepoint, unsigned channel,
                        const uint64_t start[3], const uint64_t end[3], DataType dataType,
                        void* out, const int64_t stride[3], int numThreads = 0) noexcept;

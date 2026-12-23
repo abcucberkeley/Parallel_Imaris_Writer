@@ -884,6 +884,13 @@ if(PIW_BUILD_TESTS)
     target_include_directories(finishTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
     set_tests_properties(finish PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
+    # readIms and imsInfo's checksums on files made with HDF5 directly: 262,144 chunks, chunks not stored, chunks that
+    # left a filter out, outputs of every layout, damaged files and files cut or replaced while they are read.
+    piw_add_test(chunkRead tests/chunkreadtest.cpp LIBS ${PIW_LINK_LIBRARIES})
+    target_sources(chunkReadTest PRIVATE $<TARGET_OBJECTS:piw_core>)
+    target_include_directories(chunkReadTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
+    set_tests_properties(chunkRead PROPERTIES TIMEOUT 600)
+
     # imscompare: compares two .ims files chunk by chunk (--all: also the metadata),
     # --map (t,c) pairs between files, or checks one (--deep). A test and validation
     # tool (HDF5 + lz4 only): staged next to the test binaries, never released.

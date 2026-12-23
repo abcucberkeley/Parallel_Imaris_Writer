@@ -910,6 +910,7 @@ def ims_info(file_name, checksums=False, order='C', x_on_imaris_x=False):
     thumbnail_crc of /Thumbnail, so that two files can be compared with these and attributes.
     Without checksums it still counts every dataset's stored chunks: about half a second per
     dataset of 80,000 chunks (read_ims does not need this).
+    A file that is being written, or was changed meanwhile, is an error as in read_ims.
     """
     order = _order(order)
     x_on_imaris_x = bool(x_on_imaris_x)
@@ -952,12 +953,15 @@ def read_ims(file_name, resolution_level=0, timepoint=0, channel=0, start_coords
     data of write_ims(f, data) (at resolution level 0).
     start_coords, end_coords: the region [start, end) in the order's axis order, 0-based, end
     excluded (as cppzarr.read_zarr; None or all zeros for end_coords: to the end).
-    num_threads: the threads that decode chunks (by default OMP_NUM_THREADS, or every CPU); the
-    GIL is released while reading.
+    num_threads: the threads that read and decode chunks (by default OMP_NUM_THREADS, or every
+    CPU); the GIL is released while reading.
     out: an array to read into instead of a new one: the region's shape and the file's data type,
     writeable, any layout with positive strides. It is returned.
     x_on_imaris_x: Imaris X is the image's x (for files written with x_on_imaris_x=True); by
     default its y, as write_ims and the command line write.
+    A file that another HDF5 program has open for writing is a RuntimeError; so is one on network
+    storage (NFS, on Linux) that another program changed while it was read: read it again when that
+    program is done.
     """
     order = _order(order)
     threads = _threads(num_threads)

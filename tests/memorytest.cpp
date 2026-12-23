@@ -48,6 +48,7 @@
 
 #include <omp.h>
 
+#include "h5handle.h"
 #include "mono.h"
 #include "monoclaim.h"
 #include "monovfd.h"
@@ -58,6 +59,11 @@
 #include "zarr.h"                // cpp-zarr
 #include "parallelwritezarr.h"
 #include "imsutil.h"
+#ifdef __linux__
+#include <sys/file.h>
+#include <sys/stat.h>
+#include "readwatch.h"
+#endif
 
 namespace fs = std::filesystem;
 
@@ -355,6 +361,85 @@ template<class T> static void writeZarr(const fs::path& path, const std::vector<
         std::printf("  Zarr write failed: %s\n", z.get_errString().c_str()); std::exit(1); }
 }
 
+// An .ims file as another program may write it, as far as readIms looks at it: 512 chunks of big-endian samples without
+// filters, every second one not written, and a fill value of 7.
+static const uint64_t CUBE = 64, CHUNK = 8;
+static uint16_t otherVoxel(uint64_t x, uint64_t y, uint64_t z){
+    return (x/CHUNK + y/CHUNK + z/CHUNK)%2 ? 7 : (uint16_t)(1000 + x + 3*y + 5*z);
+}
+static void writeOther(const std::string& path){
+    const H5Handle access(H5Pcreate(H5P_FILE_ACCESS), H5Pclose), links(H5Pcreate(H5P_LINK_CREATE), H5Pclose), create(H5Pcreate(H5P_DATASET_CREATE), H5Pclose);
+    H5Pset_libver_bounds(access, H5F_LIBVER_V18, H5F_LIBVER_V18);
+    H5Pset_create_intermediate_group(links, 1);
+    const hsize_t size[3] = {CUBE, CUBE, CUBE}, chunk[3] = {CHUNK, CHUNK, CHUNK}, two = 2;
+    const uint16_t fill = 7;
+    H5Pset_chunk(create, 3, chunk);
+    H5Pset_fill_value(create, H5T_NATIVE_UINT16, &fill);
+    const H5Handle file(H5Fcreate(path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, access), H5Fclose);
+    const std::string group = "/DataSet/ResolutionLevel 0/TimePoint 0/Channel 0";
+    const H5Handle space(H5Screate_simple(3, size, NULL), H5Sclose), memory(H5Screate_simple(3, chunk, NULL), H5Sclose), text(H5Screate_simple(1, &two, NULL), H5Sclose);
+    const H5Handle data(H5Dcreate2(file, (group + "/Data").c_str(), H5T_STD_U16BE, space, links, create, H5P_DEFAULT), H5Dclose);
+    bool ok = data >= 0;
+    std::vector<uint16_t> v(CHUNK*CHUNK*CHUNK);
+    for(uint64_t z = 0; ok && z < CUBE; z += CHUNK) for(uint64_t y = 0; ok && y < CUBE; y += CHUNK) for(uint64_t x = 0; ok && x < CUBE; x += CHUNK){
+        if((x + y + z)/CHUNK%2) continue;
+        for(size_t i = 0; i < v.size(); ++i) v[i] = otherVoxel(x + i%CHUNK, y + i/CHUNK%CHUNK, z + i/CHUNK/CHUNK);
+        const hsize_t start[3] = {z, y, x};
+        ok = H5Sselect_hyperslab(space, H5S_SELECT_SET, start, NULL, chunk, NULL) >= 0 && H5Dwrite(data, H5T_NATIVE_UINT16, memory, space, H5P_DEFAULT, v.data()) >= 0;
+    }
+    const H5Handle g(H5Gopen2(file, group.c_str(), H5P_DEFAULT), H5Gclose);
+    for(const char* name : {"ImageSizeX", "ImageSizeY", "ImageSizeZ"}){
+        const H5Handle a(H5Acreate2(g, name, H5T_C_S1, text, H5P_DEFAULT, H5P_DEFAULT), H5Aclose);
+        ok = ok && a >= 0 && H5Awrite(a, H5T_C_S1, "64") >= 0;
+    }
+    if(!ok){ std::printf("  FAIL: %s was not written\n", path.c_str()); std::fflush(stdout); std::exit(1); }
+}
+// How the reads open their files: as HDF5 does, or, on Linux, as on network storage.
+enum Opened { PLAIN, WATCHED };
+static void openAs(Opened how){
+#ifdef __linux__
+    piw::detail::gReadWatchTest.everyFile = how != PLAIN;
+    piw::detail::gReadWatchTest.taken = 0;
+#else
+    (void)how;
+#endif
+}
+static bool locked(const std::string& file){
+#ifdef __linux__
+    const int fd = open(file.c_str(), O_RDWR | O_CLOEXEC);
+    const bool free = fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0;
+    if(fd >= 0) close(fd);
+    return !free;
+#else
+    (void)file;
+    return false;
+#endif
+}
+// What is wrong with the result of a read, "" if nothing: other voxels, or an error that blames the file.
+static std::string wrongRead(const std::string& file, const piw::Status& r, bool same){
+    if(locked(file)) return "the file is still locked";
+    if(r.ok()) return same ? "" : "other voxels than the file's";
+    return r.message.find("bad_alloc") == std::string::npos ? "the error blames the file" : "";
+}
+// readIms of [start, end) of that file: whole, by a walk through the chunk index; a chunk, looked up by itself.
+static void readOther(const std::string& file, const std::string& name, const uint64_t start[3], const uint64_t end[3]){
+    const uint64_t n[3] = {end[0] - start[0], end[1] - start[1], end[2] - start[2]};
+    const int64_t stride[3] = {1, (int64_t)n[0], (int64_t)(n[0]*n[1])};
+    std::vector<uint16_t> v((size_t)(n[0]*n[1]*n[2])), out(v.size());
+    for(size_t i = 0; i < v.size(); ++i) v[i] = otherVoxel(start[0] + i%n[0], start[1] + i/n[0]%n[1], start[2] + i/n[0]/n[1]);
+    piw::Status r;
+    Sweep s;
+    s.name = name; s.least = 5;
+    s.begin = [&]{ std::fill(out.begin(), out.end(), (uint16_t)0xffff); };
+    s.call = [&]{ return r = piw::readIms(file, 0, 0, 0, start, end, piw::DataType::UInt16, out.data(), stride, 2); };
+    s.after = [&]{ return wrongRead(file, r, out == v); };
+    s.begin(); mustBeOk(s.call(), name.c_str());
+    check(out == v, name + ": other voxels than the file's");
+    sweep(s);
+    s.begin(); mustBeOk(s.call(), (name + " after the failures").c_str());
+    check(out == v, name + " after the failures: other voxels than the file's");
+}
+
 // ---------------- the parts ----------------
 static void readPart(const fs::path& work){
     const std::vector<uint16_t> v = volume<uint16_t>(0);
@@ -369,17 +454,40 @@ static void readPart(const fs::path& work){
     mustBeOk(piw::writeVolumes(o, {x}), "the file to read");
     const uint64_t start[3] = {0, 0, 0}, end[3] = {X, Y, Z};
     const int64_t stride[3] = {1, (int64_t)X, (int64_t)(X*Y)};
-    const auto read = [&]{ return piw::readIms(file, 0, 0, 0, start, end, piw::DataType::UInt16, out.data(), stride, 2); };
-    mustBeOk(read(), "readIms");
-    bool ok = false;
-    Sweep s;
-    s.name = "readIms"; s.least = 10;
-    s.begin = [&]{ std::fill(out.begin(), out.end(), (uint16_t)0xffff); };
-    s.call = [&]{ const piw::Status r = read(); ok = r.ok(); return r; };
-    s.after = [&]{ return ok && out != v ? std::string("other voxels than the file's") : std::string(); };
-    sweep(s);
-    mustBeOk(read(), "readIms after the failures");
-    check(out == v, "readIms after the failures: other voxels than the file's");
+    const std::string other = (work/"other.ims").string();
+    writeOther(other);
+#ifdef __linux__
+    const std::vector<Opened> ways = {PLAIN, WATCHED};
+#else
+    const std::vector<Opened> ways = {PLAIN};
+#endif
+    for(const Opened how : ways){
+        const std::string as = how == PLAIN ? "" : " (as on network storage)";
+        openAs(how);
+        const auto read = [&]{ return piw::readIms(file, 0, 0, 0, start, end, piw::DataType::UInt16, out.data(), stride, 2); };
+        mustBeOk(read(), "readIms");
+        piw::Status r;
+        Sweep s;
+        s.name = "readIms" + as; s.least = 10; s.leastGotBy = 1;   // a thread that cannot start
+        s.begin = [&]{ std::fill(out.begin(), out.end(), (uint16_t)0xffff); };
+        s.call = [&]{ return r = read(); };
+        s.after = [&]{ return wrongRead(file, r, out == v); };
+        sweep(s);
+        mustBeOk(read(), "readIms after the failures");
+        check(out == v, "readIms after the failures: other voxels than the file's");
+
+        const uint64_t cube[3] = {CUBE, CUBE, CUBE}, first[3] = {8, 24, 32}, one[3] = {16, 32, 40}, two[3] = {24, 32, 40};
+        readOther(other, "readIms, another program's file" + as, start, cube);
+        readOther(other, "readIms, one chunk" + as, first, one);
+        readOther(other, "readIms, one chunk and one not written" + as, first, two);
+#ifdef __linux__
+        const long taken = piw::detail::gReadWatchTest.taken;
+        const std::string locks = std::to_string(taken) + " locks taken" + as;
+        if(gOnly.empty()) check(how == PLAIN ? !taken : taken > 100, locks);
+        std::printf("  %s\n", locks.c_str());
+#endif
+    }
+    openAs(PLAIN);
 }
 
 // A function of the library that throws or gives an error text.

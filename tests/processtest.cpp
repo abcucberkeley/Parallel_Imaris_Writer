@@ -23,8 +23,8 @@
 //   setup       : no thread can be started: the calling thread reads the inputs; an allocation fails, one after the
 //                 other: an error, or it goes on (Linux and macOS)
 //   forkomp     : setup in a child of a process that has used OpenMP (a region of its own, a conversion, setup, a worker)
-//                 ends (Linux and macOS)
-//   usage: processTest <parallelimariswriter> [workdir [setup|forkomp|plans|stale|fork|command|signals|locale|voxels]]
+//                 ends (Linux and macOS); so do readIms and imsInfo, also after readIms
+//   usage: processTest <parallelimariswriter> [workdir [setup|forkomp|forkread|plans|stale|fork|command|signals|locale|voxels]]
 #include <atomic>
 #include <clocale>
 #include <cmath>
@@ -235,6 +235,56 @@ static void forkOmpTests(const fs::path& work){
         // in a thread that the child starts: on the thread a fork left, cpp-zarr runs its regions in another thread
         const int code = waitChild(forkFresh([&]{ int rc = 50; std::thread([&]{ rc = parent(); }).join(); return rc; }), 60);
         check(code == 0 && fs::exists(work/wd/"manifest.json"), std::string("after ") + before[k] + (code == 99 ? ": it hung" : "") + " (" + std::to_string(code) + ")");
+    }
+}
+
+// The same for reading: after a region of the process's own, a conversion, and a read. The image has several chunks: one
+// alone is read without a team.
+static void forkReadTests(const fs::path& work){
+    std::printf("[reading in a child of a process that used OpenMP]\n");
+    const std::string file = (work/"forkread.ims").string();
+    fs::create_directories(work/"forkread");
+    const uint64_t nx = 300, ny = 280, nz = 80;
+    const std::vector<uint16_t> v = volume(3, nx, ny, nz);
+    writeZarr(work/"forkread"/"CamA_t0.zarr", v, nx, ny, nz);
+    auto convert = [&](const std::string& name){
+        return run({"-r", "zarr", "-F", (work/"forkread").string(), "-P", "CamA", "-o", work.string(), "-n", name, "-v", "1,1,1", "-C", "32,32,32"}); };
+    check(waitChild(forkFresh([&]{ return convert("forkread"); }), 60) == 0, "the file to read");
+    auto readBack = [&]{                        // with 4 threads; 0, or what went wrong
+        std::vector<uint16_t> out(v.size());
+        const uint64_t start[3] = {0, 0, 0}, end[3] = {nx, ny, nz};
+        const int64_t stride[3] = {1, (int64_t)nx, (int64_t)(nx*ny)};
+        if(!piw::readIms(file, 0, 0, 0, start, end, piw::DataType::UInt16, out.data(), stride, 4).ok()) return 60;
+        if(out != v) return 61;
+        piw::ImsInfo info;
+        return !piw::imsInfo(file, info).ok() ? 62 : info.datasets.empty() || info.datasets[0].chunks < 4 ? 63 : 0;
+    };
+    const int alone = waitChild(forkFresh([&]{
+        const struct rlimit none = {0, 0};
+        setrlimit(RLIMIT_NPROC, &none);         // (root has no limit)
+        return readBack();
+    }), 60);
+    check(alone == 0, "it reads where no thread can be started (" + std::to_string(alone) + ")");
+    const char* const before[] = {"a parallel region of its own", "a conversion", "a read"};
+    for(int k = 0; k < 3; ++k){
+        auto parent = [&]{
+            omp_set_num_threads(4);
+            int threads = 0, rc = 0;
+            if(k == 0){
+                #pragma omp parallel num_threads(4) reduction(+:threads)
+                threads += 1;
+                rc = threads != 4;
+            }
+            else rc = k == 1 ? convert("forkread_host") : readBack();
+            if(rc) return 50;
+            std::fflush(stdout);
+            const pid_t child = fork();
+            if(child == 0) _exit(readBack());
+            const int inner = waitChild(child, 20);
+            return inner == -1 ? 99 : inner;
+        };
+        const int code = waitChild(forkFresh([&]{ int rc = 50; std::thread([&]{ rc = parent(); }).join(); return rc; }), 60);
+        check(code == 0, std::string("after ") + before[k] + (code == 99 ? ": it hung" : "") + " (" + std::to_string(code) + ")");
     }
 }
 
@@ -753,6 +803,7 @@ int main(int argc, char** argv){
 #ifndef _WIN32
     if(wanted("setup")) setupThreadTests(work);
     if(wanted("forkomp")) forkOmpTests(work);
+    if(wanted("forkread")) forkReadTests(work);
 #endif
     if(gFailures == 0){ std::printf("processtest PASSED\n"); fs::remove_all(work); return 0; }
     std::printf("processtest FAILED (%d checks)\n", gFailures);
