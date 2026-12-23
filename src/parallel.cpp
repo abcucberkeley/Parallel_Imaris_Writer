@@ -52,6 +52,30 @@ static std::string dirOf(const std::string& p){ size_t s=p.find_last_of("/"
 
 // ===================== worker: one (channel, timepoint, tile) at one level =====================
 static double now(){ return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+// Runs call, which has OpenMP regions. libgomp keeps the team of a thread's last region for its next one, and in a child
+// made by fork() the thread that forked has that team without its threads: its next region would wait for them for ever.
+// There call runs in a thread of its own, which gets a new team, with as many threads as here; what it throws is thrown
+// here, and so is an error that says so when that thread cannot be started. (Nothing tells whether there is such a team: the regions can
+// be those of other code in the process.)
+#ifndef _WIN32
+static std::atomic<bool> forkedHere(false); static pthread_t forkingThread;
+static void inForkedChild(){ forkingThread=pthread_self(); forkedHere=true; }
+static const int forkSeen=pthread_atfork(NULL,NULL,inForkedChild);
+#endif
+template<class Call> static void withOwnTeam(Call call){
+#ifndef _WIN32
+    if(forkSeen==0&&forkedHere&&pthread_equal(forkingThread,pthread_self())){
+        const int threads=omp_get_max_threads(); std::exception_ptr error;
+        std::thread own;
+        try{ own=std::thread([&]{ try{ omp_set_num_threads(threads); call(); }catch(...){ error=std::current_exception(); } }); }
+        catch(const std::system_error& e){ throw std::runtime_error(std::string("this process was made by fork(), and the thread that this step needs there could not be started: ")+e.what()); }
+        own.join();
+        if(error) std::rethrow_exception(error);
+        return;
+    }
+#endif
+    call();
+}
 static std::string fmt1(double v){ char b[32]; snprintf(b,sizeof b,"%.1f",v); return b; }
 #ifdef _WIN32
 static const char* NOSUP_MONO="the single-file store is not supported on this platform (use setup --store packs)";
@@ -969,7 +993,7 @@ static ZarrInfo zarrInfo(const std::string& path){
 }
 // Sets the plan's shape and sample type from its first zarr; every other one must have the same (the converter's rule).
 // The metadata files are read by up to omp_get_max_threads() threads: a series can have hundreds. They are threads of
-// this call's own and not an OpenMP team, which a child made by fork() does not have any more and would wait for.
+// this call's own and not an OpenMP team, which a child made by fork() does not have any more (withOwnTeam).
 static Status readInputs(Manifest& m){
     const long n=(long)m.zarrs.size(); std::vector<ZarrInfo> in((size_t)n);
     std::atomic<long> next(0); std::atomic<bool> lost(false);
@@ -1083,7 +1107,7 @@ piw::Status tileTask(const std::string& wd,int level,long index,long count,int t
         const long jobs=jobsAtLevel(m,level);
         if(index<0||index>=jobs||count<1) return piw::Status(piw::Code::InvalidArgument,"tiles "+std::to_string(index)+" (+"+std::to_string(count)+") out of range [0,"+std::to_string(jobs)+") for level "+std::to_string(level));
         OmpThreads th(threads);
-        s=workTiles(m,wd,level,index,count,true,[lines](const std::string& l){ if(lines) lines->push_back(l); });
+        withOwnTeam([&]{ s=workTiles(m,wd,level,index,count,true,[lines](const std::string& l){ if(lines) lines->push_back(l); }); });
         if(s.ok()) return piw::Status();
         return piw::Status(s.message.find(" needs ")!=std::string::npos?piw::Code::NotFound:piw::Code::WriteFailed,s.message);
     }
@@ -1101,7 +1125,7 @@ piw::Status packsFinish(const std::string& wd,const std::string& out,bool verify
         s=checkPacks(m,wd); if(!s.ok()) return piw::Status(piw::Code::ReadFailed,s.message);
         std::lock_guard<std::mutex> lock(libraryMutex());
         if(!registerLZ4()) return piw::Status(piw::Code::Internal,"cannot register the LZ4 filter id with HDF5");
-        s=combinePacks(m,wd,out,threads,verify?&res:NULL);
+        withOwnTeam([&]{ s=combinePacks(m,wd,out,threads,verify?&res:NULL); });
         return s.ok()?piw::Status():piw::Status(piw::Code::WriteFailed,s.message);
     }
     catch(const std::exception& e){ return piw::Status(piw::Code::Internal,errorText("unexpected error: ",e)); }
@@ -1120,7 +1144,7 @@ static bool monitorArgs(int argc,char** argv,std::vector<std::string>& pos,std::
         else pos.push_back(a); }
     return true;
 }
-int runParallel(int argc,char** argv){
+static int runCommand(int argc,char** argv){
     std::string cmd=argc>=2?argv[1]:"";
     if(cmd=="layout"&&argc>=5){ Vec3 img{(bpSize)atoll(argv[2]),(bpSize)atoll(argv[3]),(bpSize)atoll(argv[4])}; bpSize e=argc>5?atoll(argv[5]):2, nT=argc>6?atoll(argv[6]):1;
         if(!img[0]||!img[1]||!img[2]||(e!=1&&e!=2&&e!=4)||nT<1) return fail("layout needs X Y Z > 0, elemSize 1, 2 or 4 and timepoints >= 1");
@@ -1139,4 +1163,8 @@ int runParallel(int argc,char** argv){
     if(cmd=="link"&&argc>=5) return buildLink(argv[2],argv[3],argv[4]);
     if(cmd=="linkparts"&&argc>=5) return linkParts(argv[2],argv[3],argv[4]);
     fprintf(stderr,"usage: parallelimariswriter setup|worker|monitor|combineone|link|linkparts|layout ...  (see parallel.h)\n"); return 2;
+}
+int runParallel(int argc,char** argv){
+    if(argc>=2&&!strcmp(argv[1],"setup")) return runCommand(argc,argv);   // no OpenMP region: it needs no thread
+    int rc=1; withOwnTeam([&]{ rc=runCommand(argc,argv); }); return rc;
 }

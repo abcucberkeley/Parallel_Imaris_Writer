@@ -22,8 +22,10 @@
 //                 leaves those of running ones and of another container's processes (Linux, when it stages there)
 //   setup       : no thread can be started: the calling thread reads the inputs; an allocation fails, one after the
 //                 other: an error, or it goes on (Linux and macOS)
-//   forkomp     : setup in a child of a process that has used OpenMP (a region of its own, a conversion, setup, a worker)
-//                 ends (Linux and macOS); so do readIms and imsInfo, also after readIms
+//   forkomp     : in a child of a process that has used OpenMP (a region of its own, a conversion, setup, a worker) setup,
+//                 a conversion, worker, monitor and the tasks and the finish of a tile plan end, with the right file and
+//                 the caller's number of threads, or an error that names the thread that cannot be started (Linux and macOS)
+//   forkread    : so do readIms and imsInfo, also after readIms
 //   usage: processTest <parallelimariswriter> [workdir [setup|forkomp|forkread|plans|stale|fork|command|signals|locale|voxels]]
 #include <atomic>
 #include <clocale>
@@ -201,16 +203,57 @@ static void setupThreadTests(const fs::path& work){
     check(without == 5 && errors > 0 && !bad, "each allocation that fails: " + std::to_string(errors) + " errors, " + std::to_string(bad) + " other ends");
 }
 
+static piw::ClusterPlanOptions planOptions(const fs::path& wd, const fs::path& zarrFile){
+    piw::ClusterPlanOptions o;
+    o.workdir = wd.string();
+    o.convert.reader = "zarr"; o.convert.files = {{zarrFile.string()}};
+    o.convert.startTime = "2021-03-04 05:06:07";
+    return o;
+}
+
 // libgomp keeps a thread's team for its next parallel region, and a child has the team's memory without its threads: a
 // region that the forking thread starts there waits for them without end.
 static void forkOmpTests(const fs::path& work){
-    std::printf("[setup in a child of a process that used OpenMP]\n");
+    std::printf("[the tile steps in a child of a process that used OpenMP]\n");
     const fs::path in = work/"forkomp";
     fs::create_directories(in);
     for(int t = 0; t < 2; ++t) writeZarr(in/("CamA_t" + std::to_string(t) + ".zarr"), volume(t));
     auto setup = [&](const std::string& name){
         return run({"setup", in.string(), "CamA", (work/name).string(), "64,64,64", "1,1,1", "--store", "packs"}); };
     check(waitChild(forkFresh([&]{ return setup("forkomp_tiles"); }), 60) == 0, "a plan for the worker");
+    // setup, every worker and the merge; then the same steps as tasks of a plan. 0, or the step that failed
+    auto steps = [&](const std::string& name){
+        const std::string wd = (work/name).string(), out = (work/(name + ".ims")).string();
+        if(setup(name)) return 1;
+        if(run({"-r", "zarr", "-F", in.string(), "-P", "CamA", "-o", work.string(), "-n", name + "_one", "-v", "1,1,1"})) return 12;
+        piw::ClusterPlan plan;
+        if(!piw::clusterReadPlan(wd, plan).ok() || plan.stages.empty()) return 2;
+        for(size_t r = 0; r < plan.stages.size(); ++r)
+            if(run({"worker", wd, std::to_string(r), "0", std::to_string(plan.stages[r].tasks)})) return 3;
+        if(run({"monitor", wd, out}) || !holds(out, volume(0))) return 4;
+        piw::ClusterPlanOptions o = planOptions(wd + "_plan", in/"CamA_t0.zarr");
+        o.kind = "tiles"; o.store = "packs"; for(uint64_t& n : o.tileSize) n = 64;
+        if(!piw::clusterPlan(o, &plan).ok()) return 5;
+        // no thread can be started (root has no limit): the error says which; then with the caller's number of threads
+        struct rlimit before, none;
+        getrlimit(RLIMIT_NPROC, &before);
+        none = before; none.rlim_cur = 0;
+        setrlimit(RLIMIT_NPROC, &none);
+        const piw::Status alone = piw::clusterTask(o.workdir, plan.stages[0].name, 0);
+        setrlimit(RLIMIT_NPROC, &before);
+        if(!alone.ok() && alone.message.find("made by fork(), and the thread") == std::string::npos) return 9;
+        omp_set_num_threads(3);
+        size_t lines = 0;
+        for(const piw::ClusterStage& s : plan.stages) for(long i = 0; i < s.tasks; ++i){
+            piw::ClusterTaskResult done;
+            if(!piw::clusterTask(o.workdir, s.name, i, piw::ClusterTaskOptions(), &done).ok()) return 6;
+            for(const std::string& l : done.lines){ ++lines; if(l.find(", 3 threads") == std::string::npos) return 10; }
+        }
+        if(!lines) return 11;
+        omp_set_num_threads(4);
+        if(!piw::clusterFinish(o.workdir, "").ok() || !holds(fs::path(o.workdir)/"output.ims", volume(0))) return 7;
+        return omp_get_max_threads() == 4 ? 0 : 8;
+    };
     const char* const before[] = {"a parallel region of its own", "a conversion", "setup", "a worker"};
     for(int k = 0; k < 4; ++k){
         const std::string wd = "forkomp_wd" + std::to_string(k);
@@ -228,13 +271,13 @@ static void forkOmpTests(const fs::path& work){
             if(rc) return 50;
             std::fflush(stdout);
             const pid_t child = fork();
-            if(child == 0) _exit(setup(wd));
+            if(child == 0) _exit(steps(wd));
             const int inner = waitChild(child, 20);
             return inner == -1 ? 99 : inner;
         };
         // in a thread that the child starts: on the thread a fork left, cpp-zarr runs its regions in another thread
         const int code = waitChild(forkFresh([&]{ int rc = 50; std::thread([&]{ rc = parent(); }).join(); return rc; }), 60);
-        check(code == 0 && fs::exists(work/wd/"manifest.json"), std::string("after ") + before[k] + (code == 99 ? ": it hung" : "") + " (" + std::to_string(code) + ")");
+        check(code == 0, std::string("after ") + before[k] + (code == 99 ? ": it hung" : "") + " (" + std::to_string(code) + ")");
     }
 }
 
@@ -288,13 +331,6 @@ static void forkReadTests(const fs::path& work){
     }
 }
 
-static piw::ClusterPlanOptions planOptions(const fs::path& wd, const fs::path& zarrFile){
-    piw::ClusterPlanOptions o;
-    o.workdir = wd.string();
-    o.convert.reader = "zarr"; o.convert.files = {{zarrFile.string()}};
-    o.convert.startTime = "2021-03-04 05:06:07";
-    return o;
-}
 static void twoPlansTests(const fs::path& work){
     std::printf("[tasks of two plans in two threads]\n");
     const std::vector<uint16_t> data[2] = {volume(0), volume(1)};
