@@ -234,20 +234,27 @@ static void forkOmpTests(const fs::path& work){
         piw::ClusterPlanOptions o = planOptions(wd + "_plan", in/"CamA_t0.zarr");
         o.kind = "tiles"; o.store = "packs"; for(uint64_t& n : o.tileSize) n = 64;
         if(!piw::clusterPlan(o, &plan).ok()) return 5;
-        // no thread can be started (root has no limit): the error says which; then with the caller's number of threads
+        // each tile with the caller's number of threads; or, where no thread can be started, an error that says which (root
+        // and macOS start one all the same)
+        size_t lines = 0;
+        auto counted3 = [&](const piw::ClusterTaskResult& done){
+            for(const std::string& l : done.lines){ ++lines; if(l.find(", 3 threads") == std::string::npos) return false; }
+            return true;
+        };
+        omp_set_num_threads(3);
+        piw::ClusterTaskResult first;
         struct rlimit before, none;
         getrlimit(RLIMIT_NPROC, &before);
         none = before; none.rlim_cur = 0;
         setrlimit(RLIMIT_NPROC, &none);
-        const piw::Status alone = piw::clusterTask(o.workdir, plan.stages[0].name, 0);
+        const piw::Status alone = piw::clusterTask(o.workdir, plan.stages[0].name, 0, piw::ClusterTaskOptions(), &first);
         setrlimit(RLIMIT_NPROC, &before);
         if(!alone.ok() && alone.message.find("made by fork(), and the thread") == std::string::npos) return 9;
-        omp_set_num_threads(3);
-        size_t lines = 0;
+        if(!counted3(first)) return 10;
         for(const piw::ClusterStage& s : plan.stages) for(long i = 0; i < s.tasks; ++i){
             piw::ClusterTaskResult done;
             if(!piw::clusterTask(o.workdir, s.name, i, piw::ClusterTaskOptions(), &done).ok()) return 6;
-            for(const std::string& l : done.lines){ ++lines; if(l.find(", 3 threads") == std::string::npos) return 10; }
+            if(!counted3(done)) return 10;
         }
         if(!lines) return 11;
         omp_set_num_threads(4);
