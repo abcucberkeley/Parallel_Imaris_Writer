@@ -298,6 +298,26 @@ up to 1.4.0, by `read_ims`.
     was. The direct engine has the same rule (`src/enginekernels.h`). The cluster steps, whose own averages
     (`boxDown` in `src/imscore.h`, `downChunk` in `src/parallel.cpp`) take uint8 and uint16 only, need none.
 
+### Chunks that the next level can halve
+
+The rule for the chunk sizes can give a chunk of 1 voxel along an axis that the next resolution level halves:
+for thin, long images (one or a few voxels along X or Y), mostly with many time points, such as 94 x 1 x 5754
+uint16 voxels and 49 time points. The next level then takes blocks of half a voxel, and `InitCopyBlocksLeft`
+divided by 0: a conversion by one process ended with SIGFPE on x86-64. The cluster steps, which do not
+use that code, wrote such images with chunks of 1 voxel, and with the right voxels.
+
+- `writer/bpOptimalBlockLayout.cxx`
+  - `GetOptimalBlockSizes` looks at the sizes of upstream's rule, and only if they have such a chunk it takes
+    those of the same rule with at least 2 voxels along every axis up to its last halving. So the layout
+    of every image that one process could convert before is unchanged. The cluster steps give the others
+    the new chunks too, so that every way of converting an image writes the same file; a workdir that
+    1.4.0 planned for one of them cannot be planned again. The rule may then pad to four times the
+    image instead of twice, since a block of 2 x 2 pads an image of one voxel along X or Y to twice its size
+    already; with upstream's limit it often found nothing and took blocks that pad 16 times and more. A
+    minimum at the halved level alone is not enough: where the level above it has chunks as long as the
+    whole budget, no layout would be left.
+    `src/imscore.h` holds the same rule for the direct engine and the cluster steps; the `thin` test compares them.
+
 ### The file format does not depend on the HDF5 library's defaults
 
 - `writer/bpWriterHDF5.cxx`

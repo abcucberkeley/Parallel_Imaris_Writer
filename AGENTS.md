@@ -131,10 +131,11 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
   `ColorRange` of 0 to 0 for 0 to 1 images.
 - 1.2.0 to 1.4.0 wrote wrong voxels for TIFFs not of the first's width and height (`-B`).
 - Files up to 1.4.0 can hold a chunk stored at its raw size: h5py and Imaris misread it, not `read_ims`.
-- Convert again what 1.4.0 or earlier wrote from Linux or a Mac to a full (or over quota) SMB mount: despite exit
-  status 0, data can be missing, and `verify` can miss it.
-- Up to 1.4.0, uint32 values from 4294967168 up became 0 in the reduced levels on x86-64.
-- Up to 1.4.0 `read_ims` gave zeros for chunks that a damaged chunk index had lost.
+- Convert again what 1.4.0 or earlier wrote from Linux or a Mac to a full (or over quota) SMB mount: data can be
+  missing despite exit status 0, unseen by `verify`.
+- Up to 1.4.0, on x86-64: uint32 values from 4294967168 up became 0 in the reduced levels; thin, very long images
+  crashed (SIGFPE).
+- Up to 1.4.0 `read_ims` gave zeros for chunks lost by a damaged chunk index.
 - 3-D only; `uint8`, `uint16`, `uint32`, `float32`; no RGB TIFFs; `-C` splits a TIFF along Z only. The
   single-file cluster steps need a shared POSIX file system and are not on Windows, where paths are written with `/`.
 - Exit status: 0 done; 1 any error (one `ERROR:` line on stderr); 2 a subcommand's usage error (`usage:`,
@@ -176,14 +177,14 @@ libuuid step calls make). Without the two `PIW_` options it builds only the prog
 
 ```sh
 ctest --test-dir build -N  # lists the tests; -R <name> runs one
-ctest --test-dir build -R roundtrip --output-on-failure  # quick: seconds
-ctest --test-dir build --output-on-failure  # the suite: about 4 min on 8 cores
+ctest --test-dir build -R roundtrip --output-on-failure  # seconds
+ctest --test-dir build --output-on-failure  # the suite: 6 to 7 min on 8 cores
 ctest --test-dir build -R runtimeIsolation -V --no-tests=error  # what each binary binds to the readers
 ```
 
 - A pass: all pass; on Windows 8 report "skipped" by design. Before a commit: the suite.
 - Python (Linux, after the build; macOS and Windows flags: the "Python tests" step of `tests.yml`),
-  about 40 s; cases print `skip` unless cpp-zarr, cpp-tiff, scipy, h5py and hdf5plugin are installed:
+  about 40 s; cases print `skip` without cpp-zarr, cpp-tiff, scipy, h5py and hdf5plugin:
 
 ```sh
 python -m pip install numpy pybind11 && printf '{ global: PyInit_*; local: *; };\n' > build/module.map

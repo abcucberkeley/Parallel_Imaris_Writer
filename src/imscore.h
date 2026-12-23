@@ -61,7 +61,7 @@ struct Status {
 // ===================== ported ImarisWriter block layout =====================
 struct Cost { bpSize x,y,z,t; float slice, geom, mem; };
 inline void GetOptimalBlockSize(bpSize aB, bpSize sx,bpSize sy,bpSize sz,bpSize st,
-    bpSize mnx,bpSize mny,bpSize mnz,bpSize mnt, bpSize& bx,bpSize& by,bpSize& bz,bpSize& bt){
+    bpSize mnx,bpSize mny,bpSize mnz,bpSize mnt, bpSize& bx,bpSize& by,bpSize& bz,bpSize& bt, float maxMem=2.f){
     unsigned long long vB=(unsigned long long)powf(2.f,floorf(logf((float)aB)/logf(2.f)));
     unsigned long long ix=sx,iy=sy,iz=sz,it=st,ixyzt=ix*iy*iz*it; std::vector<Cost> cs;
     for(bpSize vx=1;vx<=vB;vx*=2)for(bpSize vy=1;vy*vx<=vB;vy*=2)for(bpSize vz=1;vz*vy*vx<=vB;vz*=2){
@@ -75,14 +75,25 @@ inline void GetOptimalBlockSize(bpSize aB, bpSize sx,bpSize sy,bpSize sz,bpSize 
         }
     }
     if(!cs.empty()){ std::sort(cs.begin(),cs.end(),[](const Cost&a,const Cost&b){ if(a.slice!=b.slice)return a.slice<b.slice; if(a.geom!=b.geom)return a.geom<b.geom; return a.mem<b.mem;});
-        Cost o=cs.front(); if(o.mem>2.f) for(auto&c:cs) if(c.mem<=2.f){o=c;break;} bx=o.x;by=o.y;bz=o.z;bt=o.t;
+        Cost o=cs.front(); if(o.mem>maxMem) for(auto&c:cs) if(c.mem<=maxMem){o=c;break;} bx=o.x;by=o.y;bz=o.z;bt=o.t;
     } else { bpSize l=0; while(((bpSize)1<<l)<aB)++l; bpSize lz=l/3,ly=(l-lz)/2,lx=l-lz-ly; bz=1<<lz;by=1<<ly;bx=1<<lx;bt=1; }
 }
-inline std::vector<Vec3> GetOptimalBlockSizes(bpSize aB, const std::vector<Vec3>& s, bpSize st){
+// keepHalvable: at least 2 voxels along an axis, up to the last level that the next one halves along it. Such chunks pad
+// an image of one voxel along another axis to twice its size, since X and Y are the same; so twice the padding may be.
+inline std::vector<Vec3> GetBlockSizes(bpSize aB, const std::vector<Vec3>& s, bpSize st, bool keepHalvable){
     std::vector<Vec3> o; for(size_t i=0;i<s.size();++i){ bpSize mnx=1,mny=1,mnz=1,mnt=1;
         if(i>0){ bool rx=(s[i-1][0]/2)==s[i][0],ry=(s[i-1][1]/2)==s[i][1],rz=(s[i-1][2]/2)==s[i][2];
             mnx=rx?o[i-1][0]/2:o[i-1][0]; mny=ry?o[i-1][1]/2:o[i-1][1]; mnz=rz?o[i-1][2]/2:o[i-1][2]; }
-        bpSize bx,by,bz,bt; GetOptimalBlockSize(aB,s[i][0],s[i][1],s[i][2],st,mnx,mny,mnz,mnt,bx,by,bz,bt); o.push_back({bx,by,bz}); }
+        if(keepHalvable){ const Vec3& l=s.back(); mnx=std::max<bpSize>(mnx,s[i][0]!=l[0]?2:1); mny=std::max<bpSize>(mny,s[i][1]!=l[1]?2:1); mnz=std::max<bpSize>(mnz,s[i][2]!=l[2]?2:1); }
+        bpSize bx,by,bz,bt; GetOptimalBlockSize(aB,s[i][0],s[i][1],s[i][2],st,mnx,mny,mnz,mnt,bx,by,bz,bt,keepHalvable?4.f:2.f); o.push_back({bx,by,bz}); }
+    return o;
+}
+// A chunk of 1 voxel along an axis that the next level halves has no place there (half a voxel). A thin, long image
+// (one voxel along X or Y, say), mostly one with many time points, can get such chunks; only then it gets other ones (as in
+// ImarisWriter's changed bpOptimalBlockLayout.cxx), so that every other image keeps ImarisWriter's layout.
+inline std::vector<Vec3> GetOptimalBlockSizes(bpSize aB, const std::vector<Vec3>& s, bpSize st){
+    std::vector<Vec3> o=GetBlockSizes(aB,s,st,false);
+    for(size_t i=0;i+1<s.size();++i) for(int a=0;a<3;++a) if(o[i][a]==1&&s[i+1][a]!=s[i][a]) return GetBlockSizes(aB,s,st,true);
     return o;
 }
 inline std::vector<Vec3> GetOptimalImagePyramid(bpSize aMax, Vec3 img, bool rZ){

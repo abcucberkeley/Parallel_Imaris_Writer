@@ -46,7 +46,8 @@ Sections:
               the complete temporary file of write_ims and convert_to_ims and names it in the OSError;
               on Windows the rename waits for a target held 0.3 s, and fails after about 2 s (the
               temporary file kept and named) for one held 3 s
-  h5py        with h5py and hdf5plugin installed: every level read through h5py equals read_ims;
+  h5py        with h5py and hdf5plugin installed: every level read through h5py equals read_ims,
+              also of thin, long images;
               ims_info of a file whose linked part is missing (an error), read_ims of big-endian data,
               a file with a damaged chunk index raises, chunks never written read as zeros
   importorder with scipy, cpp-zarr and cpp-tiff installed: this package imported and used after
@@ -1557,19 +1558,22 @@ def test_h5py(tmp):
     if h5py is None:
         skip('h5py: h5py and hdf5plugin are not installed')
         return
-    a = np.stack([smooth((70, 300, 260), seed=c) for c in range(2)])
     f = os.path.join(tmp, 'h.ims')
-    piw.write_ims(f, a)
-    info = piw.ims_info(f)
-    ok = True
-    with h5py.File(f, 'r') as h:
-        for d in info['datasets']:
-            z, y, x = d['shape']
-            data = h[f'DataSet/ResolutionLevel {d["resolution_level"]}/TimePoint {d["timepoint"]}/'
-                     f'Channel {d["channel"]}/Data'][:z, :x, :y]          # (Imaris Z, Y, X) = (z, x, y)
-            ok &= np.array_equal(np.transpose(data, (0, 2, 1)),
-                                 piw.read_ims(f, d['resolution_level'], d['timepoint'], d['channel']))
-    check(ok, f'h5py: all {len(info["datasets"])} datasets equal read_ims')
+    # (t, c, z, y, x); the last two are thin and long, for which 1.4.0 ended the process (tests/thintest.cpp)
+    for a in (np.stack([smooth((70, 300, 260), seed=c) for c in range(2)])[np.newaxis],
+              sample((49, 1, 5754, 94, 1), np.uint16), sample((1, 1, 160622, 1, 30), np.float32)):
+        piw.write_ims(f, a)
+        info = piw.ims_info(f)
+        ok = True
+        with h5py.File(f, 'r') as h:
+            for d in info['datasets']:
+                z, y, x = d['shape']
+                data = h[f'DataSet/ResolutionLevel {d["resolution_level"]}/TimePoint {d["timepoint"]}/'
+                         f'Channel {d["channel"]}/Data'][:z, :x, :y]          # (Imaris Z, Y, X) = (z, x, y)
+                back = piw.read_ims(f, d['resolution_level'], d['timepoint'], d['channel'])
+                ok &= np.array_equal(np.transpose(data, (0, 2, 1)), back)
+                ok &= d['resolution_level'] > 0 or np.array_equal(back, a[d['timepoint'], d['channel']])
+        check(ok and info['resolution_levels'] > 1, f'h5py: {a.dtype} {a.shape}: all {len(info["datasets"])} datasets equal read_ims, level 0 the array')
 
     # a part that is missing is an error, not a time point or channel less
     a = sample((5, 20, 30), np.uint16)

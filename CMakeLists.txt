@@ -843,6 +843,13 @@ if(PIW_BUILD_TESTS)
     target_include_directories(engineFloatTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
     set_tests_properties(engineFloat PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
+    # Thin, long images, whose chunks had 1 voxel along an axis that the next level halves (a crash up to 1.4.0): every
+    # sample type, with ImarisWriter, the direct engine and the cluster steps (not on Windows).
+    piw_add_test(thin tests/thintest.cpp LIBS ${PIW_LINK_LIBRARIES})
+    target_sources(thinTest PRIVATE $<TARGET_OBJECTS:piw_core>)
+    target_include_directories(thinTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
+    set_tests_properties(thin PROPERTIES TIMEOUT 600)
+
     # No chunk is stored with exactly its raw size, which HDF5's LZ4 filter reads as not compressed: the
     # engine, ImarisWriter and a tile plan's tasks (not on Windows); and readIms of files that have one.
     piw_add_test(chunkSize tests/chunksizetest.cpp LIBS ${PIW_LINK_LIBRARIES})
