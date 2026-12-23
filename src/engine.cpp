@@ -30,6 +30,7 @@ bool OwnFile::ours(int&) const noexcept { return false; }
 #else
 
 #include "blockcopy.h"
+#include "enginechains.h"
 #include "enginekernels.h"
 #include "imscore.h"
 #include "imsthumb.h"
@@ -390,20 +391,6 @@ private:
 };
 
 // ---------------- the layout ----------------
-
-typedef std::array<uint64_t, 3> Xyz;
-
-struct Level {
-    Xyz size, block, grid;     // voxels, voxels per chunk, chunks
-    int stride[3];             // 1 or 2: the box averaged into a voxel of the next level
-    uint64_t chunks, voxels;   // in the level; per chunk (padding included)
-    uint64_t first;            // the level's first chunk in a volume's chunk list
-    Xyz chunkAt(uint64_t i) const { Xyz c = {{i % grid[0], (i/grid[0]) % grid[1], i/(grid[0]*grid[1])}}; return c; }
-    uint64_t indexOf(const Xyz& c) const { return c[0] + grid[0]*(c[1] + grid[1]*c[2]); }
-    // Chunk c's voxels along axis a: [begin, end), the end inside the image.
-    uint64_t begin(const Xyz& c, int a) const { return c[a]*block[a]; }
-    uint64_t end(const Xyz& c, int a) const { return std::min((c[a] + 1)*block[a], size[a]); }
-};
 
 // ImarisWriter's pyramid and chunks for the image (imscore.h).
 std::vector<Level> layout(const EngineImage& image){
