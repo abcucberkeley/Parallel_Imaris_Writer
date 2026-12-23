@@ -62,7 +62,8 @@ namespace fs = std::filesystem;
 namespace {
 // HOOK_STALE=<path>=<other>: after the pause an open of path opens other, as where a network file system has the old name
 // of a renamed file in its cache.
-struct Hook { std::string stale, instead; std::atomic<bool> old{false}; bool on = false; std::string call, part, action, dir; int nth = 0; std::atomic<int> seen{0}; };
+// HOOK_OLDER=<path>=<other>: likewise a stat of path gives other's numbers.
+struct Hook { std::string stale, instead, path, older; std::atomic<bool> old{false}; bool on = false; std::string call, part, action, dir; int nth = 0; std::atomic<int> seen{0}; };
 Hook& hook(){ static Hook h; return h; }
 template<class F> F next(const char* name){ return (F)dlsym(RTLD_NEXT, name); }
 void pauseHere(const std::string& dir){
@@ -100,7 +101,17 @@ int reachedFd(const char* call, int fd){
 template<class R> R after(int what, R r){ const int e = errno; if(what == KillAfter) kill(getpid(), SIGKILL); if(what == PauseAfter) pauseHere(hook().dir); errno = e; return r; }
 }
 static const char* asCached(const char* p){ const Hook& h = hook(); return h.old && !h.stale.empty() && h.stale == p ? h.instead.c_str() : p; }
+static const char* olderOf(const char* p){ const Hook& h = hook(); return h.old && !h.path.empty() && p && h.path == p ? h.older.c_str() : p; }
 extern "C" {
+// (glibc before 2.33 has __xstat behind stat; the 64-bit names have the same struct on 64-bit machines)
+int hookStat(const char* p, struct stat* st) __asm__("stat");
+int hookStat(const char* p, struct stat* st){ return fstatat(AT_FDCWD, olderOf(p), st, 0); }
+int hookXstat(int v, const char* p, struct stat* st) __asm__("__xstat");
+int hookXstat(int v, const char* p, struct stat* st){ static const auto f = next<int (*)(int, const char*, struct stat*)>("__xstat"); return f(v, olderOf(p), st); }
+int hookStat64(const char* p, struct stat* st) __asm__("stat64");
+int hookStat64(const char* p, struct stat* st){ return hookStat(p, st); }
+int hookXstat64(int v, const char* p, struct stat* st) __asm__("__xstat64");
+int hookXstat64(int v, const char* p, struct stat* st){ return hookXstat(v, p, st); }
 int hookOpen(const char* p, int flags, ...) __asm__("open");
 int hookOpen(const char* p, int flags, ...){ va_list a; va_start(a, flags); const mode_t m = (flags & O_CREAT) ? va_arg(a, mode_t) : 0; va_end(a);
     static const auto f = next<int (*)(const char*, int, ...)>("open"); const int w = reached("open", p); return after(w, openAs(f, asCached(p), flags, m)); }
@@ -140,6 +151,7 @@ static void readHook(){
     if(v.size() != 4) _exit(98);
     h.call = v[0]; h.part = v[1]; h.nth = std::atoi(v[2].c_str()); h.action = v[3];
     if(const char* old = getenv("HOOK_STALE")){ const std::string o = old; const size_t e = o.find('='); h.stale = o.substr(0, e); h.instead = o.substr(e + 1); }
+    if(const char* old = getenv("HOOK_OLDER")){ const std::string o = old; const size_t e = o.find('='); h.path = o.substr(0, e); h.older = o.substr(e + 1); }
     const char* d = getenv("HOOK_DIR"); h.dir = d ? d : "."; h.on = true;
 }
 #else
@@ -223,7 +235,7 @@ static std::vector<Task> tasksOf(const fs::path& wd){
 }
 static Args taskArgs(const fs::path& wd, const Task& t){ return {"task", wd.string(), t.stage, std::to_string(t.index), "--threads", "2"}; }
 // (the output is named: a copied workdir's plan names the original's)
-static Args finishArgs(const fs::path& wd, bool verify = false){ Args a = {"finish", wd.string(), (wd / "output.ims").string(), "--threads", "2"}; if(verify) a.push_back("--verify"); return a; }
+static Args finishArgs(const fs::path& wd, bool verify = false, const fs::path& out = fs::path()){ Args a = {"finish", wd.string(), (out.empty() ? wd / "output.ims" : out).string(), "--threads", "2"}; if(verify) a.push_back("--verify"); return a; }
 static void changeManifest(const fs::path& wd, const std::function<void(nlohmann::ordered_json&)>& f){
     std::string b; readBytes(wd / "manifest.json", b); nlohmann::ordered_json j = nlohmann::ordered_json::parse(b); f(j); writeBytes(wd / "manifest.json", j.dump(1) + "\n"); }
 static void dropStamps(const fs::path& wd){ changeManifest(wd, [](nlohmann::ordered_json& j){ j.erase("inputStamps"); }); }
@@ -290,18 +302,20 @@ static bool replacedCase(const Kind& k, const std::string& where, bool& asItWas)
 }
 // A finish that has opened the partial file and has not locked it yet when another one runs to its end, and that goes on
 // finding the renamed file under its old name: it must not write to the finished file. how: "cached": only its opens find
-// the name; "record gone": the same without the record of the first; "name there": everything finds it.
+// the name; "older output": everything finds it, and a stat of the output, in another folder, gives the file it replaced;
+// "record gone": the same without the record of the first; "name there": everything finds it.
 static void staleCase(const Kind& k, const std::string& how){
-    const fs::path wd = gWork / "wd", out = wd / "output.ims", partial = wd / "output.ims.partial"; copyTree(k.done, wd); reset(); std::string before, after;
-    if(how != "name there") setenv("HOOK_STALE", (partial.string() + "=" + out.string()).c_str(), 1);
-    Step a, b; a.start(finishArgs(wd), "flock:output.ims.partial:1:pause"); unsetenv("HOOK_STALE");
+    const bool older = how == "older output"; const fs::path wd = gWork / "wd", other = gWork / "other", out = (older ? other : wd) / "output.ims", partial = wd / "output.ims.partial"; copyTree(k.done, wd); reset(); std::string before, after; fs::remove_all(other); fs::create_directories(other);
+    if(older){ writeBytes(out, "old"); fs::create_hard_link(out, other / "replaced"); setenv("HOOK_OLDER", (out.string() + "=" + (other / "replaced").string()).c_str(), 1); }
+    else if(how != "name there") setenv("HOOK_STALE", (partial.string() + "=" + out.string()).c_str(), 1);
+    Step a, b; a.start(finishArgs(wd, false, out), "flock:output.ims.partial:1:pause"); unsetenv("HOOK_STALE"); unsetenv("HOOK_OLDER");
     const std::string label = k.name + ", a stale name, " + how + ": the late finish "; check(a.held(), label + "is not held before its lock");
-    b.start(finishArgs(wd)); check(b.end() == 0, label + ", the first one: " + b.out);
+    b.start(finishArgs(wd, false, out)); check(b.end() == 0, label + ", the first one: " + b.out);
     if(how == "record gone") fs::remove(wd / "mono" / "finished");
-    if(how == "name there") fs::create_hard_link(out, partial);
+    if(how == "name there" || older) fs::create_hard_link(out, partial);
     struct stat x, y; readBytes(out, before); stat(out.c_str(), &x); release(); a.end(); readBytes(out, after); stat(out.c_str(), &y);
     check(before == after && x.st_mtim.tv_sec == y.st_mtim.tv_sec && x.st_mtim.tv_nsec == y.st_mtim.tv_nsec, label + "wrote to the finished file: " + std::to_string(a.rc) + ": " + a.out);
-    if(how == "cached") check(a.rc == 0 && has(a.out, "already finished"), label + "returns " + std::to_string(a.rc) + ": " + a.out);
+    if(how == "cached" || older) check(a.rc == 0 && has(a.out, "already finished"), label + "returns " + std::to_string(a.rc) + ": " + a.out);
     if(how == "record gone") check(a.rc == 1 && has(a.out, "another finish"), label + "returns " + std::to_string(a.rc) + ": " + a.out);
 }
 static void races(){
@@ -318,7 +332,7 @@ static void races(){
         }
         check(held >= 4, name + ": the second finish was held at " + std::to_string(held) + " points only");
         int n = 1; if(name != "packs"){ while(n < 30 && recordCase(k, n)) n++; check(n > 3, name + ": held after " + std::to_string(n - 1) + " opens only"); }
-        if(name != "packs") for(const char* how : {"cached", "record gone", "name there"}) staleCase(k, how);
+        if(name != "packs") for(const char* how : {"cached", "record gone", "name there", "older output"}) staleCase(k, how);
         // (the last lock, and the packs' question for lost writes, come after everything but the last look at the name)
         for(const std::string& at : {std::string("open:output.ims.partial:N:pause"), std::string(name == "packs" ? "sync:output.ims.partial:N:pauseafter" : "flock:output.ims.partial:N:pauseafter")}){
             bool asItWas = false; for(n = 1; n < 30; n++){ std::string where = at; where.replace(where.find(":N:"), 3, ":" + std::to_string(n) + ":"); if(!replacedCase(k, where, asItWas)) break; }

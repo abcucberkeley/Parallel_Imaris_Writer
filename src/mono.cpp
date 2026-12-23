@@ -107,6 +107,24 @@ int preadAll(int fd,void* buf,size_t n,uint64_t off){   // 0, or an errno (EIO f
     return 0;
 }
 bool exists(const std::string& p){ struct stat st; return stat(p.c_str(),&st)==0; }
+// A network file system can go on answering from its cache that a file is not there, or still there, for some time after
+// another machine made or renamed it. After a change of its folder the listing comes from the server, and each name
+// in it replaces what was cached of it (NFS 3; the change alone was not enough).
+void lookAgainIn(const std::string& folder) noexcept{
+    try{ const std::string p=folder+"/look."+mono_unique_tag();
+        const int fd=::open(p.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0666); if(fd>=0){ ::close(fd); unlink(p.c_str()); } }catch(...){}   // no memory: only the listing
+    if(DIR* d=opendir(folder.c_str())){ while(readdir(d)){} closedir(d); }
+}
+bool isThere(const std::string& p,struct stat& s){
+    if(stat(p.c_str(),&s)==0) return true;
+    const size_t k=p.find_last_of('/'); lookAgainIn(k==std::string::npos?".":k?p.substr(0,k):"/");
+    return stat(p.c_str(),&s)==0;
+}
+// The file's number, size and times as the server has them: opened, since a network file system answers a stat from its cache.
+bool statNow(const std::string& file,struct stat& s){
+    const int fd=::open(file.c_str(),O_RDONLY|O_CLOEXEC); if(fd<0) return false;
+    const bool ok=fstat(fd,&s)==0; ::close(fd); return ok;
+}
 struct FdGuard { int fd; explicit FdGuard(int f):fd(f){} ~FdGuard(){ if(fd>=0) close(fd); } FdGuard(const FdGuard&)=delete; FdGuard& operator=(const FdGuard&)=delete; };
 // Runs fn(worker) on n threads (the caller's thread is worker 0); fn's exceptions become a message. The workers share
 // their work through a counter, so a thread that cannot start leaves its part to the others, and is no error.
@@ -1162,19 +1180,6 @@ Status verifyFile(const detail::FileSpec& s,MonoFinishResult& res){
     res.verifySeconds=seconds()-tv;
     return Status();
 }
-// A network file system can go on answering from its cache that a file is not there, or still there, for some time after
-// another machine made or renamed it. After a change of its folder the listing comes from the server, and each name
-// in it replaces what was cached of it (NFS 3; the change alone was not enough).
-void lookAgainIn(const std::string& folder) noexcept{
-    try{ const std::string p=folder+"/look."+mono_unique_tag();
-        const int fd=::open(p.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0666); if(fd>=0){ ::close(fd); unlink(p.c_str()); } }catch(...){}   // no memory: only the listing
-    if(DIR* d=opendir(folder.c_str())){ while(readdir(d)){} closedir(d); }
-}
-bool isThere(const std::string& p,struct stat& s){
-    if(stat(p.c_str(),&s)==0) return true;
-    const size_t k=p.find_last_of('/'); lookAgainIn(k==std::string::npos?".":k?p.substr(0,k):"/");
-    return stat(p.c_str(),&s)==0;
-}
 // One finish at a time: the file is held (engine.h's OwnFile: a lock, which another machine sees too where the file system
 // has them) from before the first write to it until after the rename. Where there are no locks, finishFile's checks find a
 // second finish that took the file, unless it comes between the last of them and the rename.
@@ -1184,7 +1189,8 @@ Status holdPartial(detail::OwnFile& own,const std::string& wd,const std::string&
     const Status s=own.adopt(partial,[&wd](int fd){
         lookAgainIn(monoDir(wd)); std::vector<uint8_t> b; struct stat x, y;
         if(!mono_read_file(finishedPath(wd),b,NULL)||fstat(fd,&x)!=0) return false;
-        return isThere(std::string(b.begin(),b.end()),y)&&x.st_dev==y.st_dev&&x.st_ino==y.st_ino; });
+        const std::string made(b.begin(),b.end());   // opened: a stat can give an older file of that name from the cache
+        return isThere(made,y)&&statNow(made,y)&&x.st_dev==y.st_dev&&x.st_ino==y.st_ino; });
     if(s.ok()) return s;
     if(s.code==Code::NotFound) return Status(Code::NotFound,"another finish of "+wd+" has renamed "+partial+" to its output meanwhile");
     return Status(s.code,"another finish of "+wd+" is running, or "+partial+" cannot be written: "+s.message
@@ -1203,11 +1209,6 @@ bool finishedBefore(const std::string& wd,const std::string& asked,MonoFinishRes
         s=Status(Code::InvalidArgument,wrote+", not "+asked+" (rename or copy that file)");
     else{ res.alreadyFinished=true; res.outputFile=made; s=Status(); }
     return true;
-}
-// The file's size and times as the server has them: opened, since a network file system answers a stat from its cache.
-bool statNow(const std::string& file,struct stat& s){
-    const int fd=::open(file.c_str(),O_RDONLY|O_CLOEXEC); if(fd<0) return false;
-    const bool ok=fstat(fd,&s)==0; ::close(fd); return ok;
 }
 std::pair<int64_t,int64_t> changeTime(const struct stat& s){
 #ifdef __APPLE__
