@@ -516,19 +516,6 @@ def _file_grid(files):
     return [_paths(channel, 'files[channel]') for channel in items]
 
 
-def _refuse_repeats(grid):
-    # The same directory entry given twice, however its folder is written: refused, as find_input_files
-    # refuses a folder given twice (it would double a time point or channel). Links with names of their
-    # own are inputs of their own, in files as in folders.
-    seen = {}
-    for f in (f for channel in grid for f in channel):
-        path = f.rstrip('/\\' if os.name == 'nt' else '/')
-        key = os.path.normcase(os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path)))
-        if key in seen:
-            raise ValueError(f'files has {f} twice' + (f' (also as {seen[key]})' if seen[key] != f else ''))
-        seen[key] = f
-
-
 def _v3_name(codec):
     # A Zarr v3 codec's name: {"name": ..., "configuration": {...}}, or just its name
     name = codec.get('name') if isinstance(codec, Mapping) else codec
@@ -670,7 +657,6 @@ def _conversion(folders, channel_patterns, files, reader, voxel_size, block_size
         if folders is not None or channel_patterns is not None:
             raise ValueError('give either files, or folders and channel_patterns, not both')
         grid = _file_grid(files)
-        _refuse_repeats(grid)
     elif folders is None or channel_patterns is None:
         raise ValueError('give the inputs: folders and channel_patterns, or files')
     else:
@@ -700,7 +686,7 @@ def convert_to_ims(file_name, folders=None, channel_patterns=None, files=None, r
 
     The inputs: folders and channel_patterns (the command line's -F and -P: find_input_files picks
     and orders the files), or files: a path, a list of paths (the time points of one channel), or
-    files[channel][timepoint] (no file twice). reader: 'tiff' or 'zarr'; by default from the file names. Every
+    files[channel][timepoint]. reader: 'tiff' or 'zarr'; by default from the file names. Every
     input must have the first one's size (unless input_bbox lies inside all of them) and sample
     type (uint8, uint16, uint32 or float32); this is checked before anything is written.
 

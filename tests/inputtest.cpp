@@ -417,12 +417,21 @@ static void folderTests(const std::string& exe, const fs::path& work){
 #ifndef _WIN32
     fs::create_directory_symlink(d, dir/"link");
     twice.push_back({p, (dir/"link").string()});
+#else
+    twice.push_back({p, native(d) + "\\"});
+    check(std::system(("mklink /J \"" + native(dir/"link") + "\" \"" + native(d) + "\" >nul").c_str()) == 0, "a junction made for the test");
+    twice.push_back({p, (dir/"link").string()});
 #endif
+    if(fs::exists(dir/"D")) twice.push_back({p, (dir/"D").string()});   // names without case
     for(const auto& f : twice){
         s = piw::findInputFiles(f, {"CamA"}, "tiff", files);
         check(s.code == piw::Code::InvalidArgument && s.message.find("was found twice") != std::string::npos,
               f[0] + " and " + f[1] + ": refused (" + (s.ok() ? std::to_string(files[0].size()) + " inputs" : s.message) + ")");
     }
+#ifdef _WIN32
+    // now, and the junction only: fs::remove_all of MinGW's library never ends at a junction whose folder is gone
+    check(std::system(("rmdir \"" + native(dir/"link") + "\"").c_str()) == 0 && fs::exists(d/"CamA_t0.tif"), "the junction removed");
+#endif
     const int rc = runExe(exe, "-r tiff -F \"" + native(d) + "," + native(d) + "/\" -P CamA -o \"" + native(dir) + "\" -n twice", dir/"twice.log");
     check(rc == 1 && readText(dir/"twice.log").find("was found twice") != std::string::npos && !fs::exists(dir/"twice.ims"),
           "the program refuses d,d/ (" + readText(dir/"twice.log") + ")");
@@ -553,7 +562,9 @@ static void imsTests(const fs::path& work){
     check(s.ok() && info.levels == 1 && info.timepoints == 3 && info.channels == 2, "the whole file (" + s.message + ")");
     for(const char* object : {"/DataSet/ResolutionLevel 0/TimePoint 2", "/DataSet/ResolutionLevel 0/TimePoint 0/Channel 1"}){
         const fs::path f = dir/"linked.ims", part = dir/"part.ims";
-        for(const fs::path& to : {f, part}) fs::copy_file(o.outputFile, to, fs::copy_options::overwrite_existing);
+        // (a stream copy: with MinGW's library fs::copy_file fails with "File exists" although it may overwrite)
+        for(const fs::path& to : {f, part})
+            std::ofstream(to, std::ios::binary | std::ios::trunc) << std::ifstream(o.outputFile, std::ios::binary).rdbuf();
         const hid_t h = H5Fopen(f.string().c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
         const bool made = H5Ldelete(h, object, H5P_DEFAULT) >= 0 && H5Lcreate_external("part.ims", object, h, object, H5P_DEFAULT, H5P_DEFAULT) >= 0;
         H5Fclose(h);
