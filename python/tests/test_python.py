@@ -11,7 +11,7 @@ Sections:
               order) and TIFF inputs written here: the file of write_ims of the same array, also with
               process_block_size, block_size, input_bbox (the array's crop), order='F', input_axes and
               x_on_imaris_x (read back with it too); TIFFs of different sizes with an input_bbox, one task
-              at a time too; two channels and three time points by patterns in
+              at a time too; '._' names, a folder or file given twice; two channels and three time points by patterns in
               name order, as the folder, '/' and the name (on Windows with '/' only; elsewhere a '\\'
               in a folder's name kept); the command line with the same options; compressed inputs from cpp-zarr and
               cpp-tiff when installed, and cpp-zarr's Zarr v3 in F and C order, with and without shards
@@ -544,6 +544,26 @@ def test_convert(tmp):
     check(same_file(ref, convert('r', folders=both, channel_patterns='CamA', reader='tiff', voxel_size=voxel)),
           "convert_to_ims(reader='tiff') of a folder with both")
 
+    # '._' names (macOS's side files) are no inputs; a folder or a file given twice is refused
+    for name in ('._CamA_t0000.zarr', '._CamA_t0001.tif'):
+        with open(os.path.join(both, name), 'wb') as f:
+            f.write(b'side file')
+    check(piw.find_input_files(both, 'CamA', reader='zarr') == [[slashed(os.path.join(both, 'CamA_t0000.zarr'))]] and
+          piw.find_input_files(both, 'CamA', reader='tiff') == [[slashed(os.path.join(both, 'CamA_t0001.tif'))]],
+          "find_input_files skips names that begin with '._'")
+    t1 = os.path.join(both, 'CamA_t0001.tif')
+    other = [os.path.join(both, '.', 'CamA_t0001.tif'), os.path.join(both, '..', 'both', 'CamA_t0001.tif')]
+    folder = [both + '/', os.path.join(both, '.')]
+    if POSIX:
+        os.symlink(both, os.path.join(tmp, 'link'))
+        folder.append(os.path.join(tmp, 'link'))
+        other.append(os.path.join(tmp, 'link', 'CamA_t0001.tif'))
+    for f in [both] + folder:
+        raises(ValueError, lambda: piw.find_input_files([both, f], 'CamA', reader='tiff'), f'a folder given twice ({f})')
+    for f in [t1] + other:
+        raises(ValueError, lambda: convert('twice', files=[t1, f]), f'a file given twice ({f})')
+    raises(ValueError, lambda: convert('twice', files=[[t1], [t1]]), 'a file given for two channels')
+
     # TIFFs of different sizes with an input_bbox: the crop of each (box (z, y, x))
     for dtype, shapes in ((np.uint16, ((12, 40, 50), (12, 48, 50))), (np.uint8, ((12, 40, 50), (12, 40, 58))),
                           (np.float32, ((12, 47, 50), (14, 40, 55))), (np.uint32, ((12, 40, 57), (11, 44, 50)))):
@@ -714,7 +734,8 @@ def test_convert(tmp):
     raises(ValueError, lambda: piw.convert_to_ims(os.path.join(err, 'e.h5'), files=tf), 'a file name without .ims')
     raises(TypeError, lambda: piw.convert_to_ims(e, folders=dirs['zarr'], channel_patterns=[1]), 'a pattern that is 1')
     raises(ValueError, lambda: piw.convert_to_ims(e, files=tf, num_threads=0), 'num_threads=0')
-    raises(ValueError, lambda: piw.convert_to_ims(e, files=[[tf], [tf, tf]]),
+    raises(ValueError, lambda: piw.convert_to_ims(e, files=[[tf], [os.path.join(both, 'CamA_t0001.tif'),
+                                                                  os.path.join(tmp, 'none.tif')]]),
            'channels with different numbers of files')
     check(not leftovers(err), f'no file left behind by the refused conversions ({leftovers(err)})')
 
@@ -826,13 +847,17 @@ def test_dataset(tmp):
     check(r[0] is not None and all(np.array_equal(piw.read_ims(r[0], timepoint=t, channel=c),
                                                   vols[c, t][1:12, 2:35, 3:30]) for c in range(2) for t in range(3)),
           'a box inside all of them converts: the crops')
-    # The same with TIFFs (each its own rows and columns)
+    # The same with TIFFs (each its own rows and columns), and side files of macOS ('._' names, first by name)
     sizes = {(c, t): sample((13 + t, 40 + 3 * c, 33 + 5 * t), np.uint16, seed=60 + 3 * c + t) for c, t in vols}
     todd = dataset(os.path.join(tmp, 'todd'), zarr=False, sizes=lambda c, t: sizes[c, t])
-    r = piw.convert_dataset(todd, channel_patterns=('CamA', 'CamB'), input_bbox=box)
-    check(r == [slashed(os.path.join(todd, 'imaris', stem + '.ims'))] and
-          all(np.array_equal(piw.read_ims(r[0], timepoint=t, channel=c), sizes[c, t][1:12, 2:35, 3:30])
-              for c in range(2) for t in range(3)), 'TIFFs of different sizes and a box: the crops')
+    for what in ('', ", and a '._' file"):
+        if what:
+            with open(os.path.join(todd, '._' + stem + '.tif'), 'wb') as f:
+                f.write(b'side file')
+        r = piw.convert_dataset(todd, channel_patterns=('CamA', 'CamB'), input_bbox=box, overwrite=True)
+        check(r == [slashed(os.path.join(todd, 'imaris', stem + '.ims'))] and
+              all(np.array_equal(piw.read_ims(r[0], timepoint=t, channel=c), sizes[c, t][1:12, 2:35, 3:30])
+                  for c in range(2) for t in range(3)), f'TIFFs of different sizes and a box{what}: the crops')
     raises(FileNotFoundError, lambda: piw.convert_dataset(os.path.join(tmp, 'none'), zarr_file=True),
            'a dataset folder that does not exist')
 
@@ -1730,7 +1755,7 @@ def test_cluster(tmp):
     check(p['store'] == 'packs' and same_file(ref, outp), "the packs store's file, the tasks run here: the CRCs and "
                                                           "attributes of convert_to_ims")
 
-    # TIFFs of different sizes with an input_bbox, one task each
+    # TIFFs of different sizes with an input_bbox, one task each; a file given twice
     d = os.path.join(tmp, 'sizes')
     os.makedirs(d)
     sizes = [sample((12, 40, 50), np.uint16, seed=1), sample((13, 48, 45), np.uint16, seed=2)]
@@ -1745,6 +1770,7 @@ def test_cluster(tmp):
           'a plan of TIFFs of different sizes with an input_bbox: the crops')
 
     # ---- errors
+    raises(ValueError, lambda: piw.cluster_plan(os.path.join(tmp, 'wd_err'), files=[names[0], names[0]]), 'a file given twice')
     raises(FileNotFoundError, lambda: piw.cluster_status(os.path.join(tmp, 'none')), 'cluster_status of no plan')
     raises(FileNotFoundError, lambda: piw.cluster_task(os.path.join(tmp, 'none'), 'convert', 0),
            'cluster_task of no plan')

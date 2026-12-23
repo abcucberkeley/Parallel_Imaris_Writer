@@ -128,11 +128,12 @@ struct WriteOptions {
 
 // The command line's input selection: in every folder, the entries the reader takes (tiff: .tif
 // and .tiff in any case; zarr: .zarr; an empty reader: both, but not both for one pattern) whose
-// name contains the pattern; one channel per pattern, each sorted by full path (strcmp, '\' as
-// '/'). Each path is the folder, '/' and the name; on Windows the folder's '\' are written as '/'
+// name contains the pattern and does not begin with "._" (macOS's side files on shares); one channel
+// per pattern, each sorted by full path (strcmp, '\' as '/'). Each path is the folder, '/' and the name; on Windows the folder's '\' are written as '/'
 // (a folder that starts with \\?\ or \\.\ is kept as it is and joined with '\'). Errors: a
-// folder that cannot be opened (NotFound when it does not exist), a pattern without a match
-// (NotFound), an entry that matches two patterns, an entry found twice, and channels with
+// folder that cannot be opened (NotFound when it does not exist) or read to its end (ReadFailed), a
+// pattern without a match (NotFound), an entry that matches two patterns, a folder given twice (under
+// two spellings or through a link too), and channels with
 // different numbers of files (InvalidArgument).
 PIW_API Status findInputFiles(const std::vector<std::string>& folders, const std::vector<std::string>& patterns,
                               const std::string& reader, std::vector<std::vector<std::string> >& files) noexcept;

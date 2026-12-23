@@ -1,5 +1,5 @@
 // Inputs that are not all alike, that change during a run, or that cannot be read whole: the right voxels or an error.
-//   usage: inputTest <path-to-parallelimariswriter> [workdir [box|swap|tiles [number of a box case]]]
+//   usage: inputTest <path-to-parallelimariswriter> [workdir [box|swap|tiles|folders [number of a box case]]]
 //   1. a bounding box over inputs of different sizes (channels or time points with more or fewer rows, columns and
 //      pages): uint8, uint16, uint32 and float32, striped and tiled TIFFs, LZW, zstd and zlib, an ImageJ stack in one
 //      directory beside multi-directory files, and Zarrs; whole and with -C; through piw::convert (the direct engine
@@ -7,8 +7,11 @@
 //      Through 1.4.0 the first input's rows and columns were taken for every TIFF's.
 //   2. an input replaced by one of another size or type between the check and its read: an error, no output.
 //   3. tile plans: Zarrs of different sizes under a box, setup's refusal of them, a Zarr replaced after the plan.
+//   4. folders: a listing that fails part-way (a readdir of this program's, not on Windows), a folder given twice under
+//      two spellings or through a link, and names that begin with "._" (macOS's side files), which are no inputs.
 // Portable; the cluster steps of a time series are not run on Windows, where they are not supported.
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +22,8 @@
 #include <string>
 #include <vector>
 #ifndef _WIN32
+#include <dirent.h>
+#include <dlfcn.h>
 #include <sys/wait.h>
 #endif
 #include <zlib.h>
@@ -31,6 +36,18 @@
 #include "parallelwritezarr.h"
 
 namespace fs = std::filesystem;
+
+#ifndef _WIN32
+// This program's readdir, in place of the C library's, which it calls (on Linux both this file and src/ are compiled
+// with HDF5's _FILE_OFFSET_BITS=64, which names it readdir64; a 64-bit system's two are the same). It fails with EIO
+// after gReaddirLeft more entries (< 0: never).
+static int gReaddirLeft = -1;
+extern "C" __attribute__((visibility("default"))) struct dirent* readdir(DIR* aDir){
+    if(gReaddirLeft == 0){ errno = EIO; return NULL; }
+    if(gReaddirLeft > 0) --gReaddirLeft;
+    return ((struct dirent* (*)(DIR*))dlsym(RTLD_NEXT, "readdir"))(aDir);
+}
+#endif
 
 static int gFailures = 0;
 static void check(bool ok, const std::string& what){
@@ -380,6 +397,80 @@ static void tileTests(const std::string& exe, const fs::path& work){
     check(!s.ok() && failed >= 0 && s.message.find("CamA_t1") != std::string::npos, "its task fails and names the file (" + s.message + ")");
 }
 
+static void folderTests(const std::string& exe, const fs::path& work){
+    const fs::path dir = work/"folders", d = dir/"d";
+    fs::remove_all(dir);
+    fs::create_directories(d);
+    const Image v = image("uint16", 40, 50, 12, 1);
+    for(int t = 0; t < 6; ++t) writeInput(d/("CamA_t" + std::to_string(t)), v, "none");
+    for(int t = 0; t < 6; ++t) writeInput(d/("CamA_t" + std::to_string(t)), v, "zarr");
+    const std::string p = d.string();
+    std::vector<std::vector<std::string> > files;
+    piw::Status s = piw::findInputFiles({p}, {"CamA"}, "tiff", files);
+    check(s.ok() && files.size() == 1 && files[0].size() == 6, "six inputs (" + s.message + ")");
+
+    std::printf("[a folder given twice]\n");
+    std::vector<std::vector<std::string> > twice = {{p, p}, {p, p + "/"}, {p + "/.", p}, {p, (d/".."/"d").string()}};
+#ifndef _WIN32
+    fs::create_directory_symlink(d, dir/"link");
+    twice.push_back({p, (dir/"link").string()});
+#endif
+    for(const auto& f : twice){
+        s = piw::findInputFiles(f, {"CamA"}, "tiff", files);
+        check(s.code == piw::Code::InvalidArgument && s.message.find("was found twice") != std::string::npos,
+              f[0] + " and " + f[1] + ": refused (" + (s.ok() ? std::to_string(files[0].size()) + " inputs" : s.message) + ")");
+    }
+    const int rc = runExe(exe, "-r tiff -F \"" + native(d) + "," + native(d) + "/\" -P CamA -o \"" + native(dir) + "\" -n twice", dir/"twice.log");
+    check(rc == 1 && readText(dir/"twice.log").find("was found twice") != std::string::npos && !fs::exists(dir/"twice.ims"),
+          "the program refuses d,d/ (" + readText(dir/"twice.log") + ")");
+    fs::create_directories(dir/"e");
+    writeInput(dir/"e"/"CamA_t6", v, "none");
+    s = piw::findInputFiles({p, (dir/"e").string()}, {"CamA"}, "tiff", files);
+    check(s.ok() && files[0].size() == 7, "two folders: the inputs of both (" + s.message + ")");
+
+#ifndef _WIN32
+    std::printf("[a listing that fails part-way]\n");
+    for(const char* reader : {"tiff", "zarr", ""}) for(int n : {0, 1, 8, 13}){
+        gReaddirLeft = n;
+        s = piw::findInputFiles({p}, {"CamA"}, reader, files);
+        gReaddirLeft = -1;
+        check(s.code == piw::Code::ReadFailed && s.message.find(p) != std::string::npos,
+              "after " + std::to_string(n) + " entries: an error that names the folder (" + s.message + ")");
+    }
+    std::vector<std::string> args = {exe, "setup", p, "CamA", (dir/"wd").string(), "64,64,64"};
+    std::vector<char*> argv;
+    for(std::string& a : args) argv.push_back(&a[0]);
+    gReaddirLeft = 13;   // of ".", ".." and 12 inputs: some Zarrs were seen
+    const int code = runParallel((int)argv.size(), argv.data());
+    gReaddirLeft = -1;
+    check(code == 1 && !fs::exists(dir/"wd"/"manifest.json"), "setup: an error, no plan");
+#endif
+
+    std::printf("[names that begin with ._]\n");
+    { std::ofstream(d/"._CamA_t0.tif") << "side file"; }
+    { std::ofstream(d/"._CamA_t0.zarr") << "side file"; }
+    s = piw::findInputFiles({p}, {"CamA"}, "tiff", files);
+    check(s.ok() && files[0].size() == 6 && files[0][0].find("._") == std::string::npos, "TIFF: six inputs (" + s.message + ")");
+    s = piw::findInputFiles({p}, {"CamA"}, "zarr", files);
+    check(s.ok() && files[0].size() == 6 && files[0][0].find("._") == std::string::npos, "Zarr: six inputs (" + s.message + ")");
+    for(const char* reader : {"tiff", "zarr"}){
+        const fs::path log = dir/"side.log";
+        check(runExe(exe, std::string("-r ") + reader + " -F \"" + native(d) + "\" -P CamA -o \"" + native(dir) + "\" -n side", log) == 0,
+              "the program converts the folder (" + readText(log) + ")");
+    }
+    check(runExe(exe, "setup \"" + native(d) + "\" CamA \"" + native(dir/"wd") + "\" 64,64,64 --store packs", dir/"setup.log") == 0,
+          "setup plans the folder (" + readText(dir/"setup.log") + ")");
+    piw::ClusterPlanOptions o;
+    o.workdir = (dir/"wdt").string();
+    o.kind = "tiles"; o.store = "packs";
+    o.folders = {p}; o.patterns = {"CamA"};
+    o.convert.reader = "zarr";
+    for(int i = 0; i < 3; ++i) o.tileSize[i] = 64;
+    piw::ClusterPlan plan;
+    s = piw::clusterPlan(o, &plan);
+    check(s.ok() && plan.timepoints == 6, "the cluster plan: six time points (" + s.message + ")");
+}
+
 int main(int argc, char** argv){
     if(argc < 2){ std::fprintf(stderr, "usage: %s <parallelimariswriter> [workdir]\n", argv[0]); return 2; }
     const std::string exe = argv[1];
@@ -390,6 +481,7 @@ int main(int argc, char** argv){
     if(part.empty() || part == "box") boxTests(exe, work, argc > 4 ? std::atoi(argv[4]) : -1);
     if(part.empty() || part == "swap") swapTests(work);
     if(part.empty() || part == "tiles") tileTests(exe, work);
+    if(part.empty() || part == "folders") folderTests(exe, work);
     if(!gFailures) fs::remove_all(work);
     std::printf(gFailures ? "inputTest FAILED (%d)\n" : "inputTest passed\n", gFailures);
     return gFailures ? 1 : 0;

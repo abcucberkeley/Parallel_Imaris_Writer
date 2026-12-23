@@ -46,7 +46,7 @@ parallelimariswriter task /path/to/workdir convert <index> --threads 8   # each 
 parallelimariswriter finish /path/to/workdir --verify --threads 16       # exit status 3 while a task is missing
 ```
 
-- Inputs: each `-P` pattern is a channel; the files of `-F` (`.tif`/`.tiff`, or `.zarr` folders)
+- Inputs: each `-P` pattern is a channel; the files of `-F` (`.tif`/`.tiff`, or `.zarr` folders; not `._*`)
   whose names contain it are its time points, in name order. Output: `<-o>/<-n>.ims` (default: the first input folder,
   `output`); `timepoints.txt` in the output folder is appended to on every run.
 - `plan` prints one indented line a stage (`  stage convert: 6 tasks: task <workdir> convert <0..5>`); a

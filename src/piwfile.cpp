@@ -1,5 +1,5 @@
-// Windows: the path joins of piwfile.h (double-byte code pages included), and its file moves and removes, waited for
-// while another program's handle is in the way. Linux: its lost writes.
+// Windows: the path joins of piwfile.h (double-byte code pages included), its folder comparison, and its file moves
+// and removes, waited for while another program's handle is in the way. Linux: its lost writes.
 // (Here rather than in the header, so that <windows.h> and its macros stay out of every other source.)
 #include "piwfile.h"
 
@@ -142,6 +142,22 @@ std::string joinPath(const std::string& aFolder, const std::string& aName){
         return aFolder + "\\" + aName;
     }
     return forwardSlashes(aFolder, fileApiCodePage()) + "/" + aName;
+}
+
+bool sameFolder(const std::string& aA, const std::string& aB){
+    auto finalPath = [](const std::string& aPath){   // empty: not known
+        const std::wstring vPath = wide(aPath);
+        const HANDLE vHandle = vPath.empty() ? INVALID_HANDLE_VALUE :
+            CreateFileW(vPath.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if(vHandle == INVALID_HANDLE_VALUE) return std::wstring();
+        std::vector<wchar_t> vText(32768);
+        const DWORD vLength = GetFinalPathNameByHandleW(vHandle, vText.data(), (DWORD)vText.size(), FILE_NAME_NORMALIZED);
+        CloseHandle(vHandle);
+        return vLength && vLength < vText.size() ? std::wstring(vText.data(), vLength) : std::wstring();
+    };
+    const std::wstring vA = finalPath(aA);
+    return !vA.empty() && vA == finalPath(aB);
 }
 
 unsigned long replaceFile(const std::string& aFrom, const std::string& aTo){

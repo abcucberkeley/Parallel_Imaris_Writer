@@ -792,10 +792,13 @@ static int doMonitor(const std::string& wd,const std::string& out,const std::vec
 }
 
 // ===================== setup =====================
-static std::vector<std::string> listZarrs(const std::string& folder,const std::string& pattern){
-    std::vector<std::string> out; DIR* d=opendir(folder.c_str()); if(!d)return out; struct dirent* e;
-    while((e=readdir(d))){ std::string n=e->d_name; if(n.size()>5&&n.substr(n.size()-5)==".zarr"&&n.find(pattern)!=std::string::npos) out.push_back(folder+"/"+n); }
-    closedir(d); std::sort(out.begin(),out.end()); return out;
+// The folder's .zarr entries whose names contain the pattern, sorted ("._" names, macOS's side files, are none); returns
+// the error of a listing that failed part-way (readdir gives NULL then too: only errno tells), else "".
+static std::string listZarrs(const std::string& folder,const std::string& pattern,std::vector<std::string>& out){
+    DIR* d=opendir(folder.c_str()); if(!d)return ""; struct dirent* e;
+    while((errno=0,e=readdir(d))){ std::string n=e->d_name; if(n.size()>5&&n.compare(0,2,"._")!=0&&n.substr(n.size()-5)==".zarr"&&n.find(pattern)!=std::string::npos) out.push_back(folder+"/"+n); }
+    const int err=errno; closedir(d); std::sort(out.begin(),out.end());
+    return err?"cannot read the folder "+folder+": "+strerror(err):"";
 }
 static int doSetup(int argc,char** argv){
     std::string folder=argv[2],patterns=argv[3],wd=argv[4];
@@ -832,7 +835,8 @@ static int doSetup(int argc,char** argv){
     if(pats.empty()){ fprintf(stderr,"no channel patterns given\n"); return 1; }
     Manifest m; m.nC=(int)pats.size(); m.store=store; for(int a=0;a<3;a++) m.cap[a]=cap[a];
     std::vector<std::vector<std::string>> perCh;
-    for(auto&p:pats){ auto zs=listZarrs(folder,p); if(zs.empty()){ fprintf(stderr,"no .zarr matching '%s' in %s\n",p.c_str(),folder.c_str()); return 1; } perCh.push_back(zs); }
+    for(auto&p:pats){ std::vector<std::string> zs; const std::string e=listZarrs(folder,p,zs); if(!e.empty()) return fail(e);
+        if(zs.empty()){ fprintf(stderr,"no .zarr matching '%s' in %s\n",p.c_str(),folder.c_str()); return 1; } perCh.push_back(zs); }
     m.nT=(int)perCh[0].size();
     for(int c=0;c<m.nC;c++) if((int)perCh[c].size()!=m.nT){ fprintf(stderr,"channel '%s' has %zu timepoints, expected %d\n",pats[c].c_str(),perCh[c].size(),m.nT); return 1; }
     m.zarrs.resize((size_t)m.nC*m.nT); for(int c=0;c<m.nC;c++)for(int t=0;t<m.nT;t++) m.zarrs[(size_t)c*m.nT+t]=perCh[c][t];

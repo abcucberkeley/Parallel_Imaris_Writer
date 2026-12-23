@@ -4,6 +4,9 @@
 #define PIW_PIWFILE_H
 
 #include <string>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace piw {
 namespace detail {
@@ -21,7 +24,14 @@ std::string joinPath(const std::string& aFolder, const std::string& aName);
 std::string forwardSlashes(const std::string& aPath, unsigned aCodePage);
 // The code page the A file functions take char paths in (AreFileApisANSI: CP_ACP, else CP_OEMCP).
 unsigned fileApiCodePage();
+// Whether both paths are the same folder, however they are written (d, d/, a link to d): its final path
+// (GetFinalPathNameByHandleW); elsewhere its device and inode. False when one cannot be opened.
+bool sameFolder(const std::string& aA, const std::string& aB);
 #else
+inline bool sameFolder(const std::string& aA, const std::string& aB){
+    struct stat vA, vB;
+    return stat(aA.c_str(), &vA) == 0 && stat(aB.c_str(), &vB) == 0 && vA.st_dev == vB.st_dev && vA.st_ino == vB.st_ino;
+}
 inline std::string joinPath(const std::string& aFolder, const std::string& aName){
     return aFolder + "/" + aName;
 }

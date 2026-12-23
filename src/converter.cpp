@@ -1320,7 +1320,8 @@ bool isZarrName(const char* aName){
     return vDot && !strcmp(vDot, ".zarr");
 }
 
-// One folder's entries that the reader takes, appended to aEntries as (name, path).
+// One folder's entries that the reader takes, appended to aEntries as (name, path); names that begin with "._"
+// (the side files macOS writes on shares) are no inputs.
 Status listFolder(const std::string& aFolder, const std::string& aReader,
                   std::vector<std::pair<std::string, std::string> >& aEntries){
     DIR* dir = opendir(aFolder.c_str());
@@ -1332,15 +1333,18 @@ Status listFolder(const std::string& aFolder, const std::string& aReader,
         return Status(Code::ReadFailed, "Could not open input folder \"" + aFolder + "\": " + strerror(vErrno) + ".");
     }
     struct dirent* dp;
-    while ((dp = readdir(dir)) != NULL)
+    // (readdir gives NULL at the end and on an error, which only errno tells apart)
+    while (errno = 0, (dp = readdir(dir)) != NULL)
     {
-        if(!strcmp(dp->d_name, ".") || !strcmp(dp->d_name, "..")) continue;
+        if(!strcmp(dp->d_name, ".") || !strcmp(dp->d_name, "..") || !strncmp(dp->d_name, "._", 2)) continue;
         const bool vTake = aReader == "tiff" ? isTiffName(dp->d_name) : aReader == "zarr" ? isZarrName(dp->d_name) :
                            isTiffName(dp->d_name) || isZarrName(dp->d_name);
         if(!vTake) continue;
         aEntries.push_back(std::make_pair(std::string(dp->d_name), detail::joinPath(aFolder, dp->d_name)));
     }
+    const int vErrno = errno;
     closedir(dir);
+    if(vErrno) return Status(Code::ReadFailed, "Could not read input folder \"" + aFolder + "\": " + strerror(vErrno) + ".");
     return Status();
 }
 
@@ -1450,6 +1454,12 @@ Status findInputFiles(const std::vector<std::string>& folders, const std::vector
         for(size_t vF = 0; vF < folders.size(); ++vF){
             Status vStatus = listFolder(folders[vF], reader, vEntries);
             if(!vStatus.ok()) return vStatus;
+            for(size_t vG = 0; vG < vF; ++vG){   // under another spelling too, or through a link
+                if(detail::sameFolder(folders[vG], folders[vF])){
+                    return Status(Code::InvalidArgument, "Input folder \"" + folders[vF] + "\" was found twice (it is the same folder as \"" +
+                                  folders[vG] + "\").");
+                }
+            }
         }
         std::vector<std::vector<std::string> > vFiles(patterns.size());
         for(size_t vE = 0; vE < vEntries.size(); ++vE){
