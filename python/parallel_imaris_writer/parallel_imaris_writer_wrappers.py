@@ -387,8 +387,11 @@ def write_ims(file_name, data, voxel_size=None, block_size=None, order='C', num_
 
     voxel_size, block_size: three values in the order's axis order, (dz, dy, dx) by default, or a
     mapping with the keys 'x', 'y' and 'z'. voxel_size defaults to 0.108 for all three.
-    block_size is the size of the pieces handed to the Imaris writer (default 64 each); it does
-    not change the file.
+    block_size is the size of the pieces handed to the Imaris writer; by default 64 each, and for
+    uint8 and uint16 on Windows equal pieces of at most 256 along each axis. It does not
+    change the file, except that for uint32 and float32 the bins of the histograms (HistogramMin,
+    HistogramMax) can move, and with them the display range (ColorRange) and the thumbnail; the
+    voxels stay the same.
     num_threads: the threads this call uses (by default OMP_NUM_THREADS, or every CPU); it
     changes no other thread's setting. The GIL is released while writing.
     progress: progress(fraction, bytes_written), called on the calling thread at most about ten
@@ -693,8 +696,8 @@ def convert_to_ims(file_name, folders=None, channel_patterns=None, files=None, r
     voxel_size, block_size, process_block_size: three values in the order's axis order, (dz, dy,
     dx) by default, or a mapping with the keys 'x', 'y' and 'z'. voxel_size defaults to 0.108 for
     all three. block_size is the size of the pieces handed to the Imaris writer (default the
-    input's chunks; it does not change the file). process_block_size bounds the voxels of a time
-    point held in memory at once (TIFF: along z only; default a whole time point).
+    input's chunks; it changes the file only as write_ims says). process_block_size bounds the
+    voxels of a time point held in memory at once (TIFF: along z only; default a whole time point).
     input_bbox: crop every input to this box, six values in the order's axis order, the starts then
     the ends, 0-based with the end excluded: (z0, y0, x0, z1, y1, x1) by default.
 

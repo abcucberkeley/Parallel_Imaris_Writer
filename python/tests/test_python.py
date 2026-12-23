@@ -1174,7 +1174,9 @@ def test_progress(tmp):
         text = sys.stdout.getvalue()
     finally:
         sys.stdout = captured
-    check('Block Sizes: 64,64,64' in text and 'Voxel Sizes: 2.000000,3.000000,1.000000' in text and
+    # uint16: blocks of 64 for the engine, the whole small image for ImarisWriter
+    blocks = '40,30,5' if sys.platform == 'win32' or os.environ.get('PIW_ENGINE') == 'iw' else '64,64,64'
+    check(f'Block Sizes: {blocks}\n' in text and 'Voxel Sizes: 2.000000,3.000000,1.000000' in text and
           'Current Volume: channel 1, time point 0' in text, f'verbose=True prints the messages ({text!r})')
     # the end of the file, step by step: written under the temporary name, which Python then renames
     tail = re.search(r'Finishing the file\nChecking the written file\nRenaming to (.*)\n$', text)

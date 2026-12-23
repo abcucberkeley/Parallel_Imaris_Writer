@@ -118,7 +118,7 @@ void printUsage(FILE* aOut)
         "  -c N            number of channels: must equal the number of patterns\n"
         "  -t N            number of time points: must equal the number of files per pattern\n"
         "  -b X,Y,Z        size of the blocks handed to the Imaris writer, each >= 1 (default: the\n"
-        "                  input's chunks; does not change the output)\n"
+        "                  input's chunks; changes no voxel)\n"
         "  -B X0,Y0,Z0,X1,Y1,Z1  crop to [X0,X1) x [Y0,Y1) x [Z0,Z1), 0-based\n"
         "  -C X,Y,Z        voxels of a time point held in memory at once, each >= 1 (TIFF: Z only;\n"
         "                  default: a whole time point)\n"

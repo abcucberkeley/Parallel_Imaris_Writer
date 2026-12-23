@@ -55,7 +55,8 @@
 //     memory layouts ((z, y, x) C order, z fastest, gaps) and with other block sizes gives the
 //     same file (CRCs, histograms, attributes, thumbnail); writeVolumes equals convert of Zarrs of
 //     the same data (2 channels x 2 time points); level 1 is the 2x2x2 mean; region reads into
-//     strided outputs; error returns
+//     strided outputs; error returns; without a block size 64 voxels an axis, and up to 256 for uint8 and
+//     uint16 that ImarisWriter writes: the same file as with blocks of 64
 //   - xOnImarisX: the image's x on Imaris X, for Zarr and TIFF, equals writeVolumes of the
 //     transposed data
 //   - bounding boxes on TIFF input (-B, through the API and the executable, whole and with -C)
@@ -1404,6 +1405,41 @@ private:
     bool mHad = false;
 };
 
+// Without a block size: 64 voxels an axis; for uint8 and uint16 that ImarisWriter writes (on Windows, or with
+// PIW_ENGINE=iw) up to 256, without padding. The same file as with blocks of 64.
+template<typename T> static void defaultBlocks(const fs::path& work, const char* engine, const std::string& expected){
+    const Setting setting("PIW_ENGINE", engine);
+    const std::string what = std::string(typeName<T>()) + (*engine ? ", PIW_ENGINE=iw" : "");
+    const Dims d = {300, 70, 10};
+    const int64_t xFast[3] = {1, (int64_t)d.x, (int64_t)(d.x*d.y)};
+    const uint64_t small[3] = {64, 64, 64};
+    const std::vector<T> v = makeTyped<T>(d, 7);
+    const fs::path a = work/"vol_default.ims", b = work/"vol_default64.ims";
+    Recorder ra, rb;
+    check(writeOne<T>(a, d, v.data(), xFast, nullptr, &ra).ok() && countLines(ra.text, "Block Sizes: " + expected) == 1,
+          what + ": blocks of " + expected + " by default");
+    check(writeOne<T>(b, d, v.data(), xFast, small, &rb).ok() && countLines(rb.text, "Block Sizes: 64,64,64") == 1,
+          what + ": a block size that is given is used");
+    checkSameInfo(a, b, what + ": the default and blocks of 64 give the same file");
+}
+
+static void testDefaultBlocks(const fs::path& work){
+    std::printf("[volumes: the default block size]\n");
+    const std::string cube = "64,64,64", large = "160,70,10";
+#ifdef _WIN32
+    const std::string normal = large;
+#else
+    const std::string normal = cube;
+#endif
+    for(const char* engine : {"", "iw"}){
+        const std::string& bytes12 = *engine ? large : normal;
+        defaultBlocks<uint8_t>(work, engine, bytes12);
+        defaultBlocks<uint16_t>(work, engine, bytes12);
+        defaultBlocks<uint32_t>(work, engine, cube);
+        defaultBlocks<float>(work, engine, cube);
+    }
+}
+
 struct Timed {
     std::atomic<int> polls{0};
     int cancelAt = 0;          // 0: never
@@ -1471,6 +1507,12 @@ static void writebackTests(const std::string& exe, const fs::path& work, const f
     const Dims d = {256, 256, 128};
     const std::vector<uint16_t> v = makeTyped<uint16_t>(d, 3);
     const int64_t st[3] = {1, (int64_t)d.x, (int64_t)(d.x*d.y)};
+    auto in64 = [&](const fs::path& out){
+        piw::WriteOptions o = writeOptions(out, piw::DataType::UInt16, d);
+        o.hasBlockSize = true;   // whichever writer: its default can be larger
+        for(uint64_t& b : o.blockSize) b = 64;
+        return o;
+    };
     piw::Volume vol; vol.data = v.data(); vol.stride[0] = st[0]; vol.stride[1] = st[1]; vol.stride[2] = st[2];
     // the call returned: no descriptor of the output, and no helper thread. join() returns when the kernel
     // clears the thread's id, a moment before the thread leaves /proc/self/task: a joined thread is gone
@@ -1491,7 +1533,7 @@ static void writebackTests(const std::string& exe, const fs::path& work, const f
     {
         const fs::path out = work/"wb_written.ims";
         Timed t; t.sleepMs = 40;   // about 1.3 s of feeding: the helper asks for the writeback twice
-        const piw::Status s = piw::writeVolumes(writeOptions(out, piw::DataType::UInt16, d), {vol}, timedCallbacks(t));
+        const piw::Status s = piw::writeVolumes(in64(out), {vol}, timedCallbacks(t));
         const std::string left = released(out);
         check(s.ok() && fs::exists(out) && infoOf(out).datasets.size() > 1, "written: ok, a complete file (" + s.message + ")");
         check(!onLinux || t.sawHelper, "written: the helper thread ran while the file was written");
@@ -1505,7 +1547,7 @@ static void writebackTests(const std::string& exe, const fs::path& work, const f
     for(int rep = 0; rep < 2; ++rep){
         const fs::path out = work/"wb_cancel.ims";
         Timed t; t.sleepMs = 40; t.cancelAt = 20;   // after 0.8 s
-        const piw::Status s = piw::writeVolumes(writeOptions(out, piw::DataType::UInt16, d), {vol}, timedCallbacks(t));
+        const piw::Status s = piw::writeVolumes(in64(out), {vol}, timedCallbacks(t));
         const std::string left = released(out);
         check(s.code == piw::Code::Cancelled && !fs::exists(out) && (!onLinux || t.sawHelper) && left.empty() && t.timingCalls == 0,
               "cancel part-way: Cancelled, the helper (seen running) joined and its descriptor closed, output removed, "
@@ -1538,7 +1580,7 @@ static void writebackTests(const std::string& exe, const fs::path& work, const f
         struct rlimit limit = before;
         limit.rlim_cur = 1 << 20;
         setrlimit(RLIMIT_FSIZE, &limit);
-        const piw::Status s = piw::writeVolumes(writeOptions(out, piw::DataType::UInt16, d), {nv}, timedCallbacks(t));
+        const piw::Status s = piw::writeVolumes(in64(out), {nv}, timedCallbacks(t));
         setrlimit(RLIMIT_FSIZE, &before);
         signal(SIGXFSZ, handler);
         const std::string left = released(out);
@@ -2704,6 +2746,7 @@ int main(int argc, char** argv){
 
     // --- 6. in-memory volumes and read-back; xOnImarisX; TIFF bounding boxes; (z, y, x) Zarrs ---
     testVolumes(work, mdir);
+    testDefaultBlocks(work);
     testAxesAndBoxes(work, tdir, zdir, exe);
     testZyxInput(work, zdir, tdir);
     imageJTests(exe, work);

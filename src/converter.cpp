@@ -1409,9 +1409,23 @@ Status writeValidated(const WriteOptions& aOptions, const std::vector<Volume>& a
     imsmeta::Metadata vMetadata;
     const std::string vMetadataError = imsmeta::resolveMetadataFields(aOptions, aOptions.channels, aOptions.timepoints, NULL, vMetadata);
     if(!vMetadataError.empty()) return Status(Code::InvalidArgument, vMetadataError);
-    const uint64_t vBlock[3] = {aOptions.hasBlockSize ? aOptions.blockSize[0] : 64,
-                                aOptions.hasBlockSize ? aOptions.blockSize[1] : 64,
-                                aOptions.hasBlockSize ? aOptions.blockSize[2] : 64};
+    // Without a block size: 64 voxels an axis. For uint8 and uint16 images that ImarisWriter writes up to 256: it copies
+    // every block, padding too, on the calling thread, which limits it with small or padded ones. So an axis of up to
+    // 256 voxels is one block, and a longer one is cut into equal blocks, a multiple of 32 (others are slower to copy).
+    // Not for uint32 and float32: the blocks move their histograms' bins, and so the display range and the thumbnail.
+    uint64_t vBlock[3] = {64, 64, 64};
+    if(aOptions.hasBlockSize) std::copy(aOptions.blockSize, aOptions.blockSize + 3, vBlock);
+    else if(aOptions.dataType == DataType::UInt8 || aOptions.dataType == DataType::UInt16){
+        detail::EngineImage vImage;
+        vImage.type = aOptions.dataType;
+        std::copy(aOptions.size, aOptions.size + 3, vImage.size);
+        vImage.channels = (int)aOptions.channels;
+        vImage.timepoints = (int)aOptions.timepoints;
+        if(!detail::engineTakes(vImage)) for(int i = 0; i < 3; ++i){
+            const uint64_t vParts = numBlocks(aOptions.size[i], 256);
+            vBlock[i] = vParts == 1 ? aOptions.size[i] : numBlocks(numBlocks(aOptions.size[i], vParts), 32)*32;
+        }
+    }
     say(aCallbacks, "Block Sizes: %llu,%llu,%llu\n",
         (unsigned long long)vBlock[0], (unsigned long long)vBlock[1], (unsigned long long)vBlock[2]);
     say(aCallbacks, "Voxel Sizes: %f,%f,%f\n", aOptions.voxelSize[0], aOptions.voxelSize[1], aOptions.voxelSize[2]);

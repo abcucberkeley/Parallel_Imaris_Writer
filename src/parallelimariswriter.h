@@ -112,7 +112,9 @@ struct WriteOptions {
     uint64_t size[3] = {0, 0, 0};                       // Imaris X, Y, Z of every volume (each below 2^32)
     unsigned channels = 1, timepoints = 1;
     float voxelSize[3] = {0.108f, 0.108f, 0.108f};      // along Imaris X, Y, Z
-    bool hasBlockSize = false; uint64_t blockSize[3] = {64, 64, 64};  // pieces handed to the Imaris writer
+    // Pieces handed to the writer. Without hasBlockSize: 64 voxels an axis; for uint8 and uint16 on Windows
+    // equal blocks of at most 256 voxels an axis.
+    bool hasBlockSize = false; uint64_t blockSize[3] = {64, 64, 64};
     int numThreads = 0;                                 // 0: the calling thread's OpenMP default
     bool verify = true;                                 // as ConvertOptions::verify
 
@@ -159,8 +161,10 @@ PIW_API Status convert(const ConvertOptions& options, const Callbacks& callbacks
 
 // Writes options.outputFile from volumes in memory: volumes[channel*timepoints + timepoint] (the
 // converter's file order), all of options.size. The file equals a conversion of files holding the
-// same data with the same voxel size and metadata (the block size does not change the file). Fails
-// with InvalidArgument before creating the output when an option or volume is unusable. The file is
+// same data with the same voxel size and metadata (the block size does not change the
+// file, except that for uint32 and float32 the bins of the histograms can move, and with them the
+// display range (ColorRange) and the thumbnail; the voxels stay the same). Fails with
+// InvalidArgument before creating the output when an option or volume is unusable. The file is
 // written under a temporary name, checked and renamed as convert does. The volumes are only read.
 PIW_API Status writeVolumes(const WriteOptions& options, const std::vector<Volume>& volumes,
                             const Callbacks& callbacks = Callbacks()) noexcept;
