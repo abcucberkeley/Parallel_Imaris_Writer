@@ -11,6 +11,8 @@
 //   types  : a zarr of another sample type or shape than the manifest's: every tile task fails and names both.
 //   probe  : a duplicate of a finished task that is killed right after its first write leaves the file right; a file
 //            system that takes O_DIRECT at open and refuses the writes; a blob that is missing can be written again.
+//   packs  : finish --verify finds a changed byte of a pack; two runs of one task, one of them killed; a write of the
+//            merge that fails, each in turn: never 0 with a wrong file.
 //
 //   usage: finishTest <parallelimariswriter (not used)> <workdir> [part ...]
 // The program runs itself for each step (piw::runCli), on Linux with a hook in the calls that touch files. Exit 0 = pass,
@@ -358,6 +360,33 @@ static void types(){
     }
 }
 
+// ---------------- packs, and a finished workdir ----------------
+static void packs(){
+    const Kind k = makeKind("packs"); const fs::path wd = gWork / "wd", out = wd / "output.ims"; std::string o, why;
+    copyTree(k.done, wd); int rc = step(finishArgs(wd, true), &o); check(rc == 0 && has(o, "--verify") && same(k.ref, out, &why), "packs: finish --verify: " + o + why);
+    for(const char* cmd : {"finish", "monitor"}){
+        copyTree(k.done, wd); fs::path pack; for(const auto& e : fs::directory_iterator(wd / "chunks")) if(e.path().extension() == ".pack" && (pack.empty() || e.path() < pack)) pack = e.path();
+        std::string b; readBytes(pack, b); b[b.size() / 3] ^= 0x10; writeBytes(pack, b);
+        rc = step({cmd, wd.string(), out.string(), "--verify", "--threads", "2"}, &o); check(rc == 1 && has(o, "--verify: ") && !fs::exists(out), std::string("packs: ") + cmd + " --verify with a changed byte in a pack returns " + std::to_string(rc) + ": " + o);
+    }
+#ifdef __linux__
+    // two runs of one task: the first is held before it renames its pack, the second is killed as it begins to write
+    fs::remove_all(wd); must(planArgs("packs", wd, gIn)); const std::vector<Task> all = tasksOf(wd); reset();
+    Step a, b; a.start(taskArgs(wd, all[0]), "rename:.pack.tmp:1:pause"); check(a.held(), "packs: the first run of a task is held");
+    b.start(taskArgs(wd, all[0]), "fopen:.pack.tmp:1:killafter"); check(b.end() == 128 + SIGKILL, "packs: the second run is killed"); release(); check(a.end() == 0, "packs: the first run of the task: " + a.out);
+    reset(); for(const Task& t : all){ rc = step(taskArgs(wd, t), &o); check(rc == 0, "packs: after two runs of one task, a task: " + o); }
+    rc = step(finishArgs(wd), &o); check(rc == 0 && same(k.ref, out, &why), "packs: two runs of one task: finish returns " + std::to_string(rc) + ": " + o + why);
+    int left = 0; for(const auto& e : fs::directory_iterator(wd / "chunks")) if(has(e.path().filename().string(), ".tmp")) left++;
+    check(left == 0, "packs: finish leaves " + std::to_string(left) + " temporary files");
+    // each write of the merge fails once
+    int failed = 0;
+    for(int n = 1; n <= 400; n++){ copyTree(k.done, wd); const bool sparse = n > 40 && n % 16; if(sparse) continue;
+        rc = step(finishArgs(wd), &o, "pwrite:output.ims:" + std::to_string(n) + ":eio"); if(rc) failed++;
+        check(rc ? !fs::exists(out) : same(k.ref, out, &why), "packs: write " + std::to_string(n) + " of the merge failed: exit status " + std::to_string(rc) + ", the file: " + why);
+        if(rc == 0 && n > 40) break; }
+    check(failed >= 10, "packs: only " + std::to_string(failed) + " failed writes");
+#endif
+}
 
 int main(int argc, char** argv){
     if(argc > 1 && !std::strcmp(argv[1], "--step")){
@@ -373,7 +402,7 @@ int main(int argc, char** argv){
 #ifdef __linux__
         {"races", races}, {"probe", probe},
 #endif
-        {"missing", missing}, {"inputs", inputs}, {"types", types}};
+        {"missing", missing}, {"inputs", inputs}, {"types", types}, {"packs", packs}};
     for(const auto& p : parts){
         bool wanted = argc == 3; for(int i = 3; i < argc; i++) wanted = wanted || p.first == argv[i];
         if(!wanted) continue;

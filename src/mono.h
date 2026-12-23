@@ -184,5 +184,6 @@ int runMono(int argc, char** argv);
 // The lines monoplace and monofinish print (also printed by parallel.h's task and finish).
 std::string monoPlaceLine(const piw::MonoPlaceResult& result);
 void monoPrintFinish(const piw::MonoFinishResult& result, bool verify);
+void monoPrintVerifyTiming(const piw::MonoFinishResult& result);   // PIW_TIMING=1: --verify's line on stderr
 
 #endif

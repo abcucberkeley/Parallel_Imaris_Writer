@@ -873,6 +873,7 @@ Status detail::buildFile(const FileSpec& s,MonoVfd& vfd,const std::vector<std::v
         if(bs.ok()&&ok&&s.writeHist){ Status hs=s.writeHist((int)r,t,c,g); if(!hs.ok()) bs=hs; }
         else if(bs.ok()&&ok){ Status hs=s.hist((int)r,t,c,bins);
             if(!hs.ok()) bs=hs; else ok=imscore::writeHistogramFromBins(g,bins,s.geo[r].dtype==MONO_U8); }
+        ok=g.close()&&ok;
         if(bs.ok()&&!ok) bs=Status(Code::WriteFailed,"cannot write "+gp+" (HDF5 error above)");
     }
     std::vector<imscore::ChannelDisplay> display;
@@ -1458,6 +1459,9 @@ Status finishTiles(const MonoFinishOptions& o,const std::string& wd,const std::s
 #endif
 
 namespace detail {
+#ifndef _WIN32
+Status verifyChunks(const FileSpec& s,MonoFinishResult& res){ return verifyFile(s,res); }
+#endif
 bool monoPartPlaced(const std::string& workdir,int t,int c) noexcept{
     try{
 #ifdef _WIN32
@@ -1556,8 +1560,11 @@ void monoPrintFinish(const piw::MonoFinishResult& r,bool verify){
     if(!r.rechunkedLevels.empty()){ std::string l; for(size_t i=0;i<r.rechunkedLevels.size();i++) l+=(i?", ":"")+std::to_string(r.rechunkedLevels[i]);
         printf("  levels %s re-chunked to the %d-timepoint layout (%llu chunks)\n",l.c_str(),r.timepoints,(unsigned long long)r.rechunkedChunks); }
     if(!r.note.empty()) printf("  note: %s\n",r.note.c_str());
+    if(verify) monoPrintVerifyTiming(r);
+}
+void monoPrintVerifyTiming(const piw::MonoFinishResult& r){
     const char* tm=getenv("PIW_TIMING");
-    if(verify&&tm&&!strcmp(tm,"1")){ fflush(stdout);
+    if(tm&&!strcmp(tm,"1")){ fflush(stdout);
         fprintf(stderr,"Timing: --verify %.2f s; segments of %llu chunks: %llu reader stage, %llu direct (%llu in memory, %llu probe could not tell, %llu not probed)\n",
                 r.verifySeconds,(unsigned long long)r.verifySegmentChunks,(unsigned long long)r.verifySegmentsReaders,
                 (unsigned long long)(r.verifySegmentsResident+r.verifySegmentsUnknown+r.verifySegmentsUnprobed),(unsigned long long)r.verifySegmentsResident,

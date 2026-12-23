@@ -48,6 +48,9 @@ enum class Library { Take, Held };
 Status buildFile(const FileSpec& s,MonoVfd& vfd,const std::vector<std::vector<uint8_t> >& thumbVol,MonoFinishResult& res,Library library);
 // Reopens the file with the stock driver: every chunk index must equal the chunks it was built from.
 Status checkFile(const FileSpec& s,const MonoVfd& vfd,MonoFinishResult& res,Library library);
+// --verify: reads and decodes every chunk of the file again and compares its voxels with the writer's histograms
+// (s: partial, nT, nC, threads, geo, chunks, hist).
+Status verifyChunks(const FileSpec& s,MonoFinishResult& res);
 
 } }
 #endif

@@ -673,7 +673,7 @@ inline bool setLZ4(hid_t d){ unsigned bs=1u<<30; return H5Pset_filter(d,FID,H5Z_
 inline bool setStrAttr(hid_t o,const char* n,const std::string& v){
     hsize_t dim=v.size()?v.size():1; hid_t sp=H5Screate_simple(1,&dim,NULL),t=H5Tcopy(H5T_C_S1); bool ok=sp>=0&&t>=0;
     hid_t a=ok?H5Acreate2(o,n,t,sp,H5P_DEFAULT,H5P_DEFAULT):-1; ok=a>=0&&H5Awrite(a,t,v.size()?v.data():"")>=0;
-    if(a>=0)H5Aclose(a);
+    if(a>=0&&H5Aclose(a)<0) ok=false;
     if(t>=0)H5Tclose(t);
     if(sp>=0)H5Sclose(sp);
     return ok; }
@@ -690,7 +690,7 @@ inline std::string fstr(float v,int p){ const numbertext::PointLocale point; std
 inline bool writeU64(hid_t g,const char* n,const std::vector<uint64_t>& v){
     hsize_t d=v.size(); hid_t sp=H5Screate_simple(1,&d,NULL); if(sp<0) return false;
     hid_t ds=H5Dcreate2(g,n,H5T_STD_U64LE,sp,H5P_DEFAULT,H5P_DEFAULT,H5P_DEFAULT); bool ok=ds>=0&&H5Dwrite(ds,H5T_NATIVE_UINT64,H5S_ALL,H5S_ALL,H5P_DEFAULT,v.data())>=0;
-    if(ds>=0)H5Dclose(ds);
+    if(ds>=0&&H5Dclose(ds)<0) ok=false;   // the dataset is written now
     H5Sclose(sp); return ok; }
 // Whether HDF5 locks the files it opens whatever H5Pset_file_locking says: this variable goes before it.
 inline bool hdf5Locks(){ const char* e=getenv("HDF5_USE_FILE_LOCKING"); return e&&(!strcmp(e,"TRUE")||!strcmp(e,"1")||!strcmp(e,"BEST_EFFORT")); }
@@ -836,9 +836,9 @@ typedef std::function<Status(int c,const std::vector<int>& tps,ChannelDisplay& d
 inline Status writeImsRoot(hid_t out,hid_t lcpl){
     const Status bad=Status::fail("cannot write the Imaris metadata (HDF5 error above)");
     bool ok=setStrAttr(out,"ImarisDataSet","ImarisDataSet"); ok&=setStrAttr(out,"ImarisVersion","5.5.0"); ok&=setStrAttr(out,"DataSetInfoDirectoryName","DataSetInfo"); ok&=setStrAttr(out,"ThumbnailDirectoryName","Thumbnail"); ok&=setStrAttr(out,"DataSetDirectoryName","DataSet");
-    { uint32_t one=1; hsize_t d=1; hid_t sp=H5Screate_simple(1,&d,NULL); hid_t a=sp<0?-1:H5Acreate2(out,"NumberOfDataSets",H5T_STD_U32LE,sp,H5P_DEFAULT,H5P_DEFAULT); ok&=a>=0&&H5Awrite(a,H5T_NATIVE_UINT32,&one)>=0; if(a>=0)H5Aclose(a); if(sp>=0)H5Sclose(sp); }
+    { uint32_t one=1; hsize_t d=1; hid_t sp=H5Screate_simple(1,&d,NULL); hid_t a=sp<0?-1:H5Acreate2(out,"NumberOfDataSets",H5T_STD_U32LE,sp,H5P_DEFAULT,H5P_DEFAULT); ok&=a>=0&&H5Awrite(a,H5T_NATIVE_UINT32,&one)>=0; if(a>=0) ok&=H5Aclose(a)>=0; if(sp>=0)H5Sclose(sp); }
     if(!ok) return bad;
-    { hid_t g=H5Gcreate2(out,"DataSet",lcpl,H5P_DEFAULT,H5P_DEFAULT); if(g<0) return bad; H5Gclose(g); }
+    { hid_t g=H5Gcreate2(out,"DataSet",lcpl,H5P_DEFAULT,H5P_DEFAULT); if(g<0||H5Gclose(g)<0) return bad; }
     return Status();
 }
 // The full DataSetInfo (Channels w/ ColorRange, Image, ImarisDataSet, Log, TimeInfo): its sections and each
@@ -890,7 +890,7 @@ inline Status writeImsDataSetInfo(hid_t out,const Manifest& m,hid_t lcpl,const s
     for(const auto& s:sec){
         H5Handle g(H5Gcreate2(out,("DataSetInfo/"+s.first).c_str(),lcpl,H5P_DEFAULT,H5P_DEFAULT),H5Gclose); if(g<0) return bad;
         for(const auto& a:s.second) ok&=setStrAttr(g,a.first.c_str(),a.second);
-        if(!ok) return bad;
+        if(!g.close()||!ok) return bad;
     }
     return Status();
 }

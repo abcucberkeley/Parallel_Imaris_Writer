@@ -162,19 +162,20 @@ struct ClusterStatus {
 PIW_API Status clusterStatus(const std::string& workdir, ClusterStatus& status) noexcept;
 
 struct ClusterFinishOptions {
-    bool verify = false;                     // single file: read and decode every chunk again
+    bool verify = false;                     // read and decode every chunk again (packs: not on Windows)
     int numThreads = 0;                      // 0: defaultThreads()
 };
 // The output (outputFile, else the plan's): NotFound, listing the missing tasks, while any task is not done; then the
 // single file's monoFinish (result: its result), or the packs' merge (result: outputFile, timepoints, channels,
-// levels, totalSeconds). Running it again after it finished does nothing (result->alreadyFinished).
+// levels, totalSeconds). One finish of a workdir at a time: a second one fails. Running the single file's again after
+// it finished does nothing (result->alreadyFinished), or fails when its file is gone or another outputFile is asked for.
 PIW_API Status clusterFinish(const std::string& workdir, const std::string& outputFile,
                              const ClusterFinishOptions& options = ClusterFinishOptions(), MonoFinishResult* result = nullptr) noexcept;
 
 namespace detail {
 // src/parallel.cpp: tiles index .. index+count-1 of a level (done ones skipped), the packs merge
 Status tileTask(const std::string& workdir, int level, long index, long count, int threads, std::vector<std::string>* lines) noexcept;
-Status packsFinish(const std::string& workdir, const std::string& outputFile) noexcept;
+Status packsFinish(const std::string& workdir, const std::string& outputFile, bool verify, int threads, MonoFinishResult& result) noexcept;
 }
 
 }  // namespace piw

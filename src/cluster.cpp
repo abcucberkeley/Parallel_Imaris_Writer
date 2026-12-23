@@ -628,7 +628,7 @@ Status clusterFinish(const std::string& workdir,const std::string& outputFile,co
             }catch(const std::exception&){}   // no memory left: the file is complete all the same
         }
         else{
-            s=detail::packsFinish(pf.wd,res.outputFile);
+            s=detail::packsFinish(pf.wd,res.outputFile,options.verify,threadsOf(options.numThreads),res);
             res.totalSeconds=seconds()-t0;
         }
         if(result) *result=std::move(res);   // (needs no memory: the file has its name)
@@ -719,7 +719,11 @@ int runCluster(int argc,char** argv){
         if(!s.ok()){ fail(s); return r.missing.empty()?1:3; }
         piw::ClusterPlan p; piw::Status ps=piw::clusterReadPlan(pos[0],p);
         if(ps.ok()&&p.kind=="tiles"&&p.store=="packs")
-            printf("merged %d channels x %d timepoints x %d levels -> %s (%s s)\n",r.channels,r.timepoints,r.levels,r.outputFile.c_str(),seconds1(r.totalSeconds).c_str());
+        {
+            printf("merged %d channels x %d timepoints x %d levels -> %s (%s s%s)\n",r.channels,r.timepoints,r.levels,r.outputFile.c_str(),seconds1(r.totalSeconds).c_str(),
+                   verify?(", --verify "+seconds1(r.verifySeconds)+" s").c_str():"");
+            if(verify) monoPrintVerifyTiming(r);
+        }
         else monoPrintFinish(r,verify);
         return 0;
     }

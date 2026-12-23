@@ -12,6 +12,7 @@
 #include "imsthumb.h"
 #include "mono.h"
 #include "engine.h"
+#include "monobuild.h"
 #include "monoclaim.h"
 #include "monoidx.h"
 #include "piwfile.h"
@@ -572,10 +573,12 @@ struct Output {
 #endif
         made=true; file=imsCreate(partial); if(file>=0) return Status();
         remove(); return Status::fail("cannot create "+partial+" (HDF5 error above)"); }
-    // closes the file and gives it its name; on any failure the partial file is removed (an old <name> stays)
-    Status finish(Status s){
+    // closes the file, checks it (check: --verify) and gives it its name; on any failure the partial file is removed (an
+    // old <name> stays)
+    Status finish(Status s,const std::function<Status(const std::string&)>& check=nullptr){
         const hid_t f=file; file=-1;
         if(H5Fclose(f)<0&&s.ok()) s=Status::fail("cannot close "+partial+" (HDF5 error above)");
+        if(s.ok()&&check) s=check(partial);
 #ifndef _WIN32
         // own's descriptor has been there since before the first write (piwfile.h)
         if(const int lost=s.ok()?piw::detail::lostWrite(own.descriptor(),piw::detail::kLostLastPause):0) s=Status::fail("cannot write "+partial+": "+strerror(lost)+" (reported after the write)");
@@ -601,8 +604,50 @@ private:
 // The exception being handled, as the status an output is finished with.
 static Status caught(){ std::atomic<bool> failed(false); Status s; firstException(failed,s.message); s.failed=true; return s; }
 
-// packs store: every tile's packs and histograms into one new .ims (checked by checkPacks first)
-static Status combinePacks(const Manifest& m,const std::string& wd,const std::string& outPath){
+#ifndef _WIN32
+// finish --verify of the packs store: the merged file's chunks against the workers' histograms, as the single file's.
+struct ChunkList { const Lev* lev; std::vector<MonoChunk> v; bool lost; };   // lost: no memory for them
+static int listChunk(const hsize_t* off,unsigned mask,haddr_t addr,hsize_t size,void* op) noexcept{
+    ChunkList& l=*(ChunkList*)op;
+    try{ MonoChunk ch; memset(&ch,0,sizeof ch);
+        if(mask||size>0xffffffffull) return -1;
+        ch.offset=addr; ch.size=(uint32_t)size; ch.cz=(uint32_t)(off[0]/l.lev->block[2]); ch.cy=(uint32_t)(off[1]/l.lev->block[1]); ch.cx=(uint32_t)(off[2]/l.lev->block[0]);
+        l.v.push_back(ch); return 0; }catch(...){ l.lost=true; return -1; }
+}
+static Status verifyMerged(const Manifest& m,const std::string& cd,const std::string& file,int threads,piw::MonoFinishResult& res){
+    piw::detail::FileSpec s; s.partial=file; s.nT=m.nT; s.nC=m.nC; s.threads=threads;
+    for(size_t r=0;r<m.lev.size();r++){ const Lev& L=m.lev[r]; MonoIdxLevel g; g.level=(uint32_t)r; g.dtype=monoDtype(m); g.nChunks=(uint64_t)L.nch[0]*L.nch[1]*L.nch[2];
+        for(int a=0;a<3;a++){ g.size[a]=L.size[a]; g.chunk[a]=(uint32_t)L.block[a]; g.grid[a]=(uint32_t)L.nch[a]; }
+        s.geo.push_back(g); }
+    H5Handle fapl(H5Pcreate(H5P_FILE_ACCESS),H5Pclose); H5Pset_file_locking(fapl,false,true);
+    H5Handle f(H5Fopen(file.c_str(),H5F_ACC_RDONLY,fapl),H5Fclose); if(f<0) return Status::fail("--verify: cannot open "+file+" (HDF5 error above)");
+    ChunkList list; std::string bad;
+    s.chunks=[&](int k,size_t r,size_t& n,MonoChunkAt& at){
+        const std::string p="/DataSet/ResolutionLevel "+std::to_string(r)+"/TimePoint "+std::to_string(k/m.nC)+"/Channel "+std::to_string(k%m.nC)+"/Data";
+        list.lev=&m.lev[r]; list.v.clear(); list.lost=false;
+        H5Handle d(H5Dopen2(f,p.c_str(),H5P_DEFAULT),H5Dclose);
+        const bool listed=d>=0&&H5Dchunk_iter(d,H5P_DEFAULT,listChunk,&list)>=0; if(list.lost) throw std::bad_alloc();
+        if(!listed||list.v.size()!=s.geo[r].nChunks){ list.v.clear(); if(bad.empty()) bad="--verify: "+p+" does not have all of its chunks"; }
+        n=list.v.size(); at=[&list](size_t i,MonoChunk& ch){ ch=list.v[i]; }; };
+    s.hist=[&](int r,int t,int c,std::vector<uint64_t>& bins){ Status h=sumPartialHists(m,cd,r,c,t,bins); return h.ok()?piw::Status():piw::Status(piw::Code::ReadFailed,h.message); };
+    piw::Status v=piw::detail::verifyChunks(s,res);
+    return !bad.empty()?Status::fail(bad):v.ok()?Status():Status::fail(v.message);
+}
+#else
+static const char* const NO_VERIFY="the merge of the packs store has no --verify on Windows; read the finished file with: verify <file>";
+#endif
+// what killed workers left beside the packs (all of it, or what the memory allows: the file is complete without)
+static void removeTemporaries(const std::string& cd) noexcept{
+    try{
+        std::vector<std::string> v; const std::unique_ptr<DIR,int(*)(DIR*)> d(opendir(cd.c_str()),closedir); if(!d) return; struct dirent* e;
+        while((e=readdir(d.get()))){ const std::string n=e->d_name; if(n.find(".pack.tmp")!=std::string::npos||n.find(".hist.tmp")!=std::string::npos) v.push_back(cd+"/"+n); }
+        for(const std::string& p:v) removeFileQuiet(p);
+    }catch(...){}
+}
+
+// packs store: every tile's packs and histograms into one new .ims (checked by checkPacks first). verify (or NULL): the
+// result of --verify, with threads threads
+static Status combinePacks(const Manifest& m,const std::string& wd,const std::string& outPath,int threads,piw::MonoFinishResult* verify){
     std::string cd=wd+"/chunks"; int nT=m.nT, nC=m.nC, nR=(int)m.lev.size();
     Output o(outPath); Status s=o.create(); if(!s.ok()) return s;
     const hid_t out=o.file;
@@ -615,10 +660,19 @@ static Status combinePacks(const Manifest& m,const std::string& wd,const std::st
     for(int r=0;r<nR&&s.ok();r++) for(int t=0;t<nT&&s.ok();t++) for(int c=0;c<nC&&s.ok();c++) s=writeOneDataset(out,m,cd,lcpl,dtype,r,t,c,t,c);
     if(s.ok()) s=writePackThumbnail(out,m,cd,iota0(nC),0,display);
     }catch(...){ s=caught(); }
-    return o.finish(s);
+#ifndef _WIN32
+    if(verify) s=o.finish(s,[&](const std::string& file){ return verifyMerged(m,cd,file,threads,*verify); });
+    else
+#endif
+    s=o.finish(s);
+    if(s.ok()) removeTemporaries(cd);
+    (void)threads; (void)verify;
+    return s;
 }
-static int doCombine(const Manifest& m,const std::string& wd,const std::string& outPath){
-    Status s=combinePacks(m,wd,outPath); if(!s.ok()) return fail(s);
+static int doCombine(const Manifest& m,const std::string& wd,const std::string& outPath,int threads,bool verify){
+    piw::MonoFinishResult v;
+    Status s=combinePacks(m,wd,outPath,threads,verify?&v:NULL); if(!s.ok()) return fail(s);
+    if(verify){ printf("--verify: every chunk decoded, %.1f s\n",v.verifySeconds); monoPrintVerifyTiming(v); }
     printf("merged %d channels x %d timepoints x %d levels -> %s\n",m.nC,m.nT,(int)m.lev.size(),outPath.c_str()); return 0;
 }
 
@@ -779,9 +833,9 @@ static int linkParts(const std::string& wd,const std::string& outPath,const std:
         const htri_t there=H5Aexists(ref,a); if(there<0){ ok=false; if(s.ok()) s=Status::fail(p00+": cannot look up the attribute "+a+" of /"); }
         if(there>0){ const H5Handle sa(H5Aopen(ref,a,H5P_DEFAULT),H5Aclose),t(H5Aget_type(sa),H5Tclose),sp(H5Aget_space(sa),H5Sclose);
             const hssize_t n=H5Sget_simple_extent_npoints(sp); std::vector<char> b((size_t)(n>0?n:0)*H5Tget_size(t)+1,0); ok&=n>=0&&H5Aread(sa,t,b.data())>=0;
-            const H5Handle da(H5Acreate2(out,a,t,sp,H5P_DEFAULT,H5P_DEFAULT),H5Aclose); ok&=da>=0&&H5Awrite(da,t,b.data())>=0;
+            H5Handle da(H5Acreate2(out,a,t,sp,H5P_DEFAULT,H5P_DEFAULT),H5Aclose); ok&=da>=0&&H5Awrite(da,t,b.data())>=0; ok&=da.close();
             if(n>0) H5Treclaim(t,sp,H5P_DEFAULT,b.data()); } }   // (the memory of strings of variable length)
-    { uint32_t one=1; hsize_t d=1; hid_t sp=H5Screate_simple(1,&d,NULL); hid_t a=H5Acreate2(out,"NumberOfDataSets",H5T_STD_U32LE,sp,H5P_DEFAULT,H5P_DEFAULT); ok&=a>=0&&H5Awrite(a,H5T_NATIVE_UINT32,&one)>=0; if(a>=0)H5Aclose(a); H5Sclose(sp); }
+    { uint32_t one=1; hsize_t d=1; hid_t sp=H5Screate_simple(1,&d,NULL); hid_t a=H5Acreate2(out,"NumberOfDataSets",H5T_STD_U32LE,sp,H5P_DEFAULT,H5P_DEFAULT); ok&=a>=0&&H5Awrite(a,H5T_NATIVE_UINT32,&one)>=0; if(a>=0) ok&=H5Aclose(a)>=0; H5Sclose(sp); }
     ok&=H5Ocopy(ref,"DataSetInfo",out,"DataSetInfo",H5P_DEFAULT,lcpl)>=0;           // Image, Channel 0, TimeInfo, ... verbatim from part_t0_c0
     ref.close();
     for(int c=1;ok&&c<nC;c++){ std::string dst="DataSetInfo/Channel "+std::to_string(c);   // duplicate the Channel-0 template for the other channels
@@ -790,17 +844,18 @@ static int linkParts(const std::string& wd,const std::string& outPath,const std:
     std::vector<ChannelDisplay> display;   // for the thumbnail: each channel's color and its part's ColorRange
     for(int c=0;ok&&c<nC;c++){ display.push_back(imsChannelDisplay(m.meta,c));
         std::string gp="DataSetInfo/Channel "+std::to_string(c); if(!find(gp)) continue;
-        const H5Handle g(H5Gopen2(out,gp.c_str(),H5P_DEFAULT),H5Gclose);     // per-channel name/wavelengths/color/range
+        H5Handle g(H5Gopen2(out,gp.c_str(),H5P_DEFAULT),H5Gclose);     // per-channel name/wavelengths/color/range
         ok&=setChannelMeta(g,m.meta,c);
         std::string cr; const Status ranged=partColorRange(partDir,c,cr); if(!ranged.ok()){ ok=false; if(s.ok()) s=ranged; }
         if(!cr.empty()) ok&=setStrAttrOW(g,"ColorRange",cr);
         float range[2]={display.back().rangeMin,display.back().rangeMax}; numbertext::toFloats(cr.c_str(),' ',range,2);
-        display.back().rangeMin=range[0]; display.back().rangeMax=range[1]; }
+        display.back().rangeMin=range[0]; display.back().rangeMax=range[1];
+        ok&=g.close(); }
     if(ok&&find("DataSetInfo/TimeInfo")) ok&=H5Ldelete(out,"DataSetInfo/TimeInfo",H5P_DEFAULT)>=0;  // rebuild TimeInfo for nT (part had 1)
     if(ok) ok&=writeTimeInfo(out,m.meta,lcpl,iota0(nT));                   // the manifest's time stamps, as the converter writes them
-    if(ok&&find("/DataSetInfo/Image")){ const H5Handle g(H5Gopen2(out,"DataSetInfo/Image",H5P_DEFAULT),H5Gclose);
-        ok&=g>=0&&setStrAttrOW(g,"RecordingDate",imsmeta::timeString(m.meta.times[0])); }
-    if(ok){ hid_t g=H5Gcreate2(out,"DataSet",lcpl,H5P_DEFAULT,H5P_DEFAULT); ok&=g>=0; if(g>=0) H5Gclose(g); }
+    if(ok&&find("/DataSetInfo/Image")){ H5Handle g(H5Gopen2(out,"DataSetInfo/Image",H5P_DEFAULT),H5Gclose);
+        ok&=g>=0&&setStrAttrOW(g,"RecordingDate",imsmeta::timeString(m.meta.times[0])); ok&=g.close(); }
+    if(ok){ hid_t g=H5Gcreate2(out,"DataSet",lcpl,H5P_DEFAULT,H5P_DEFAULT); ok&=g>=0&&H5Gclose(g)>=0; }
     for(int r=0;ok&&r<nR;r++)for(int t=0;t<nT;t++)for(int c=0;c<nC;c++){
         std::string linkPath="/DataSet/ResolutionLevel "+std::to_string(r)+"/TimePoint "+std::to_string(t)+"/Channel "+std::to_string(c);
         std::string target="/DataSet/ResolutionLevel "+std::to_string(r)+"/TimePoint 0/Channel 0";
@@ -841,8 +896,14 @@ static Status checkPacks(const Manifest& m,const std::string& wd){
 // PIW_MONITOR_TIMEOUT=<seconds> gives up (exit 1, listing missing tiles) instead of waiting forever for a worker
 // that failed. Then the packs store checks every pack and merges them into a new file; the mono store runs
 // monofinish (mono.h), which checks every sidecar and builds the index of the placed chunks.
-static int doMonitor(const std::string& wd,const std::string& out,const std::vector<std::string>& finishArgs){
+static int doMonitor(const std::string& wd,const std::string& asked,const std::vector<std::string>& finishArgs){
+    const std::string out=asked.empty()?wd+"/output.ims":asked;
     Manifest m; Status s=readManifest(wd,m); if(!s.ok()) return fail(s);
+    bool verify=false; int threads=std::max(1,omp_get_max_threads());
+    for(size_t i=0;i<finishArgs.size();i++){ if(finishArgs[i]=="--verify") verify=true; else if(finishArgs[i]=="--threads"&&i+1<finishArgs.size()) threads=atoi(finishArgs[++i].c_str()); }
+#ifdef _WIN32
+    if(verify&&m.store=="packs") return fail(NO_VERIFY);
+#endif
     s=tileTypeOk(m,wd); if(!s.ok()) return fail(s);
     const std::string cd=wd+"/chunks"; const bool mono=m.store=="mono";
     struct Want { int r,c,t; long tile; };
@@ -868,12 +929,11 @@ static int doMonitor(const std::string& wd,const std::string& out,const std::vec
         std::vector<char*> av; for(std::string& x:a) av.push_back(&x[0]);
         return runMono((int)av.size(),av.data());
     }
-    if(!finishArgs.empty()) return fail("monitor: --verify and --threads are for the single-file store");
     s=checkPacks(m,wd); if(!s.ok()) return fail(s);
     printf("all tiles present -> merging %s\n",out.c_str());
     std::lock_guard<std::mutex> lock(piw::detail::libraryMutex());   // for the merge only: waiting for the tiles needs no HDF5
     if(!registerLZ4()) return fail("cannot register the LZ4 filter id with HDF5");
-    return doCombine(m,wd,out);
+    return doCombine(m,wd,out,threads,verify);
 }
 
 // ===================== setup =====================
@@ -1026,15 +1086,18 @@ piw::Status tileTask(const std::string& wd,int level,long index,long count,int t
     catch(const std::exception& e){ return piw::Status(piw::Code::Internal,errorText("unexpected error: ",e)); }
     catch(...){ return piw::Status(piw::Code::Internal,"unexpected error: unknown exception"); }
 }
-piw::Status packsFinish(const std::string& wd,const std::string& out) noexcept{
+piw::Status packsFinish(const std::string& wd,const std::string& out,bool verify,int threads,MonoFinishResult& res) noexcept{
     try{
+#ifdef _WIN32
+        if(verify) return piw::Status(piw::Code::Unsupported,NO_VERIFY);
+#endif
         Manifest m; imscore::Status s=readManifest(wd,m); if(!s.ok()) return piw::Status(piw::Code::InvalidArgument,s.message);
         if(m.elem!=2) return piw::Status(piw::Code::Unsupported,std::string(UINT16_ONLY)+"; "+wd+" has "+std::to_string(m.elem)+"-byte voxels");
         if(m.store!="packs") return piw::Status(piw::Code::InvalidArgument,wd+" does not use the packs store");
         s=checkPacks(m,wd); if(!s.ok()) return piw::Status(piw::Code::ReadFailed,s.message);
         std::lock_guard<std::mutex> lock(libraryMutex());
         if(!registerLZ4()) return piw::Status(piw::Code::Internal,"cannot register the LZ4 filter id with HDF5");
-        s=combinePacks(m,wd,out);
+        s=combinePacks(m,wd,out,threads,verify?&res:NULL);
         return s.ok()?piw::Status():piw::Status(piw::Code::WriteFailed,s.message);
     }
     catch(const std::exception& e){ return piw::Status(piw::Code::Internal,errorText("unexpected error: ",e)); }
@@ -1063,7 +1126,7 @@ int runParallel(int argc,char** argv){
         return doWorker(argv[2],(int)r,i,n); }
     if(cmd=="monitor"){ std::vector<std::string> pos, fa;
         if(!monitorArgs(argc,argv,pos,fa)||pos.empty()||pos.size()>2) return usage("monitor <workdir> [out.ims] [--verify] [--threads N]");
-        return doMonitor(pos[0],pos.size()>1?pos[1]:pos[0]+"/output.ims",fa); }
+        return doMonitor(pos[0],pos.size()>1?pos[1]:std::string(),fa); }
     std::unique_lock<std::mutex> lock(piw::detail::libraryMutex(),std::defer_lock);
     if(cmd=="combineone"||cmd=="link"||cmd=="linkparts"){   // these write through HDF5 themselves; the others above do not
         lock.lock(); if(!registerLZ4()) return fail("cannot register the LZ4 filter id with HDF5"); }
