@@ -306,9 +306,13 @@ int prefetchCmp(const H5FD_t* aA, const H5FD_t* aB){
 }
 
 herr_t prefetchQuery(const H5FD_t*, unsigned long* aFlags){
-    if(aFlags) *aFlags = H5FD_FEAT_AGGREGATE_METADATA | H5FD_FEAT_DATA_SIEVE | H5FD_FEAT_DEFAULT_VFD_COMPATIBLE;
+    if(aFlags) *aFlags = H5FD_FEAT_AGGREGATE_METADATA | H5FD_FEAT_DATA_SIEVE | H5FD_FEAT_DEFAULT_VFD_COMPATIBLE | H5FD_FEAT_POSIX_COMPAT_HANDLE;
     return 0;
 }
+
+// The file descriptor, with which HDF5 finds the folder of a file that is opened through a symbolic link: the files of
+// its external links are beside the file, not the symbolic link.
+herr_t prefetchGetHandle(H5FD_t* aFile, hid_t, void** aHandle){ *aHandle = &stateOf(aFile).fd; return 0; }
 
 haddr_t prefetchGetEoa(const H5FD_t* aFile, H5FD_mem_t){ return stateOf(aFile).eoa; }
 herr_t prefetchSetEoa(H5FD_t* aFile, H5FD_mem_t, haddr_t aAddress){ stateOf(aFile).eoa = aAddress; return 0; }
@@ -366,6 +370,7 @@ hid_t prefetchDriver(){
     vClass.get_eoa = prefetchGetEoa;
     vClass.set_eoa = prefetchSetEoa;
     vClass.get_eof = prefetchGetEof;
+    vClass.get_handle = prefetchGetHandle;
     vClass.read = prefetchRead;
     vClass.write = prefetchWrite;
     vClass.lock = prefetchLock;

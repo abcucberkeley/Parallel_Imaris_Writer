@@ -368,6 +368,12 @@ static void linkParts(const fs::path& work, const std::string& part0, const std:
     const std::string range = attribute(p1, "/DataSetInfo/Channel 0", "ColorRange");
     check(run() == 0 && !range.empty() && range != attribute(p0, "/DataSetInfo/Channel 0", "ColorRange") &&
           attribute(out, "/DataSetInfo/Channel 1", "ColorRange") == range, "two whole parts: channel 1 has its part's ColorRange " + range);
+    #ifndef _WIN32
+    fs::create_directories(work/"elsewhere");
+    const std::string there = (work/"elsewhere"/"link.ims").string();
+    fs::create_symlink(out, there);
+    check(has(verifyText(out), "complete") && verifyText(there) == verifyText(out) && infoText(there) == infoText(out), "the link file through a symbolic link in another folder: " + verifyText(there));
+    #endif
     const std::string version(5000, '5');   // (its bytes went past a buffer of 2)
     check(putFixedString(p0, "ImarisVersion", version) && run() == 0 && attribute(out, "", "ImarisVersion") == version, "a first part whose ImarisVersion is one string of 5000 characters");
     check(putString(p0, "/", "ImarisVersion", "5.5.0") && run() == 0 && attribute(out, "", "ImarisVersion") == "5.5.0", "and one of variable length");
