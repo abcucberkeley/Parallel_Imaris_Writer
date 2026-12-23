@@ -11,7 +11,7 @@
 //   types  : a zarr of another sample type or shape than the manifest's: every tile task fails and names both.
 //   probe  : a duplicate of a finished task that is killed right after its first write leaves the file right; a file
 //            system that takes O_DIRECT at open and refuses the writes; a blob that is missing can be written again.
-//   packs  : finish --verify finds a changed byte of a pack; two runs of one task, one of them killed; a write of the
+//   packs  : finish --verify finds a changed byte of a pack and a chunk that is not in the merged file; two runs of one task, one of them killed; a write of the
 //            merge that fails, each in turn: never 0 with a wrong file.
 //   ended  : finish of a finished workdir whose file is gone, or with another output: fails and names the file it wrote.
 //   outputs: every command that writes a file refuses <workdir>/output.ims while that workdir's single file, which is
@@ -39,6 +39,7 @@ int main(){ std::printf("finishTest: skipped (the single-file cluster output is 
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -54,12 +55,14 @@ namespace fs = std::filesystem;
 
 // ---------------- the hook (Linux) ----------------
 // HOOK=<call>:<part of the path>:<n>:<action>: at the n-th such call: pause (makes the file HOOK_DIR/at, waits for
-// HOOK_DIR/go), kill (before the call), killafter, eio (the call fails; a read with ESTALE), einval (every O_DIRECT write fails). With a hook, an
+// HOOK_DIR/go), pauseafter (the call), kill (before the call), killafter, eio (the call fails; a read with ESTALE), einval (every O_DIRECT write fails). With a hook, an
 // open with O_DIRECT works on a file system that has none (tmpfs) too: without it, but the program does not know.
 #ifdef __linux__
 #include <dlfcn.h>
 namespace {
-struct Hook { bool on = false; std::string call, part, action, dir; int nth = 0; std::atomic<int> seen{0}; };
+// HOOK_STALE=<path>=<other>: after the pause an open of path opens other, as where a network file system has the old name
+// of a renamed file in its cache.
+struct Hook { std::string stale, instead; std::atomic<bool> old{false}; bool on = false; std::string call, part, action, dir; int nth = 0; std::atomic<int> seen{0}; };
 Hook& hook(){ static Hook h; return h; }
 template<class F> F next(const char* name){ return (F)dlsym(RTLD_NEXT, name); }
 void pauseHere(const std::string& dir){
@@ -75,15 +78,16 @@ template<class F> int openAs(F f, const char* p, int flags, mode_t m){
     else if(fd >= 0 && fd < 4096) gDirect[fd] = false;
     return fd;
 }
-enum { Go, Fail, KillAfter };
+enum { Go, Fail, KillAfter, PauseAfter };
 int reached(const char* call, const char* path, bool direct = false){
     Hook& h = hook();
     if(!h.on || h.call != call || !path || !std::strstr(path, h.part.c_str())) return Go;
     if(h.action == "einval") return direct ? Fail : Go;
     if(++h.seen != h.nth) return Go;
-    if(h.action == "pause") pauseHere(h.dir);
+    if(h.action == "pause"){ pauseHere(h.dir); h.old = true; }
     else if(h.action == "kill") kill(getpid(), SIGKILL);
     else if(h.action == "killafter") return KillAfter;
+    else if(h.action == "pauseafter") return PauseAfter;
     else return Fail;
     return Go;
 }
@@ -93,15 +97,16 @@ int reachedFd(const char* call, int fd){
     const ssize_t n = readlink(link, path, sizeof path - 1); if(n < 0) return Go;
     path[n] = 0; return reached(call, path, (fd < 4096 && gDirect[fd]) || (fcntl(fd, F_GETFL) & O_DIRECT));
 }
-template<class R> R after(int what, R r){ if(what == KillAfter) kill(getpid(), SIGKILL); return r; }
+template<class R> R after(int what, R r){ const int e = errno; if(what == KillAfter) kill(getpid(), SIGKILL); if(what == PauseAfter) pauseHere(hook().dir); errno = e; return r; }
 }
+static const char* asCached(const char* p){ const Hook& h = hook(); return h.old && !h.stale.empty() && h.stale == p ? h.instead.c_str() : p; }
 extern "C" {
 int hookOpen(const char* p, int flags, ...) __asm__("open");
 int hookOpen(const char* p, int flags, ...){ va_list a; va_start(a, flags); const mode_t m = (flags & O_CREAT) ? va_arg(a, mode_t) : 0; va_end(a);
-    static const auto f = next<int (*)(const char*, int, ...)>("open"); const int w = reached("open", p); return after(w, openAs(f, p, flags, m)); }
+    static const auto f = next<int (*)(const char*, int, ...)>("open"); const int w = reached("open", p); return after(w, openAs(f, asCached(p), flags, m)); }
 int hookOpen64(const char* p, int flags, ...) __asm__("open64");
 int hookOpen64(const char* p, int flags, ...){ va_list a; va_start(a, flags); const mode_t m = (flags & O_CREAT) ? va_arg(a, mode_t) : 0; va_end(a);
-    static const auto f = next<int (*)(const char*, int, ...)>("open64"); const int w = reached("open", p); return after(w, openAs(f, p, flags, m)); }
+    static const auto f = next<int (*)(const char*, int, ...)>("open64"); const int w = reached("open", p); return after(w, openAs(f, asCached(p), flags, m)); }
 int hookFcntl(int fd, int cmd, ...) __asm__("fcntl");
 int hookFcntl(int fd, int cmd, ...){ va_list a; va_start(a, cmd); void* v = va_arg(a, void*); va_end(a);
     static const auto f = next<int (*)(int, int, ...)>("fcntl"); if(cmd == F_SETFL && fd >= 0 && fd < 4096) gDirect[fd] = false; return f(fd, cmd, v); }
@@ -123,6 +128,10 @@ ssize_t hookPread(int fd, void* d, size_t n, off_t o){ static const auto f = nex
     const int w = reachedFd("pread", fd); if(w == Fail){ errno = ESTALE; return -1; } return after(w, f(fd, d, n, o)); }
 ssize_t hookPread64(int fd, void* d, size_t n, off_t o) __asm__("pread64");
 ssize_t hookPread64(int fd, void* d, size_t n, off_t o){ return hookPread(fd, d, n, o); }
+int hookFlock(int fd, int kind) __asm__("flock");
+int hookFlock(int fd, int kind){ static const auto f = next<int (*)(int, int)>("flock"); const int w = reachedFd("flock", fd); return after(w, f(fd, kind)); }
+int hookSync(int fd, off64_t o, off64_t n, unsigned flags) __asm__("sync_file_range");   // the question for lost writes (piwfile.h)
+int hookSync(int fd, off64_t o, off64_t n, unsigned flags){ static const auto f = next<int (*)(int, off64_t, off64_t, unsigned)>("sync_file_range"); const int w = reachedFd("sync", fd); return after(w, f(fd, o, n, flags)); }
 }
 static void readHook(){
     const char* s = getenv("HOOK"); if(!s) return;
@@ -130,6 +139,7 @@ static void readHook(){
     for(;;){ const size_t e = t.find(':', p); v.push_back(t.substr(p, e == std::string::npos ? e : e - p)); if(e == std::string::npos) break; p = e + 1; }
     if(v.size() != 4) _exit(98);
     h.call = v[0]; h.part = v[1]; h.nth = std::atoi(v[2].c_str()); h.action = v[3];
+    if(const char* old = getenv("HOOK_STALE")){ const std::string o = old; const size_t e = o.find('='); h.stale = o.substr(0, e); h.instead = o.substr(e + 1); }
     const char* d = getenv("HOOK_DIR"); h.dir = d ? d : "."; h.on = true;
 }
 #else
@@ -198,11 +208,11 @@ template<class T> static void writeZarr(const fs::path& path, int seed, const ch
     Zw.set_dimension_separator("."); Zw.set_dtype(dtype); Zw.set_shape(shape); Zw.write_zarray(); Zw.set_chunkInfo({0, 0, 0}, shape);
     if(parallelWriteZarr(Zw, (void*)v.data(), {0, 0, 0}, shape, shape, sizeof(T) * 8, false, false, false)){ std::printf("Zarr write failed: %s\n", Zw.get_errString().c_str()); std::exit(1); }
 }
-static fs::path gIn;   // A_t0, A_t1, A_t2
-static void writeInputs(const fs::path& dir){ fs::create_directories(dir); for(int t = 0; t < 3; t++) writeZarr<uint16_t>(dir / ("A_t" + std::to_string(t) + ".zarr"), t, "<u2"); }
+static fs::path gIn, gFloat, gUint32;   // A_t0, A_t1, A_t2, each folder of one type
+template<class T = uint16_t> static void writeInputs(const fs::path& dir, const char* dtype = "<u2"){ fs::create_directories(dir); for(int t = 0; t < 3; t++) writeZarr<T>(dir / ("A_t" + std::to_string(t) + ".zarr"), t, dtype); }
 static Args planArgs(const std::string& kind, const fs::path& wd, const fs::path& in){
     Args a = {"plan", wd.string(), "-r", "zarr", "-F", in.string(), "-P", "A_", "-v", "0.1,0.1,0.3", "--start-time", "2024-05-06 07:08:09"};
-    if(kind != "series"){ a.insert(a.end(), {"--tiles", "128,140,56", "--chunk-bytes", "65536", "--store", kind == "packs" ? "packs" : "mono"}); }
+    if(kind != "series" && kind != "float32"){ a.insert(a.end(), {"--tiles", "128,140,56", "--chunk-bytes", "65536", "--store", kind == "packs" ? "packs" : "mono"}); }
     return a;
 }
 struct Task { std::string stage; long index; };
@@ -217,11 +227,11 @@ static Args finishArgs(const fs::path& wd, bool verify = false){ Args a = {"fini
 static void changeManifest(const fs::path& wd, const std::function<void(nlohmann::ordered_json&)>& f){
     std::string b; readBytes(wd / "manifest.json", b); nlohmann::ordered_json j = nlohmann::ordered_json::parse(b); f(j); writeBytes(wd / "manifest.json", j.dump(1) + "\n"); }
 static void dropStamps(const fs::path& wd){ changeManifest(wd, [](nlohmann::ordered_json& j){ j.erase("inputStamps"); }); }
-// A workdir of each kind with every task done, and its file.
+// A workdir of each kind with every task done, and its file. (float32: a series; there are no tiles of it, and no uint32.)
 struct Kind { std::string name; fs::path done, ref; };
 static Kind makeKind(const std::string& name){
     Kind k{name, gWork / ("done_" + name), gWork / ("ref_" + name + ".ims")};
-    must(planArgs(name, k.done, gIn)); for(const Task& t : tasksOf(k.done)) must(taskArgs(k.done, t));
+    must(planArgs(name, k.done, name == "float32" ? gFloat : gIn)); for(const Task& t : tasksOf(k.done)) must(taskArgs(k.done, t));
     const fs::path wd = gWork / "wd"; copyTree(k.done, wd); must(finishArgs(wd)); fs::rename(wd / "output.ims", k.ref);
     std::string why; piw::Status s = piw::verifyIms(k.ref.string()); if(!s.ok()){ std::printf("the reference is not right: %s\n", s.message.c_str()); std::exit(1); }
     return k;
@@ -251,11 +261,54 @@ static void killCase(const Kind& k, const std::string& hookA, int writes, bool l
     check(right || !fs::exists(out), label + ": a file that is not right has the output's name");
     std::string o; const int rc = step(finishArgs(wd), &o); check(rc == 0 && same(k.ref, out, &why), label + ": a finish afterwards returns " + std::to_string(rc) + ": " + o + why);
 }
+// Without locks: the first finish is held right after its n-th open of the file while a second one, to another output, runs
+// to its end. The workdir's record names the output of the one that succeeded.
+static bool recordCase(const Kind& k, int n){
+    const fs::path wd = gWork / "wd", one = wd / "one.ims", two = wd / "two.ims"; copyTree(k.done, wd); reset(); std::string why, o;
+    Step a, b; a.start({"finish", wd.string(), one.string(), "--threads", "2"}, "open:output.ims.partial:" + std::to_string(n) + ":pauseafter", false); if(!a.held()) return false;
+    b.start({"finish", wd.string(), two.string(), "--threads", "2"}, "", false); b.end(); release(); a.end();
+    const std::string label = k.name + ", another finish after open " + std::to_string(n) + ", no locks"; int ended = 0;
+    for(const auto& x : {std::make_pair(&a, one), std::make_pair(&b, two)}){
+        check(x.first->rc != 0 || same(k.ref, x.second, &why), label + ": exit status 0, and " + x.second.filename().string() + " is wrong: " + why);
+        if(x.first->rc) continue;
+        ended++; const int rc = step({"finish", wd.string(), x.second.string()}, &o); check(rc == 0 && has(o, "already finished"), label + ": finish again, to the output that was written, returns " + std::to_string(rc) + ": " + o); }
+    check(ended == 1, label + ": " + std::to_string(ended) + " finishes succeeded\n" + a.out + b.out);
+    return true;
+}
+// Another file takes the partial file's name while a finish is held there: never an exit status 0 for it, and it is not
+// removed. asItWas: nor changed (it may be until the merge has made its own file).
+static bool replacedCase(const Kind& k, const std::string& where, bool& asItWas){
+    const fs::path wd = gWork / "wd", out = wd / "output.ims", partial = wd / "output.ims.partial", kept = gWork / "kept"; copyTree(k.done, wd); reset(); std::string why, b;
+    Step a; a.start(finishArgs(wd), where); if(!a.held()) return false;
+    const std::string other(5000, 'x'); fs::remove(kept); if(fs::exists(partial)) fs::rename(partial, kept);
+    writeBytes(partial, other); release(); a.end();
+    const std::string label = k.name + ", another file takes the name at " + where;
+    if(a.rc == 0) check(same(k.ref, out, &why), label + ": exit status 0, and the file is wrong: " + why);   // packs: a leftover, replaced
+    else check(!fs::exists(out) && fs::exists(partial), label + ": exit status " + std::to_string(a.rc) + ", and the other file was " + (fs::exists(out) ? "given the output's name" : "removed"));
+    asItWas = readBytes(partial, b) && b == other;
+    return true;
+}
+// A finish that has opened the partial file and has not locked it yet when another one runs to its end, and that goes on
+// finding the renamed file under its old name: it must not write to the finished file. how: "cached": only its opens find
+// the name; "record gone": the same without the record of the first; "name there": everything finds it.
+static void staleCase(const Kind& k, const std::string& how){
+    const fs::path wd = gWork / "wd", out = wd / "output.ims", partial = wd / "output.ims.partial"; copyTree(k.done, wd); reset(); std::string before, after;
+    if(how != "name there") setenv("HOOK_STALE", (partial.string() + "=" + out.string()).c_str(), 1);
+    Step a, b; a.start(finishArgs(wd), "flock:output.ims.partial:1:pause"); unsetenv("HOOK_STALE");
+    const std::string label = k.name + ", a stale name, " + how + ": the late finish "; check(a.held(), label + "is not held before its lock");
+    b.start(finishArgs(wd)); check(b.end() == 0, label + ", the first one: " + b.out);
+    if(how == "record gone") fs::remove(wd / "mono" / "finished");
+    if(how == "name there") fs::create_hard_link(out, partial);
+    struct stat x, y; readBytes(out, before); stat(out.c_str(), &x); release(); a.end(); readBytes(out, after); stat(out.c_str(), &y);
+    check(before == after && x.st_mtim.tv_sec == y.st_mtim.tv_sec && x.st_mtim.tv_nsec == y.st_mtim.tv_nsec, label + "wrote to the finished file: " + std::to_string(a.rc) + ": " + a.out);
+    if(how == "cached") check(a.rc == 0 && has(a.out, "already finished"), label + "returns " + std::to_string(a.rc) + ": " + a.out);
+    if(how == "record gone") check(a.rc == 1 && has(a.out, "another finish"), label + "returns " + std::to_string(a.rc) + ": " + a.out);
+}
 static void races(){
-    for(const std::string& name : {std::string("series"), std::string("tiles"), std::string("packs")}){
+    for(const std::string& name : {std::string("series"), std::string("float32"), std::string("tiles"), std::string("packs")}){
         const Kind k = makeKind(name); int held = 0;
         for(bool locks : {true, false}){
-            if(name == "tiles" && !locks) continue;   // as the series'
+            if((name == "tiles" || name == "float32") && !locks) continue;   // as the series'
             for(int n = 1; n <= 12; n++){ const int before = held; raceCase(k, "the second held at open " + std::to_string(n), "open:output.ims:" + std::to_string(n) + ":pause", false, locks, held); if(held == before) break; }
             raceCase(k, "the second held at its rename", "rename:output.ims:1:pause", true, locks, held);
             bool r = true; int points = 0;
@@ -264,6 +317,12 @@ static void races(){
             check(locks || points >= 3, name + ": the first finish was held at " + std::to_string(points) + " opens only");
         }
         check(held >= 4, name + ": the second finish was held at " + std::to_string(held) + " points only");
+        int n = 1; if(name != "packs"){ while(n < 30 && recordCase(k, n)) n++; check(n > 3, name + ": held after " + std::to_string(n - 1) + " opens only"); }
+        if(name != "packs") for(const char* how : {"cached", "record gone", "name there"}) staleCase(k, how);
+        // (the last lock, and the packs' question for lost writes, come after everything but the last look at the name)
+        for(const std::string& at : {std::string("open:output.ims.partial:N:pause"), std::string(name == "packs" ? "sync:output.ims.partial:N:pauseafter" : "flock:output.ims.partial:N:pauseafter")}){
+            bool asItWas = false; for(n = 1; n < 30; n++){ std::string where = at; where.replace(where.find(":N:"), 3, ":" + std::to_string(n) + ":"); if(!replacedCase(k, where, asItWas)) break; }
+            check(n > 1 && asItWas, name + ", " + at + ": held " + std::to_string(n - 1) + " times, and another file that took the name at the last was " + (asItWas ? "kept" : "changed or renamed")); }
         // killed alone: nothing under the file's name, and it can run again
         for(int w : {1, 5, 20}){ const fs::path wd = gWork / "wd"; copyTree(k.done, wd);
             const int rc = step(finishArgs(wd), nullptr, "pwrite:output.ims:" + std::to_string(w) + ":kill"); std::string why;
@@ -295,7 +354,7 @@ static void probe(){
 static std::string firstBlob(const fs::path& idx, uint64_t& offset, uint64_t& size){
     std::string b; readBytes(idx, b); std::memcpy(&offset, b.data() + 24, 8); std::memcpy(&size, b.data() + 32, 8); return b; }
 static void missing(){
-    for(const std::string& name : {std::string("series"), std::string("tiles")}){
+    for(const std::string& name : {std::string("series"), std::string("float32"), std::string("tiles")}){
         const Kind k = makeKind(name); const fs::path wd = gWork / "wd"; std::string o, why; copyTree(k.done, wd);
         fs::path idx; for(const auto& e : fs::recursive_directory_iterator(wd)) if(e.path().extension() == ".idx" && (idx.empty() || e.path() < idx)) idx = e.path();
         uint64_t off = 0, size = 0; firstBlob(idx, off, size); check(size > 0 && off + size <= fs::file_size(wd / "output.ims.partial"), name + ": the first blob's place");
@@ -328,6 +387,10 @@ static void inputs(){
 #endif
         // changed after its task: the task that is done says so too
         rewrite(in / "A_t0.zarr", 6); rc = step(taskArgs(wd, all[0]), &o); check(rc == 1 && has(o, "A_t0.zarr"), name + ": a done task whose input was changed returns " + std::to_string(rc) + ": " + o);
+        // another size, the same time
+        { const fs::path in3 = gWork / "in3", w = gWork / "wd_size", meta = in3 / "A_t0.zarr" / ".zarray"; fs::remove_all(in3); writeInputs(in3); fs::remove_all(w); must(planArgs(name, w, in3));
+          const auto time = fs::last_write_time(meta); std::string b; readBytes(meta, b); writeBytes(meta, b + "\n"); fs::last_write_time(meta, time);
+          rc = step(taskArgs(w, all[0]), &o); check(rc == 1 && has(o, "A_t0.zarr") && has(o, "changed"), name + ": a task whose input has another size returns " + std::to_string(rc) + ": " + o); }
         // a plan without stamps
         fs::remove_all(wd); must(planArgs(name, wd, gIn)); dropStamps(wd); rc = step(planArgs(name, wd, gIn), &o); check(rc == 0, name + ": plan again on a plan without stamps: " + o);
         for(const Task& t : all) must(taskArgs(wd, t));
@@ -365,6 +428,24 @@ static void types(){
 }
 
 // ---------------- packs, and a finished workdir ----------------
+// The data of time point 0 again without its first chunk; false while the file does not have it yet.
+[[maybe_unused]] static bool dropChunk(const fs::path& file){
+    H5E_auto2_t f; void* e; H5Eget_auto2(H5E_DEFAULT, &f, &e); H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
+    const hid_t fapl = H5Pcreate(H5P_FILE_ACCESS); H5Pset_file_locking(fapl, false, true); H5Pset_libver_bounds(fapl, H5F_LIBVER_V18, H5F_LIBVER_V18);
+    const hid_t h = H5Fopen(file.string().c_str(), H5F_ACC_RDWR, fapl); H5Pclose(fapl);
+    const char* name = "/DataSet/ResolutionLevel 0/TimePoint 0/Channel 0/Data"; const hid_t d = h < 0 ? -1 : H5Dopen2(h, name, H5P_DEFAULT);
+    if(d < 0 && h >= 0) H5Fclose(h);
+    H5Eset_auto2(H5E_DEFAULT, f, e); if(d < 0) return false;
+    const hid_t space = H5Dget_space(d), type = H5Dget_type(d), dcpl = H5Dget_create_plist(d);
+    imsutil::registerLz4CopyOnly();   // (to create the dataset; the chunks are copied as they are)
+    hsize_t n = 0; H5Dget_num_chunks(d, H5S_ALL, &n); H5Ldelete(h, name, H5P_DEFAULT); const hid_t w = H5Dcreate2(h, name, type, space, H5P_DEFAULT, dcpl, H5P_DEFAULT);
+    bool ok = n > 1 && w >= 0;
+    for(hsize_t i = 1; i < n && ok; i++){ hsize_t at[3], size = 0; unsigned mask = 0; haddr_t addr; ok = H5Dget_chunk_info(d, H5S_ALL, i, at, &mask, &addr, &size) >= 0; std::vector<char> b((size_t)size);
+        uint32_t filters = 0; ok = ok && piwReadRawChunk(d, at, &filters, b.data(), b.size()) >= 0 && H5Dwrite_chunk(w, H5P_DEFAULT, filters, at, b.size(), b.data()) >= 0; }
+    H5Dclose(w); H5Dclose(d); H5Sclose(space); H5Tclose(type); H5Pclose(dcpl); ok = H5Fclose(h) >= 0 && ok;
+    if(!ok){ std::printf("cannot take a chunk out of %s\n", file.string().c_str()); std::exit(1); }
+    return true;
+}
 static void packs(){
     const Kind k = makeKind("packs"); const fs::path wd = gWork / "wd", out = wd / "output.ims"; std::string o, why;
     copyTree(k.done, wd); int rc = step(finishArgs(wd, true), &o); check(rc == 0 && has(o, "--verify") && same(k.ref, out, &why), "packs: finish --verify: " + o + why);
@@ -374,6 +455,12 @@ static void packs(){
         rc = step({cmd, wd.string(), out.string(), "--verify", "--threads", "2"}, &o); check(rc == 1 && has(o, "--verify: ") && !fs::exists(out), std::string("packs: ") + cmd + " --verify with a changed byte in a pack returns " + std::to_string(rc) + ": " + o);
     }
 #ifdef __linux__
+    // a chunk goes missing after the merge, before --verify opens the file
+    { bool opened = false; for(int n = 1; n < 12 && !opened; n++){ copyTree(k.done, wd); reset();
+          Step a; a.start(finishArgs(wd, true), "open:output.ims.partial:" + std::to_string(n) + ":pause"); if(!a.held()) break;
+          opened = dropChunk(wd / "output.ims.partial"); release(); a.end();
+          if(opened) check(a.rc == 1 && has(a.out, "does not have all of its chunks") && !fs::exists(out), "packs: finish --verify of a file without one of its chunks returns " + std::to_string(a.rc) + ": " + a.out); }
+      check(opened, "packs: the merged file was never held before --verify opened it"); }
     // two runs of one task: the first is held before it renames its pack, the second is killed as it begins to write
     fs::remove_all(wd); must(planArgs("packs", wd, gIn)); const std::vector<Task> all = tasksOf(wd); reset();
     Step a, b; a.start(taskArgs(wd, all[0]), "rename:.pack.tmp:1:pause"); check(a.held(), "packs: the first run of a task is held");
@@ -402,8 +489,12 @@ static void ended(){
     for(const char* cmd : {"finish", "monofinish"}){ rc = step({cmd, wd.string()}, &o); check(rc == 1 && has(o, (wd / "output.ims").string()), std::string(cmd) + " after its file was moved returns " + std::to_string(rc) + ": " + o); }
     fs::rename(gWork / "moved.ims", wd / "output.ims"); writeBytes(wd / "mono" / "finished", "relative.ims");   // 1.4.0 recorded a relative output as it was given
     rc = step(finishArgs(wd), &o); check(rc == 1 && has(o, "relative.ims") && has(o, "folder"), "a record of 1.4.0 that is relative to another folder: " + o);
+    // a relative output is recorded with its folder
+    { copyTree(k.done, wd); const fs::path here = fs::current_path(); fs::current_path(wd); rc = step({"finish", wd.string(), "rel.ims"}, &o); fs::current_path(here);
+      check(rc == 0 && fs::exists(wd / "rel.ims"), "finish to a relative output: " + o);
+      rc = step({"finish", wd.string(), (wd / "rel.ims").string()}, &o); check(rc == 0 && has(o, "already finished"), "finish again from another folder: " + o); }
     // HDF5 locks the files it opens when this tells it to: not against the finish's own lock
-    for(const std::string& name : {std::string("series"), std::string("tiles"), std::string("packs")}){ const Kind q = makeKind(name);
+    for(const std::string& name : {std::string("series"), std::string("float32"), std::string("tiles"), std::string("packs")}){ const Kind q = makeKind(name);
         for(const char* e : {"TRUE", "BEST_EFFORT"}) for(const bool verify : {false, true}){
             const fs::path w = gWork / "wd_env"; std::string why; copyTree(q.done, w); setenv("HDF5_USE_FILE_LOCKING", e, 1);
             rc = step(finishArgs(w, verify), &o); unsetenv("HDF5_USE_FILE_LOCKING");
@@ -416,15 +507,35 @@ static void outputs(){
     fs::remove_all(dir); fs::create_directories(dir / "parts"); copyTree(packed.done, pk);
     for(int t = 0; t < 3; t++) must({"combineone", packed.done.string(), std::to_string(t), "0", (dir / "parts" / ("part_t" + std::to_string(t) + "_c0.ims")).string()});
     struct Command { const char* name; std::function<Args(const fs::path&)> args; };
+    const auto convertArgs = [](const fs::path& in, const fs::path& f){ const std::string p = f.parent_path().string();
+        return Args{"-r", "zarr", "-F", in.string(), "-P", "A_", "-o", p.empty() ? "." : p, "-n", f.stem().string()}; };
     const std::vector<Command> commands = {
         {"finish of the packs store", [&](const fs::path& f){ return Args{"finish", pk.string(), f.string()}; }},
         {"monitor of the packs store", [&](const fs::path& f){ return Args{"monitor", pk.string(), f.string()}; }},
         {"combineone", [&](const fs::path& f){ return Args{"combineone", pk.string(), "0", "0", f.string()}; }},
         {"link", [&](const fs::path& f){ return Args{"link", pk.string(), f.string(), "parts"}; }},
         {"linkparts", [&](const fs::path& f){ return Args{"linkparts", pk.string(), f.string(), "parts"}; }},
-        {"the conversion", [&](const fs::path& f){ const std::string p = f.parent_path().string(), s = f.stem().string(); return Args{"-r", "zarr", "-F", gIn.string(), "-P", "A_", "-o", p.empty() ? "." : p, "-n", s}; }},
+        {"the conversion of uint16", [&](const fs::path& f){ return convertArgs(gIn, f); }},
+        {"the conversion of float32", [&](const fs::path& f){ return convertArgs(gFloat, f); }},
+        {"the conversion of uint32", [&](const fs::path& f){ return convertArgs(gUint32, f); }},
         {"finish of the single file", [&](const fs::path& f){ return Args{"finish", (gWork / "wd_single").string(), f.string()}; }},
     };
+#ifdef __linux__
+    // Another conversion has just made the partial file, as NFS 3 does, without permissions, and sets them between this
+    // one's open and its look at them, whether that is the first open or a later one (engineTest has it without the hook).
+    // With the direct engine: a conversion that ImarisWriter writes (PIW_ENGINE=iw) is not kept apart from another.
+    const char* set = getenv("PIW_ENGINE"); const std::string engine = set ? set : ""; unsetenv("PIW_ENGINE");
+    if(geteuid() != 0) for(const char* nth : {"1", "2", "3"}){
+        reset(); const fs::path file = dir / "x.ims.partial"; const int fd = open(file.string().c_str(), O_RDWR | O_CREAT | O_EXCL, 0); struct stat x{}, y{};
+        check(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0 && fstat(fd, &x) == 0, "a file without permissions");
+        Step a; a.start(commands[5].args(dir / "x.ims"), std::string("open:x.ims.partial:") + nth + ":pauseafter"); const std::string label = std::string("a conversion over the file of one that sets its permissions after open ") + nth;
+        check(a.held(), label + ": not held"); fchmod(fd, 0640); release(); a.end();
+        check(a.rc == 1 && has(a.out, "another conversion is writing it"), label + ", returns " + std::to_string(a.rc) + ": " + a.out);
+        check(stat(file.string().c_str(), &y) == 0 && x.st_ino == y.st_ino && (y.st_mode & 0777) == 0640, label + ": it was replaced or its permissions changed");
+        close(fd); fs::remove(file);
+    }
+    reset(); if(set) setenv("PIW_ENGINE", engine.c_str(), 1);
+#endif
     for(const Command& c : commands){
         const std::string name = c.name; const bool own = name == "finish of the single file"; const fs::path mine = gWork / "wd_single";
         // (link and linkparts look for the parts beside the output)
@@ -461,7 +572,8 @@ int main(int argc, char** argv){
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if(argc < 3){ std::fprintf(stderr, "usage: %s <parallelimariswriter> <workdir> [part ...]\n", argv[0]); return 2; }
     unsetenv("PIW_STORE"); unsetenv("PIW_CLAIM"); unsetenv("PIW_CHUNK_BYTES");
-    gSelf = fs::absolute(argv[0]).string(); gWork = fs::absolute(argv[2]); gIn = gWork / "in"; fs::remove_all(gWork); writeInputs(gIn);
+    gSelf = fs::absolute(argv[0]).string(); gWork = fs::absolute(argv[2]); gIn = gWork / "in"; gFloat = gWork / "in_float32"; gUint32 = gWork / "in_uint32";
+    fs::remove_all(gWork); writeInputs(gIn); writeInputs<float>(gFloat, "<f4"); writeInputs<uint32_t>(gUint32, "<u4");
     const std::vector<std::pair<std::string, void (*)()>> parts = {
 #ifdef __linux__
         {"races", races}, {"probe", probe},
