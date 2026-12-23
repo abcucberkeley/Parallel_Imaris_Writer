@@ -373,6 +373,7 @@ template<class T> static Status workTileT(const Manifest& m,const std::string& w
         const bpSize lo[3]={m.org[0]+to[0],m.org[1]+to[1],m.org[2]+to[2]}, hi[3]={m.org[0]+ex,m.org[1]+ey,m.org[2]+ez}; void* got=NULL;
         const Status rs=readZarrRegion(zarrAt(m,c,t),m.dtype,lo,hi,&got); if(!rs.ok()) return rs;
         Vox<T> reg((T*)got,free);
+        if(!m.stamps.empty()){ const Status is=checkInput(zarrAt(m,c,t),m.stamps[(size_t)c*m.nT+t]); if(!is.ok()) return is; }   // written again while it was read?
         if(rx==td[0]&&ry==td[1]&&rz==td[2]) tile=std::move(reg);   // the whole tile is inside the image
         else { tile=newVox<T>(nv); if(!tile) return Status::fail("out of memory");
             for(bpSize z=0;z<rz;z++) for(bpSize y=0;y<ry;y++) memcpy(tile.get()+(size_t)(y*td[0]+z*td[0]*td[1]),reg.get()+(size_t)(y*rx+z*rx*ry),(size_t)rx*sizeof(T)); }
@@ -463,6 +464,8 @@ static Status workTiles(const Manifest& m,const std::string& wd,int r,long index
     }
     const long last=count>jobs-index?jobs:index+count, perCT=tilesPerCT(m.lev[r]);
     for(long i=index;i<last;i++){
+        const size_t in=(size_t)(i/perCT);   // the tile's input, as m.zarrs lists them
+        if(r==0&&(i==index||i%perCT==0)&&!m.stamps.empty()){ Status is=checkInput(m.zarrs[in],m.stamps[in]); if(!is.ok()) return is; }
         if(skipDone){ const int c=(int)(i/((long)m.nT*perCT)); const long rem=i%((long)m.nT*perCT);
             if(tileDone(m,wd,r,c,(int)(rem/perCT),rem%perCT)) continue; }
         std::string line; Status s=workTile(m,wd,r,i,line); if(!s.ok()) return s;
@@ -884,7 +887,7 @@ static std::string sampleType(std::string t){
     if(!t.empty()&&(t[0]=='<'||t[0]=='>'||t[0]=='|')) t.erase(0,1);
     return t=="u1"?"uint8":t=="u2"?"uint16":t=="u4"?"uint32":t=="f4"?"float32":"";
 }
-struct ZarrInfo { uint64_t ndims=0,shape[3]={0,0,0},elem=0; std::string dtype,error; };
+struct ZarrInfo { uint64_t ndims=0,shape[3]={0,0,0},elem=0; std::string dtype,error; InputStamp stamp; };
 static ZarrInfo zarrInfo(const std::string& path){
     ZarrInfo i;
     try{ zarr Z(path.c_str()); i.ndims=Z.get_ndims(); i.elem=Z.dtypeBytes(); i.dtype=Z.get_dtype();
@@ -892,6 +895,7 @@ static ZarrInfo zarrInfo(const std::string& path){
     catch(const std::string& e){ i.error="cannot open "+path+": "+e; }
     catch(const std::exception& e){ i.error="cannot open "+path+": "+e.what(); }
     catch(...){ i.error="cannot open "+path; }
+    i.stamp=inputStamp(path);
     return i;
 }
 // Sets the plan's shape and sample type from its first zarr; every other one must have the same (the converter's rule).
@@ -918,7 +922,16 @@ static Status readInputs(Manifest& m){
         if(type(i)!=type(f)) return Status::fail(p+" has sample type "+type(i)+" but "+first+" has "+type(f)+"; every input must have the same sample type");
         if(size(i)!=size(f)) return Status::fail(p+" is "+size(i)+" but "+first+" is "+size(f)+"; every input must have the same size"); }
     m.X=f.shape[0]; m.Y=f.shape[1]; m.Z=f.shape[2]; m.elem=f.elem; m.dtype=sampleType(f.dtype);
+    for(const ZarrInfo& i:in) m.stamps.push_back(i.stamp);
     return Status();
+}
+// Whether a workdir holds tiles or parts (their packs, sidecars or histograms).
+static bool holdsWork(const std::string& wd){
+    bool found=false;
+    for(const std::string& f:{wd+"/chunks",monoClaimsDir(wd)}){ const std::unique_ptr<DIR,int(*)(DIR*)> d(opendir(f.c_str()),closedir); if(!d) continue; struct dirent* e;
+        while(!found&&(e=readdir(d.get()))){ const std::string n=e->d_name; const size_t p=n.rfind('.'); const std::string x=p==std::string::npos?"":n.substr(p);
+            found=x==".pack"||x==".idx"||x==".hist"||x==".fhist"; } }
+    return found;
 }
 static int doSetup(int argc,char** argv){
     std::string folder=argv[2],patterns=argv[3],wd=argv[4];
@@ -975,7 +988,11 @@ static int doSetup(int argc,char** argv){
     bpSize chunkBytes=chunkBudgetBytes();   // only the BLOCK budget changes; the pyramid (level count) is unchanged
     m.lev=makeLevels(m.X,m.Y,m.Z,m.elem,cap,chunkBytes,(bpSize)m.nT);   // the block layout of an nT-timepoint file
     s=makeDirs(wd+"/chunks"); if(!s.ok()) return fail(s);
-    s=writeManifest(wd,m); if(!s.ok()) return fail(s);
+    // tiles or parts of another manifest would go into this one's file; the same setup again changes nothing
+    std::vector<uint8_t> have; const std::string mp=wd+"/manifest.json"; const bool keep=readFileBytes(mp,have)&&holdsWork(wd);
+    if(keep){ const std::string other=otherManifest(mp,have,manifestText(m));
+        if(!other.empty()) return fail(wd+" holds tiles or parts: "+other); }
+    else{ s=writeManifest(wd,m); if(!s.ok()) return fail(s); }
     long total=0; printf("setup: %llux%llux%llu elem=%llu, %d channels, %d timepoints, %zu levels, %s store\n",(unsigned long long)m.X,(unsigned long long)m.Y,(unsigned long long)m.Z,(unsigned long long)m.elem,m.nC,m.nT,m.lev.size(),
                          m.store=="mono"?"single-file":"packs");
     printf("  workdir: %s\n  tile: %llu,%llu,%llu voxels\n  chunk budget %llu bytes -> L0 block %llu,%llu,%llu voxels\n",wd.c_str(),(unsigned long long)cap[0],(unsigned long long)cap[1],(unsigned long long)cap[2],(unsigned long long)chunkBytes,(unsigned long long)m.lev[0].block[0],(unsigned long long)m.lev[0].block[1],(unsigned long long)m.lev[0].block[2]);

@@ -112,6 +112,7 @@ struct PlanFile {
     std::vector<piw::ClusterStage> stages;
     long tilesPerTask=1;
     piw::ConvertOptions convert;             // series: the conversion of every task (files[c][t]; no metadata)
+    std::vector<imscore::InputStamp> stamps; // series: every input's when it was planned (none: a plan of 1.4.0)
     imscore::Manifest tiles;                 // tiles: setup's manifest
 };
 std::vector<piw::ClusterStage> tileStages(const imscore::Manifest& m,long perTask){
@@ -163,6 +164,7 @@ Status readPlanFile(const std::string& workdir,PlanFile& pf){
         for(auto& ch:c.at("files")){ std::vector<std::string> v; for(auto& f:ch) v.push_back(f.get<std::string>()); o.files.push_back(v); }
         if((int)o.files.size()!=pf.nC) return Status(Code::InvalidArgument,p+": convert.files does not list "+std::to_string(pf.nC)+" channels");
         for(const std::vector<std::string>& v:o.files) if((int)v.size()!=pf.nT) return Status(Code::InvalidArgument,p+": convert.files does not list "+std::to_string(pf.nT)+" timepoints per channel");
+        pf.stamps=imscore::readStamps(j,pf.nC,pf.nT);
         for(int a=0;a<3;a++) o.voxelSize[a]=c.at("voxelSize").at(a).get<float>();
         o.hasBoundingBox=getU64s(c,"boundingBox",6,o.boundingBox);
         o.hasBlockSize=getU64s(c,"blockSize",3,o.blockSize);
@@ -315,6 +317,10 @@ Status seriesTask(const PlanFile& pf,long index,const piw::ClusterTaskOptions& o
     bool sealed=false, finished=false; std::string ff;
     Status s=journalState(pf.wd,sealed,finished,ff); if(!s.ok()) return s;
     if(sealed) return Status(Code::InvalidArgument,"the single file in "+pf.wd+" was already finished (claims journal sealed): no more tasks can run");
+    const auto inputAsPlanned=[&]{ if(pf.stamps.empty()) return Status();
+        const imscore::Status is=imscore::checkInput(pf.convert.files[(size_t)c][(size_t)t],pf.stamps[(size_t)c*pf.nT+t]);
+        return is.ok()?Status():Status(Code::InvalidArgument,is.message); };
+    s=inputAsPlanned(); if(!s.ok()) return s;
     if(partDone(pf.wd,t,c)){ res.skipped=true; return Status(); }
     const int T=threadsOf(o.numThreads);
     piw::ConvertOptions co=pf.convert;   // one (timepoint, channel); the metadata is the finisher's
@@ -351,6 +357,7 @@ Status seriesTask(const PlanFile& pf,long index,const piw::ClusterTaskOptions& o
     }
     res.convertSeconds=seconds()-t0;
     if(!s.ok()) return Status(s.code,"converting (t="+std::to_string(t)+", c="+std::to_string(c)+"): "+s.message);
+    s=inputAsPlanned(); if(!s.ok()) return s;   // written again while it was read?
     const double tp=seconds();
     piw::MonoPlaceOptions po; po.workdir=pf.wd; po.timepoint=t; po.channel=c; po.partFile=part; po.numThreads=T;
     s=piw::monoPlace(po,&res.place);
@@ -370,6 +377,10 @@ Status tilesTask(const PlanFile& pf,int r,long index,const piw::ClusterTaskOptio
 #endif
     const imscore::Manifest& m=pf.tiles; const long jobs=imscore::jobsAtLevel(m,r);
     const long first=index*pf.tilesPerTask, count=std::min(pf.tilesPerTask,jobs-first);
+    if(r==0&&!m.stamps.empty()){   // the inputs of these tiles, in (channel, timepoint) order as the tiles; asked for done ones too
+        const long perCT=imscore::tilesPerCT(m.lev[0]);
+        for(long k=first/perCT;k<=(first+count-1)/perCT;k++){ imscore::Status is=imscore::checkInput(m.zarrs[(size_t)k],m.stamps[(size_t)k]);
+            if(!is.ok()) return Status(Code::InvalidArgument,is.message); } }
     bool all=true;
     for(long i=first;i<first+count;i++){ res.owners.push_back(tileOwnerOf(m,r,i)); all=all&&tileDone(m,pf.wd,r,i); }
     if(all){ res.skipped=true; return Status(); }
@@ -378,7 +389,8 @@ Status tilesTask(const PlanFile& pf,int r,long index,const piw::ClusterTaskOptio
 
 // ---------------- plan ----------------
 // The text of a series plan's manifest.
-std::string seriesManifest(const piw::ConvertOptions& co,const uint64_t size[3],piw::DataType type,int levels,const imsmeta::Metadata& md,const std::vector<piw::ClusterStage>& stages){
+std::string seriesManifest(const piw::ConvertOptions& co,const uint64_t size[3],piw::DataType type,int levels,const imsmeta::Metadata& md,const std::vector<piw::ClusterStage>& stages,
+                           const std::vector<imscore::InputStamp>& stamps){
     ordered_json j=imscore::jsonObject(); const imscore::JsonGuard<ordered_json> guard(j);
     const int nC=(int)co.files.size(), nT=(int)co.files[0].size();
     const bool zyx=co.inputAxes==piw::InputAxes::ZYX;   // the image's y, x, z: input axes 0, 1, 2 (zyx: 1, 2, 0)
@@ -402,6 +414,7 @@ std::string seriesManifest(const piw::ConvertOptions& co,const uint64_t size[3],
     for(const std::vector<std::string>& ch:co.files){ ordered_json a=ordered_json::array(); const imscore::JsonGuard<ordered_json> guardA(a); for(const std::string& f:ch) a.push_back(f); fs.push_back(std::move(a)); }
     c["files"]=std::move(fs);
     j["convert"]=std::move(c);
+    j["inputStamps"]=imscore::stampsJson(stamps,nC,nT);
     j["metadata"]=imscore::metadataJson(md);
     return j.dump(2)+"\n";
 }
@@ -420,6 +433,8 @@ Status planValidated(const piw::ClusterPlanOptions& o,piw::ClusterPlan* plan){
     uint64_t size[3]={0,0,0}; piw::DataType type=piw::DataType::UInt16; imsmeta::Metadata md;
     Status s=piw::detail::inspectConversion(co,size,type,md); if(!s.ok()) return s;
     const int nC=(int)co.files.size(), nT=(int)co.files[0].size();
+    std::vector<imscore::InputStamp> stamps((size_t)nC*nT);   // after the check, which opened every input
+    forEachIndex(stamps.size(),16,[&](size_t i){ stamps[i]=imscore::inputStamp(co.files[i/(size_t)nT][i%(size_t)nT]); });
     std::string text, store; std::vector<piw::ClusterStage> stages; int levels=0; long perTask=1;
     imscore::Manifest m;
     if(o.kind=="series"){
@@ -430,7 +445,7 @@ Status planValidated(const piw::ClusterPlanOptions& o,piw::ClusterPlan* plan){
         const imscore::bpSize eb=imscore::elemOfDtype(typeName(type));
         std::vector<imscore::Vec3> sz=imscore::GetOptimalImagePyramid((1024*1024)/eb,{size[0],size[1],size[2]},true); levels=(int)sz.size();
         piw::ClusterStage st; st.name="convert"; st.tasks=(long)nT*nC; stages.push_back(st);
-        text=seriesManifest(co,size,type,levels,md,stages); store="mono";
+        text=seriesManifest(co,size,type,levels,md,stages,stamps); store="mono";
     }
     else{
         if(co.reader!="zarr") return Status(Code::Unsupported,"a tile plan reads Zarr input only");
@@ -452,6 +467,7 @@ Status planValidated(const piw::ClusterPlanOptions& o,piw::ClusterPlan* plan){
         m.nC=nC; m.nT=nT; m.X=size[0]; m.Y=size[1]; m.Z=size[2]; m.dtype=typeName(type); m.elem=imscore::elemOfDtype(m.dtype); m.store=store; m.meta=md;
         for(int a=0;a<3;a++){ m.vox[a]=co.voxelSize[a]; m.cap[a]=(imscore::bpSize)o.tileSize[a]; m.org[a]=co.hasBoundingBox?co.boundingBox[a]:0; }
         m.zarrs.resize((size_t)nC*nT); for(int c=0;c<nC;c++) for(int t=0;t<nT;t++) m.zarrs[(size_t)c*nT+t]=co.files[(size_t)c][(size_t)t];
+        m.stamps=stamps;
         const uint64_t cb=o.chunkBytes?o.chunkBytes:imscore::chunkBudgetBytes();
         m.lev=imscore::makeLevels(m.X,m.Y,m.Z,m.elem,m.cap,(imscore::bpSize)cb,(imscore::bpSize)nT);
         levels=(int)m.lev.size(); perTask=o.tilesPerTask; stages=tileStages(m,perTask);
@@ -463,7 +479,8 @@ Status planValidated(const piw::ClusterPlanOptions& o,piw::ClusterPlan* plan){
     const std::string mp=wd+"/manifest.json";
     std::vector<uint8_t> have;
     if(imscore::readFileBytes(mp,have)){
-        if(std::string(have.begin(),have.end())!=text) return Status(Code::InvalidArgument,mp+" already exists with another plan (use a new workdir)");
+        const std::string other=imscore::otherManifest(mp,have,text);
+        if(!other.empty()) return Status(Code::InvalidArgument,other);
     }
     else{
         imscore::Status ms=imscore::makeDirs(wd); if(!ms.ok()) return Status(Code::WriteFailed,ms.message);

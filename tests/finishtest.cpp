@@ -5,6 +5,9 @@
 //            with --verify, is held up: with file locks, and without them (as on a file system that has none). Whatever
 //            each of them returns, one that returns 0 left a right file, a finish afterwards ends with a right file, and
 //            a second finish that is refused says so. A merge that is killed leaves nothing under the file's name.
+//   inputs : an input that is written again after the plan: plan, its task (also when it is done already) and worker
+//            refuse it, naming it; the other tasks run. Plans without the inputs' stamps (1.4.0's) work, also with plan
+//            again. setup keeps a workdir's tiles from another setup's; the same setup again goes on.
 //
 //   usage: finishTest <parallelimariswriter (not used)> <workdir> [part ...]
 // The program runs itself for each step (piw::runCli), on Linux with a hook in the calls that touch files. Exit 0 = pass,
@@ -197,6 +200,9 @@ static std::vector<Task> tasksOf(const fs::path& wd){
 static Args taskArgs(const fs::path& wd, const Task& t){ return {"task", wd.string(), t.stage, std::to_string(t.index), "--threads", "2"}; }
 // (the output is named: a copied workdir's plan names the original's)
 static Args finishArgs(const fs::path& wd, bool verify = false){ Args a = {"finish", wd.string(), (wd / "output.ims").string(), "--threads", "2"}; if(verify) a.push_back("--verify"); return a; }
+static void changeManifest(const fs::path& wd, const std::function<void(nlohmann::ordered_json&)>& f){
+    std::string b; readBytes(wd / "manifest.json", b); nlohmann::ordered_json j = nlohmann::ordered_json::parse(b); f(j); writeBytes(wd / "manifest.json", j.dump(1) + "\n"); }
+static void dropStamps(const fs::path& wd){ changeManifest(wd, [](nlohmann::ordered_json& j){ j.erase("inputStamps"); }); }
 // A workdir of each kind with every task done, and its file.
 struct Kind { std::string name; fs::path done, ref; };
 static Kind makeKind(const std::string& name){
@@ -253,6 +259,44 @@ static void races(){
 }
 #endif
 
+// ---------------- inputs ----------------
+static void rewrite(const fs::path& zarrPath, int seed){   // the same shape and type; its time as one minute later
+    writeZarr<uint16_t>(zarrPath, seed, "<u2"); struct stat s; const std::string f = (zarrPath / ".zarray").string();
+    stat(f.c_str(), &s); struct utimbuf t; t.actime = s.st_atime; t.modtime = s.st_mtime + 60; utime(f.c_str(), &t); }
+static void inputs(){
+    for(const std::string& name : {std::string("series"), std::string("tiles"), std::string("packs")}){
+        const Kind k = makeKind(name); const fs::path in = gWork / "in2", wd = gWork / "wd"; std::string o, why; fs::remove_all(in); writeInputs(in); fs::remove_all(wd);
+        must(planArgs(name, wd, in)); const std::vector<Task> all = tasksOf(wd);
+        must(taskArgs(wd, all[0])); must(planArgs(name, wd, in));   // the same plan again
+        rewrite(in / "A_t1.zarr", 5);
+        int rc = step(planArgs(name, wd, in), &o); check(rc == 1 && has(o, "A_t1.zarr") && has(o, "new workdir"), name + ": plan again after an input was changed returns " + std::to_string(rc) + ": " + o);
+        int refused = 0, done = 0;
+        for(const Task& t : all) if(t.stage == all[0].stage){ rc = step(taskArgs(wd, t), &o); if(rc == 0) done++; else { check(rc == 1 && has(o, "A_t1.zarr") && has(o, "new workdir"), name + ": the task of a changed input says: " + o); refused++; } }
+        check(refused * 3 == refused + done && refused > 0, name + ": of the first stage's tasks " + std::to_string(refused) + " refused a changed input and " + std::to_string(done) + " ran");
+#ifdef __linux__
+        // changed while its task reads it: the last look at its metadata file is after that (a tile task has two before)
+        { const fs::path in3 = gWork / "in3", w = gWork / "wd_read"; fs::remove_all(in3); writeInputs(in3); fs::remove_all(w); must(planArgs(name, w, in3)); reset();
+          Step a; a.start(taskArgs(w, all[0]), std::string("open:A_t0.zarr/.zarray:") + (name == "series" ? "2" : "3") + ":pause"); check(a.held(), name + ": the task is held after it has read its input");
+          rewrite(in3 / "A_t0.zarr", 8); release(); a.end(); check(a.rc == 1 && has(a.out, "A_t0.zarr") && has(a.out, "changed"), name + ": a task whose input was changed while it read returns " + std::to_string(a.rc) + ": " + a.out); }
+#endif
+        // changed after its task: the task that is done says so too
+        rewrite(in / "A_t0.zarr", 6); rc = step(taskArgs(wd, all[0]), &o); check(rc == 1 && has(o, "A_t0.zarr"), name + ": a done task whose input was changed returns " + std::to_string(rc) + ": " + o);
+        // a plan without stamps
+        fs::remove_all(wd); must(planArgs(name, wd, gIn)); dropStamps(wd); rc = step(planArgs(name, wd, gIn), &o); check(rc == 0, name + ": plan again on a plan without stamps: " + o);
+        for(const Task& t : all) must(taskArgs(wd, t));
+        rc = step(finishArgs(wd), &o); check(rc == 0 && same(k.ref, wd / "output.ims", &why), name + ": a plan without stamps: " + o + why);
+        if(name == "series") continue;
+        // setup and worker
+        fs::remove_all(in); writeInputs(in); fs::remove_all(wd); const fs::path other = gWork / "in3"; fs::remove_all(other); writeInputs(other);
+        const auto setup = [&](const fs::path& from){ return Args{"setup", from.string(), "A_", wd.string(), "128,140,56", "0.1,0.1,0.3", "--store", name == "packs" ? "packs" : "mono", "--start-time", "2024-05-06 07:08:09"}; };
+        must(setup(other)); must(setup(in)); must({"worker", wd.string(), "0", "0"});   // nothing placed yet: another one may take the workdir
+        std::string before, now; readBytes(wd / "manifest.json", before);
+        rc = step(setup(in), &o); readBytes(wd / "manifest.json", now); check(rc == 0 && now == before, name + ": the same setup again: " + o);
+        rc = step(setup(other), &o); readBytes(wd / "manifest.json", now); check(rc == 1 && has(o, "holds tiles") && now == before, name + ": setup of another folder in a used workdir returns " + std::to_string(rc) + ": " + o);
+        rewrite(in / "A_t1.zarr", 7); rc = step(setup(in), &o); check(rc == 1 && has(o, "A_t1.zarr"), name + ": setup after an input was changed: " + o);
+        rc = step({"worker", wd.string(), "0", "0", "1000"}, &o); check(rc == 1 && has(o, "A_t1.zarr"), name + ": worker of a changed input returns " + std::to_string(rc) + ": " + o);
+    }
+}
 
 
 int main(int argc, char** argv){
@@ -267,9 +311,9 @@ int main(int argc, char** argv){
     gSelf = fs::absolute(argv[0]).string(); gWork = fs::absolute(argv[2]); gIn = gWork / "in"; fs::remove_all(gWork); writeInputs(gIn);
     const std::vector<std::pair<std::string, void (*)()>> parts = {
 #ifdef __linux__
-        {"races", races}
+        {"races", races},
 #endif
-        };
+        {"inputs", inputs}};
     for(const auto& p : parts){
         bool wanted = argc == 3; for(int i = 3; i < argc; i++) wanted = wanted || p.first == argv[i];
         if(!wanted) continue;

@@ -38,6 +38,10 @@
 #include <utility>
 #include <sys/stat.h>
 #include "piwfile.h"
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #ifdef _WIN32
 #include <direct.h>
 #endif
@@ -346,7 +350,10 @@ struct Lev { Vec3 size, block, nch, tb, nt; };   // tb = tile size in blocks; nt
 // before the field existed are "packs"). org: the image's first voxel in every zarr (a plan's bounding box; X, Y, Z
 // = the box's size), written as "origin" only when not 0. dtype: the sample type (uint8, uint16, uint32 or float32),
 // written as "dataType" only when not uint16 (manifests without it: from elem, 4 bytes = float32 as imsDtype).
-struct Manifest { std::vector<std::string> zarrs; int nC=1,nT=1; bpSize X,Y,Z,elem; float vox[3]; bpSize cap[3]={0,0,0}; std::vector<Lev> lev; imsmeta::Metadata meta; std::string store="packs"; bpSize org[3]={0,0,0}; std::string dtype="uint16"; };
+// stamps: every zarr's InputStamp when the manifest was written (none: a manifest of 1.4.0 or older). planned: plan's
+// manifest (its org and size may be a box of the zarrs); setup's size is the zarrs' own.
+struct InputStamp { int64_t size=-1, mtime=0; };   // size -1: not known
+struct Manifest { std::vector<std::string> zarrs; int nC=1,nT=1; bpSize X,Y,Z,elem; float vox[3]; bpSize cap[3]={0,0,0}; std::vector<Lev> lev; imsmeta::Metadata meta; std::string store="packs"; bpSize org[3]={0,0,0}; std::string dtype="uint16"; std::vector<InputStamp> stamps; bool planned=false; };
 // The sample type of elem-byte samples when nothing else says (imsDtype's choice)
 inline std::string dtypeOfElem(bpSize elem){ return elem==1?"uint8":elem==4?"float32":"uint16"; }
 inline bpSize elemOfDtype(const std::string& t){ return t=="uint8"?1:t=="uint16"?2:(t=="uint32"||t=="float32")?4:0; }
@@ -400,6 +407,68 @@ inline Status readMetadataJson(const nlohmann::json& md,int nC,int nT,imsmeta::M
         return Status::fail("the metadata lists do not match "+std::to_string(nC)+" channels and "+std::to_string(nT)+" timepoints");
     return Status();
 }
+// An input's size and time of change: the file's, or those of a Zarr's metadata file. Whole seconds: some file systems
+// keep no more, but show more to the machine that has just written the file. Opened, not only asked for: a network file
+// system answers a stat from its cache.
+inline InputStamp inputStamp(const std::string& path){
+    InputStamp r;
+    for(const char* name:{"","/.zarray","/zarr.json"}){ struct stat s; const std::string p=path+name;
+#ifdef _WIN32
+        const bool ok=stat(p.c_str(),&s)==0;
+#else
+        const int fd=::open(p.c_str(),O_RDONLY|O_CLOEXEC|O_NONBLOCK); if(fd<0) continue;
+        const bool ok=fstat(fd,&s)==0; ::close(fd);
+#endif
+        if(ok&&(s.st_mode&S_IFMT)==S_IFREG){ r.size=(int64_t)s.st_size; r.mtime=(int64_t)s.st_mtime; break; } }
+    return r;
+}
+// Whether an input still is the one that was planned. One that is gone is left to its reader.
+inline Status checkInput(const std::string& path,const InputStamp& planned){
+    if(planned.size<0) return Status();
+    const InputStamp now=inputStamp(path);
+    if(now.size<0||(now.size==planned.size&&now.mtime==planned.mtime)) return Status();
+    const auto text=[](const InputStamp& s){ return std::to_string(s.size)+" bytes, time "+std::to_string(s.mtime); };
+    return Status::fail("the input "+path+" was changed after this workdir was planned (tasks done before have its old images): plan in a new workdir. "
+                        "It had "+text(planned)+", and has "+text(now)+"; if only its time was changed, set that back (touch -d @"+std::to_string(planned.mtime)+") and go on");
+}
+// The manifest's "inputStamps": [size, time] per channel and timepoint, as "zarrs"; older versions pass over it.
+inline nlohmann::ordered_json stampsJson(const std::vector<InputStamp>& v,int nC,int nT){
+    using nlohmann::ordered_json; ordered_json a=ordered_json::array(); const JsonGuard<ordered_json> guard(a);
+    for(int c=0;c<nC;c++){ ordered_json ch=ordered_json::array(); const JsonGuard<ordered_json> guardCh(ch);
+        for(int t=0;t<nT;t++){ const InputStamp& s=v[(size_t)c*nT+t]; ordered_json p=ordered_json::array(); const JsonGuard<ordered_json> guardP(p);
+            p.push_back((long long)s.size); p.push_back((long long)s.mtime); ch.push_back(std::move(p)); }
+        a.push_back(std::move(ch)); }
+    return ordered_json(std::move(a));
+}
+// (throws nlohmann's exceptions on a malformed one; empty when there is none)
+inline std::vector<InputStamp> readStamps(const nlohmann::json& j,int nC,int nT){
+    std::vector<InputStamp> v; if(!j.contains("inputStamps")) return v;
+    v.resize((size_t)nC*nT);
+    for(int c=0;c<nC;c++) for(int t=0;t<nT;t++){ const auto& e=j.at("inputStamps").at((size_t)c).at((size_t)t); InputStamp& s=v[(size_t)c*nT+t];
+        s.size=e.at(0).get<int64_t>(); s.mtime=e.at(1).get<int64_t>(); }
+    return v;
+}
+// Whether the manifest have (its text) is the one of text, but for stamps that an older version did not write: "", or why not.
+inline std::string otherManifest(const std::string& path,const std::vector<uint8_t>& have,const std::string& text){
+    if(std::string(have.begin(),have.end())==text) return std::string();
+    const std::string other=path+" already exists with another plan (use a new workdir)";
+    try{
+        nlohmann::json a, b; const JsonGuard<nlohmann::json> guardA(a), guardB(b); parseJson(have,a); parseJson(std::vector<uint8_t>(text.begin(),text.end()),b);
+        const auto inputs=[](const nlohmann::json& j)->const nlohmann::json&{ return j.contains("zarrs")?j.at("zarrs"):j.at("convert").at("files"); };
+        const nlohmann::json& files=inputs(a);
+        if(files==inputs(b)){
+            const int nC=(int)files.size(), nT=nC?(int)files.at(0).size():0;
+            const std::vector<InputStamp> x=readStamps(a,nC,nT), y=readStamps(b,nC,nT);
+            for(size_t i=0;i<x.size()&&i<y.size();i++) if(x[i].size>=0&&(x[i].size!=y[i].size||x[i].mtime!=y[i].mtime))
+                return "the input "+files.at(i/(size_t)nT).at(i%(size_t)nT).get<std::string>()+" was changed after "+path+" was written: plan in a new workdir";
+        }
+        const auto within=[](const nlohmann::json& j,const nlohmann::json& k){   // every field of j but the stamps is k's too
+            for(auto it=j.begin();it!=j.end();++it) if(it.key()!="inputStamps"&&(!k.contains(it.key())||k.at(it.key())!=it.value())) return false;
+            return true; };
+        return within(a,b)&&within(b,a)?std::string():other;
+    }catch(const std::bad_alloc&){ throw; }   // not another plan
+    catch(const std::exception&){ return other; }
+}
 // The text of manifest.json; extra: more fields (a plan's), written first.
 inline std::string manifestText(const Manifest& m,const nlohmann::ordered_json* extra=NULL){
     using nlohmann::ordered_json; ordered_json j=jsonObject(); const JsonGuard<ordered_json> guard(j);
@@ -425,6 +494,7 @@ inline std::string manifestText(const Manifest& m,const nlohmann::ordered_json* 
     ordered_json zs=ordered_json::array(); const JsonGuard<ordered_json> guardZs(zs);
     for(int c=0;c<m.nC;c++){ ordered_json ch=ordered_json::array(); const JsonGuard<ordered_json> guardCh(ch); for(int t=0;t<m.nT;t++) ch.push_back(zarrAt(m,c,t)); zs.push_back(std::move(ch)); }
     j["zarrs"]=std::move(zs);
+    if(!m.stamps.empty()) j["inputStamps"]=stampsJson(m.stamps,m.nC,m.nT);
     j["metadata"]=metadataJson(m.meta);
     return j.dump(2)+"\n";
 }
@@ -455,6 +525,7 @@ inline Status readManifest(const std::string& wd,Manifest& m){
         auto&z=j["zarrs"]; if((int)z.size()!=m.nC) return Status::fail(p+": zarrs lists "+std::to_string(z.size())+" channels, expected "+std::to_string(m.nC));
         for(int c=0;c<m.nC;c++){ if((int)z[c].size()!=m.nT) return Status::fail(p+": channel "+std::to_string(c)+" lists "+std::to_string(z[c].size())+" timepoints, expected "+std::to_string(m.nT));
             for(int t=0;t<m.nT;t++) m.zarrs[(size_t)c*m.nT+t]=z[c][t].get<std::string>(); }
+        m.stamps=readStamps(j,m.nC,m.nT); m.planned=j.contains("kind");
         if(j.contains("metadata")){ Status s=readMetadataJson(j["metadata"],m.nC,m.nT,m.meta); if(!s.ok()) return Status::fail(p+": "+s.message); }
         else{   // a manifest from before the metadata: the defaults for its zarrs
             piw::ConvertOptions o; o.files.assign(m.nC,std::vector<std::string>());

@@ -429,7 +429,9 @@ static void tileTests(const std::string& exe, const fs::path& work){
               r.first + ": its task fails and names the file (" + s.message + ")");
     }
     writeInput(in/"CamA_t1", b, "zarr");   // the same samples in the other byte order are no other type
-    s = runAll((dir/"wd_order").string(), NULL, [&]{ writeInput(in/"CamA_t1", swapped(b), "zarr"); editZarray(t1, "\"<u2\"", "\">u2\""); });
+    s = runAll((dir/"wd_order").string(), NULL, [&]{   // (with the time of the one that was planned: else it counts as changed)
+        const fs::path meta = fs::path(t1)/".zarray"; const auto time = fs::last_write_time(meta);
+        writeInput(in/"CamA_t1", swapped(b), "zarr"); editZarray(t1, "\"<u2\"", "\">u2\""); fs::last_write_time(meta, time); });
     why = s.message;
     check(s.ok() && holds(dir/"wd_order.ims", 0, 0, a, box, why) && holds(dir/"wd_order.ims", 1, 0, b, box, why), "big-endian: converted right (" + why + ")");
 }
