@@ -18,6 +18,8 @@
 //                  Again, series whose ColorRange joins histograms with limits far apart: 2 timepoints with one 3e35
 //                  each (a bin's position in the common layout is infinite), and constant timepoints of -2e7, 1 and
 //                  0.5 (rounding takes 0.5 past the layout's last bin): the ColorRange is the reference's.
+//                  Again, small values (a bead of 0..1, 0..1e-4, -0.5..0.5, 0..9.9 and 0..1000, a mask, constants), 1
+//                  timepoint and 3: the ColorRange is the reference's, and no thumbnail byte differs by more than 1.
 //   uint32       : 2 timepoints with values up to 4294967295 (tests/uint32max.h) through the one cluster path that takes
 //                  uint32: setup, the converter per timepoint, linkparts. Read through the link file, every level's
 //                  voxels and histogram and the ColorRange are right.
@@ -322,6 +324,41 @@ int main(int argc, char** argv){
         float a = NAN, b = NAN;
         CHECK(ra && rb && *ra == *rb && floatPair(*ra, a, b) && std::isfinite(a) && std::isfinite(b), "limits far apart (%s): ColorRange \"%s\" and \"%s\"",
               name.c_str(), ra ? ra->c_str() : "", rb ? rb->c_str() : "");
+    }
+
+    std::printf("[float32, small values] series plans of 1 and 3 timepoints\n");
+    struct Small { const char* name; float scale, offset; };
+    for(const Small& k : {Small{"1", 1.f, 0.f}, Small{"1e-4", 1e-4f, 0.f}, Small{"signed", 1.f, -0.5f}, Small{"9.9", 9.9f, 0.f}, Small{"1000", 1000.f, 0.f},
+                          Small{"mask", 0.f, 0.f}, Small{"constant", 0.f, 0.3f}}) for(int n : {1, nT}){
+        const uint64_t x = 100, y = 80, z = 32;
+        const std::string name = std::string(k.name) + "_" + std::to_string(n);
+        const fs::path zs = work / ("zarr_small" + name), refS = work / ("ref_small" + name) / "output.ims", wdS = work / ("wd_small" + name), outS2 = wdS / "output.ims";
+        fs::create_directories(zs);
+        for(int t = 0; t < n; t++){
+            std::vector<float> v(x * y * z);
+            for(uint64_t i = 0; i < v.size(); i++){
+                const double dx = (double)(i % x) - 50, dy = (double)(i / x % y) - 40, dz = (double)(i / (x * y)) - 16;
+                const double g = std::exp(-(dz * dz / 50 + dy * dy / 200 + dx * dx / 300));
+                v[i] = std::string(k.name) == "mask" ? (g > 0.5 ? 1.f : 0.f) : ((float)g * k.scale + k.offset) / (1.f + 0.3f * (float)t);
+            }
+            writeZarr(zs / ("CamA_t000" + std::to_string(t) + ".zarr"), v, x, y, z, "<f4");
+        }
+        const std::string convS = std::string(" -r zarr -v ") + VOXEL;
+        made = run(E + " -P CamA -F " + q(zs) + " -o " + q(work / ("ref_small" + name)) + convS) == 0;
+        made = made && run(E + " plan " + q(wdS) + " -F " + q(zs) + " -P CamA" + convS, &o, log) == 0 && runPlan(E, wdS);
+        made = made && run(E + " finish " + q(wdS) + " --verify") == 0;
+        CHECK(made && fs::exists(refS) && fs::exists(outS2), "float32, small values (%s)", name.c_str());
+        if(!made) continue;
+        compareFloat(refS, outS2, n, 1, ("float32, small values (" + name + "): series plan vs the single-node conversion").c_str());
+        auto ra = imsReadAttribute(refS, "/DataSetInfo/Channel 0", "ColorRange"), rb = imsReadAttribute(outS2, "/DataSetInfo/Channel 0", "ColorRange");
+        float a = NAN, b = NAN;
+        const bool constant = std::string(k.name) == "constant";
+        CHECK(ra && rb && *ra == *rb && floatPair(*ra, a, b) && std::isfinite(a) && std::isfinite(b) && (constant && n == 1 ? a == b : a < b),
+              "small values (%s): ColorRange \"%s\" and \"%s\"", name.c_str(), ra ? ra->c_str() : "", rb ? rb->c_str() : "");
+        uint64_t r1 = 0, b1 = 0, r2 = 0, b2 = 0; std::vector<uint8_t> t1, t2; int most = 0;
+        CHECK(imsReadThumbnail(refS, r1, b1, t1) && imsReadThumbnail(outS2, r2, b2, t2) && t1.size() == t2.size(), "small values (%s): /Thumbnail", name.c_str());
+        for(size_t i = 0; i < t1.size() && i < t2.size(); i++) most = std::max(most, std::abs((int)t1[i] - (int)t2[i]));
+        CHECK(most <= 1, "small values (%s): /Thumbnail bytes differ by %d", name.c_str(), most);
     }
 
     // ---------------- uint32 ----------------

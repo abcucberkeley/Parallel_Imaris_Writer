@@ -74,10 +74,15 @@
 //     one 0.99999994 convert with piw::convert; the voxels are the source's, and at every level the histogram counts
 //     every voxel, its limits are finite, and so is the ColorRange; the same for a -inf, a NaN as the first voxel, one
 //     3e35, the no-data values -3.4e38 and 3.4e38, and only NaN, whose limits were nan or inf; and the ColorRange of
-//     constant images: a whole upper limit, on both sides of int32's limits and far beyond them; and 2 time points
+//     constant images: their value, on both sides of int32's limits and far beyond them; and 2 time points
 //     with a 3e35 each, whose limits are too far apart for a bin's position to be finite
 //   - uint32 values up to 4294967295, whose averages round to 2^32 (tests/uint32max.h): every level's voxels and
 //     histogram, and the ColorRange, for a Zarr converted whole and in blocks
+//   - float32 images with small values (a bead of 0..1, 0..1e-4, a PSF of sum 1, -0.5..0.5, a mask, 2 time points, ...):
+//     the ColorRange is, within 1 % of the values' range, the one the same image times a power of two of 16384 or more
+//     gets (the bins are then the same, and the cut to a whole number does not count), it and the histogram limits have
+//     at least 4 significant digits of their range and no decimals more, and the thumbnail shows the bead; a ColorRange
+//     of 10 or more ends at a whole number and has 3 decimals
 //   usage: apiTest <path-to-parallelimariswriter> [workdir]
 //          apiTest --tiff <file.tif> <workdir> [bx,by,bz]   (timing: writeVolumes of a TIFF from
 //          its (y, x, z) buffer and from a (z, y, x) C-contiguous copy; the files are left there)
@@ -2235,10 +2240,10 @@ static void histogramEndTests(const fs::path& work){
     }
     histogramEndCase(work, "all_nan", std::vector<float>(d.n(), nan), d, "<f4", "0.000 0.000");
 
-    // The upper limit of the ColorRange is a whole number, and not cut to int32 (constant images: both limits are the
-    // value's)
+    // Constant images: both limits are the value's, with its fraction, and not cut to int32
     const struct { const char* name; float value; const char* range; } ranges[] = {
-        {"minus_half", -0.5f, "-0.500 0.000"}, {"fraction", 7.75f, "7.750 7.000"},
+        {"minus_half", -0.5f, "-0.5000 -0.5000"}, {"fraction", 7.75f, "7.750 7.750"}, {"fraction_5000", 5000.25f, "5000.250 5000.250"},
+        {"small", 1.0f/65536, "0.00001526 0.00001526"}, {"zero", 0.0f, "0.000 0.000"}, {"one", 1.0f, "1.000 1.000"},
         {"below_2p31", 2147483520.f, "2147483520.000 2147483520.000"}, {"at_2p31", 2147483648.f, "2147483648.000 2147483648.000"},
         {"at_minus_2p31", -2147483648.f, "-2147483648.000 -2147483648.000"}, {"below_minus_2p31", -2147483904.f, "-2147483904.000 -2147483904.000"},
         {"at_1e12", 999999995904.f, "999999995904.000 999999995904.000"},
@@ -2266,6 +2271,94 @@ static void uint32MaxTests(const fs::path& work){
         const std::vector<std::string> bad = uint32MaxProblems(out, v, d.x, d.y, d.z);
         for(const std::string& b : bad) std::printf("  %s\n", b.c_str());
         check(bad.empty(), name + ": every level's voxels and histogram, and the ColorRange");
+    }
+}
+
+// --- The display settings of float32 images, small values above all ---
+static int decimalsOf(const std::string& s){ const size_t p = s.find('.'); return p == std::string::npos ? 0 : (int)(s.size() - p - 1); }
+// The limits "lo" and "hi": plain decimals, in order, at least 4 significant digits of their range, 3 decimals if that
+// is enough.
+static bool limitTexts(const std::string& lo, const std::string& hi, double& a, double& b){
+    if(lo.empty() || hi.empty() || (lo + hi).find_first_not_of("-.0123456789") != std::string::npos) return false;
+    a = std::strtod(lo.c_str(), nullptr); b = std::strtod(hi.c_str(), nullptr);
+    const int p = decimalsOf(hi);
+    const double digits = (b - a)*std::pow(10.0, p);   // the range in units of the last decimal
+    return decimalsOf(lo) == p && p >= 3 && a < b && digits > 999 && (p == 3 || digits < 10001);
+}
+static void smallRangeTests(const fs::path& work){
+    std::printf("[display settings of float32 images]\n");
+    const Dims d = {100, 80, 32};
+    std::vector<float> bead(d.n());
+    double sum = 0;
+    for(uint64_t z = 0; z < d.z; z++) for(uint64_t y = 0; y < d.y; y++) for(uint64_t x = 0; x < d.x; x++){
+        const double dx = x - 50.0, dy = y - 40.0, dz = z - 16.0;
+        sum += bead[x + y*d.x + z*d.x*d.y] = (float)std::exp(-(dz*dz/50 + dy*dy/200 + dx*dx/300)); }
+    std::vector<float> mask;
+    for(float g : bead) mask.push_back(g > 0.5f ? 1.0f : 0.0f);
+    struct Case { const char* name; const std::vector<float>* image; float scale, offset; int timepoints; bool whole; };
+    const Case cases[] = {
+        {"bead_1", &bead, 1, 0, 1, false}, {"bead_1e-2", &bead, 1e-2f, 0, 1, false}, {"bead_1e-4", &bead, 1e-4f, 0, 1, false},
+        {"bead_1.9", &bead, 1.9f, 0, 1, false}, {"bead_sum_1", &bead, (float)(1/sum), 0, 1, false}, {"bead_-0.5_0.5", &bead, 1, -0.5f, 1, false},
+        {"bead_100_100.5", &bead, 0.5f, 100, 1, false}, {"bead_1e-30", &bead, 1e-30f, 0, 1, false}, {"mask", &mask, 1, 0, 1, false},
+        {"bead_9.9", &bead, 9.9f, 0, 1, false}, {"bead_10.1", &bead, 10.1f, 0, 1, false}, {"bead_15", &bead, 15, 0, 1, true}, {"bead_1000", &bead, 1000, 0, 1, true},
+        // the second time point has half the values of the first
+        {"2_bead_1", &bead, 1, 0, 2, false}, {"2_bead_1e-4", &bead, 1e-4f, 0, 2, false}, {"2_bead_-0.5_0.5", &bead, 1, -0.5f, 2, false},
+        {"2_bead_1000", &bead, 1000, 0, 2, true}};
+    for(const Case& k : cases){
+        const std::string name = k.name;
+        const fs::path dir = work/("range_" + name), out = work/("range_" + name + ".ims");
+        fs::create_directories(dir);
+        std::vector<std::vector<float>> images((size_t)k.timepoints);
+        std::vector<float> all;
+        const fs::path dirLarge = work/("range_large_" + name), outLarge = work/("range_large_" + name + ".ims");   // times 2^power
+        fs::create_directories(dirLarge);
+        const int power = 15 - std::ilogb(k.scale);
+        for(int t = 0; t < k.timepoints; ++t){
+            for(float g : *k.image) images[t].push_back((g*k.scale + k.offset)/(float)(t + 1));
+            writeZarrBuffer(dir/("V_t000" + std::to_string(t) + ".zarr"), images[t], d.x, d.y, d.z, "<f4");
+            all.insert(all.end(), images[t].begin(), images[t].end());
+            std::vector<float> large;
+            for(float v : images[t]) large.push_back(std::ldexp(v, power));
+            writeZarrBuffer(dirLarge/("V_t000" + std::to_string(t) + ".zarr"), large, d.x, d.y, d.z, "<f4");
+        }
+        Recorder rec, recLarge;
+        piw::Status s = piw::convert(optionsFor("zarr", findFiles(dir, {"V_"}), out, ""), callbacksFor(rec));
+        if(s.ok()) s = piw::convert(optionsFor("zarr", findFiles(dirLarge, {"V_"}), outLarge, ""), callbacksFor(recLarge));
+        check(s.ok(), name + ": piw::convert (" + s.message + ")");
+        if(!s.ok()) continue;
+        const auto ends = std::minmax_element(all.begin(), all.end());
+        const double lo = *ends.first, hi = *ends.second, percent = (hi - lo)/100;
+        double aLarge = 0, bLarge = 0;
+        const std::string rangeLarge = imsReadAttribute(outLarge, "/DataSetInfo/Channel 0", "ColorRange").value_or("");
+        check(std::sscanf(rangeLarge.c_str(), "%lf %lf", &aLarge, &bLarge) == 2, name + ": ColorRange \"" + rangeLarge + "\" of the image times 2^" + std::to_string(power));
+        aLarge = std::ldexp(aLarge, -power); bLarge = std::ldexp(bLarge, -power);
+        const piw::ImsInfo info = infoOf(out);
+        auto attribute = [&](const std::string& path){ for(const auto& a : info.attributes) if(a.first == path) return a.second; return std::string(); };
+        std::vector<float> back;
+        for(int t = 0; t < k.timepoints; ++t){
+            check(readWhole(out, 0, d, back, (unsigned)t) && back == images[t], name + ": the voxels of time point " + std::to_string(t));
+            const std::string g = imsutil::datasetGroup(0, t, 0) + "/";
+            const std::string mn = attribute(g + "HistogramMin"), mx = attribute(g + "HistogramMax");
+            const auto e = std::minmax_element(images[t].begin(), images[t].end());
+            double a = 0, b = 0;
+            check(limitTexts(mn, mx, a, b) && a <= *e.first + percent && b >= *e.second - percent && attribute(g + "HistogramMin1024") == mn &&
+                  attribute(g + "HistogramMax1024") == mx, name + ": histogram limits " + mn + " to " + mx);
+        }
+        const std::string range = attribute("/DataSetInfo/Channel 0/ColorRange");
+        const size_t space = range.find(' ');
+        double a = 0, b = 0;
+        check(space != std::string::npos && limitTexts(range.substr(0, space), range.substr(space + 1), a, b), name + ": the text of the ColorRange \"" + range + "\"");
+        if(k.whole) check(b == std::floor(b) && b - a >= 9, name + ": ColorRange \"" + range + "\" ends at a whole number");
+        else check(std::fabs(a - aLarge) <= percent && std::fabs(b - bLarge) <= percent && a >= lo - percent && b <= hi + percent, name + ": ColorRange \"" + range +
+                   "\", of the image times 2^" + std::to_string(power) + " \"" + rangeLarge + "\"");
+        uint64_t rows = 0, rowBytes = 0; std::vector<uint8_t> rgba;
+        check(imsReadThumbnail(out, rows, rowBytes, rgba) && !rgba.empty(), name + ": /Thumbnail");
+        size_t bright = 0, dark = 0, pixels = rgba.size()/4;
+        for(size_t i = 0; i < pixels; ++i){
+            const int v = std::max(rgba[4*i], std::max(rgba[4*i + 1], rgba[4*i + 2]));
+            bright += v >= 200; dark += v <= 50; }
+        check(bright > 0 && dark > pixels/10 && bright < pixels/2, name + ": thumbnail, " + std::to_string(100*bright/std::max<size_t>(pixels, 1)) + " % bright and " +
+              std::to_string(100*dark/std::max<size_t>(pixels, 1)) + " % dark pixels");
     }
 }
 
@@ -2594,6 +2687,7 @@ int main(int argc, char** argv){
     imageJTests(exe, work);
     histogramEndTests(work);
     uint32MaxTests(work);
+    smallRangeTests(work);
 
     if(gFailures == 0){ std::printf("apitest PASSED\n"); return 0; }
     std::printf("apitest FAILED (%d checks)\n", gFailures);

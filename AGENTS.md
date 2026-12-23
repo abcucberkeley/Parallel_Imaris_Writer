@@ -124,15 +124,15 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
   not run two to one output at once: only uint8 and uint16 runs refuse it, where file locks work.
 - A TIFF's Z is its pages, or an ImageJ stack's `images=` count when it is one uncompressed, untiled page, then
   its slices (through 1.3.1: only the first).
-- float32: NaN, infinities and no-data values such as -3.4e38 stay in the voxels; the display limits (`HistogramMin`,
-  `HistogramMax`, `ColorRange`) are finite (through 1.4.0 `nan` or `inf` too, and +inf and a few
-  others hung the conversion).
+- float32: NaN, infinities and no-data values such as -3.4e38 stay in the voxels; display limits (`HistogramMin`,
+  `HistogramMax`, `ColorRange`) are finite, with 3+ decimals. Up to 1.4.0: `nan`, `inf`, +inf hung, a
+  `ColorRange` of 0 to 0 for 0 to 1 images.
 - 1.2.0 to 1.4.0 wrote wrong voxels for TIFFs not of the first's width and height (`-B`).
 - Files up to 1.4.0 can hold a chunk stored at its raw size: h5py and Imaris misread it, not `read_ims`.
 - Convert again what 1.4.0 or earlier wrote from Linux to a full (or over quota) SMB mount: despite exit status 0,
   data can be missing, and `verify` can miss it.
 - Up to 1.4.0, uint32 values from 4294967168 up became 0 in the reduced levels on x86-64.
-- 3-D only; `uint8`, `uint16`, `uint32` and `float32`; no RGB TIFFs; `-C` splits a TIFF along Z only. The
+- 3-D only; `uint8`, `uint16`, `uint32`, `float32`; no RGB TIFFs; `-C` splits a TIFF along Z only. The
   single-file cluster steps need a shared POSIX file system and are not on Windows, where paths are written with `/`.
 - Exit status: 0 done; 1 any error (one `ERROR:` line on stderr); 2 a subcommand's usage error (`usage:`,
   no `ERROR:`); 3 from `status`, `finish`, `monostatus`, `monofinish` while tasks are missing.

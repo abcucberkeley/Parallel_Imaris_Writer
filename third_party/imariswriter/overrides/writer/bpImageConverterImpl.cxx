@@ -14,13 +14,16 @@
 *   limitations under the License.                                        *
 ***************************************************************************/
 // Modified for Parallel_Imaris_Writer (see third_party/imariswriter/README.md): the upper limit of a
-// ColorRange may lie outside int32 (TruncateColorLimit).
+// ColorRange may lie outside int32 (TruncateColorLimit), and keeps its fraction where the range of a float32
+// image is small (AdjustColorRange).
 #include "bpImageConverterImpl.h"
 #include "bpDeriche.h"
 #include "bpWriterFactoryHDF5.h"
 #include "bpWriterFactoryCompressor.h"
 
 #include <cmath>
+#include <type_traits>
+#include <utility>
 
 
 using namespace bpConverterTypes;
@@ -402,8 +405,8 @@ static bpFloat TruncateColorLimit(bpFloat aValue)
 template <typename TDataType>
 void bpImageConverterImpl<TDataType>::AdjustColorRange(std::vector<cColorInfo>& aColorInfo) const
 {
-  for (bpSize vIndexC = 0; vIndexC < aColorInfo.size(); vIndexC++) {
-    const bpHistogram& vHistogram = GetConversionImageHistogram(vIndexC);
+  // the range, before its upper limit is cut to a whole number
+  const auto vGetRange = [](const bpHistogram& vHistogram) {
     bpSize vSize = vHistogram.GetNumberOfBins();
     std::vector<bpFloat> vBins = GetFilteredBins(vHistogram, 5.0f * vSize / 256);
     bpFloat vPrevious = -1.0f;
@@ -433,10 +436,19 @@ void bpImageConverterImpl<TDataType>::AdjustColorRange(std::vector<cColorInfo>& 
     bpFloat vMin = vHistogram.GetBinValue(vFirstModeBinId);
     bpFloat vMax = vHistogram.GetBinValue(vHighPercentileBinId);
     vMax = vMax + (vMax - vMin) * 0.2f;
-    vMax = TruncateColorLimit(std::min(vMax, vHistogram.GetMax()));
+    return std::make_pair(vMin, std::min(vMax, vHistogram.GetMax()));
+  };
 
-    aColorInfo[vIndexC].mRangeMin = vMin;
-    aColorInfo[vIndexC].mRangeMax = vMax;
+  for (bpSize vIndexC = 0; vIndexC < aColorInfo.size(); vIndexC++) {
+    auto vRange = vGetRange(GetConversionImageHistogram(vIndexC));
+    if (std::is_same<TDataType, bpFloat>::value && bpIsSmallColorRange(vRange.first, vRange.second)) {
+      vRange = vGetRange(mMultiresolutionImage.GetChannelHistogram(vIndexC, true));
+    }
+    else {
+      vRange.second = TruncateColorLimit(vRange.second);
+    }
+    aColorInfo[vIndexC].mRangeMin = vRange.first;
+    aColorInfo[vIndexC].mRangeMax = vRange.second;
   }
 }
 

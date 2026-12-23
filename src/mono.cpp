@@ -9,6 +9,7 @@
 #include "monoidx.h"
 #include "monovfd.h"
 #include "piwfile.h"
+#include "bpHistogram.h"   // bpLimitDecimals, bpIsSmallColorRange (not in imscore.h: on macOS its bpSize is another type than imscore's)
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -503,8 +504,15 @@ bool writeCopiedHist(hid_t g,const PartHist& h){
     if(h.has1024){ ok&=imscore::setStrAttr(g,"HistogramMin1024",h.min1024); ok&=imscore::setStrAttr(g,"HistogramMax1024",h.max1024); ok&=imscore::writeU64(g,"Histogram1024",h.bins1024); }
     return ok;
 }
+// float32 data: hs[t] is timepoint t's histogram with the limits its file has. As bpImageConverterImpl's AdjustColorRange:
+// a small range keeps the fraction of its upper limit.
+void adjustFloatColorRange(const std::vector<imscore::ColorHist>& hs,float& rMin,float& rMax){
+    imscore::uncutColorRange(imscore::channelColorHistMulti(hs),rMin,rMax);
+    if(bpIsSmallColorRange(rMin,rMax)) imscore::uncutColorRange(imscore::channelColorHistMulti(hs,true),rMin,rMax);
+    else rMax=imscore::truncateColorLimit(rMax);
+}
 // The full histogram of a copied level (GetHistogram: Histogram1024 when written, else the 256-bin one), as the
-// ColorRange's input: its range from the texts, rounded to 3 decimals (see finishParts).
+// ColorRange's input: its range from the texts (see finishParts).
 imscore::ColorHist fullHist(const PartHist& h){
     imscore::ColorHist c; c.bins=h.has1024?h.bins1024:h.bins;
     c.hmin=strtof((h.has1024?h.min1024:h.min).c_str(),NULL); c.hmax=strtof((h.has1024?h.max1024:h.max).c_str(),NULL);
@@ -1216,9 +1224,9 @@ Status finishParts(const MonoFinishOptions& o,const MonoManifest& m,const std::s
     fs.hist=[&](int r,int t,int c,std::vector<uint64_t>& bins){ return readHist(histPath(wd,r,t,c),geo[(size_t)r],bins); };
     // float32: every part's stored histograms are written as they are, and the ColorRange comes from them: with one
     // timepoint it is the part's own (the same text a single-node conversion writes); with more, ImarisWriter's
-    // multi-timepoint channel histogram (channelColorHistMulti) of the parts' level-0 histograms + adjustColorRange.
-    // The histograms' ranges are known only as the texts ImarisWriter wrote (3 decimals), so this ColorRange can
-    // differ from a single-node conversion's: see monoFinish in mono.h for the bound.
+    // multi-timepoint channel histogram (channelColorHistMulti) of the parts' level-0 histograms, by adjustFloatColorRange.
+    // The histograms' ranges are known only as the texts in the parts. A small ColorRange is computed from these texts
+    // in a single-node conversion too; another can differ from its: see monoFinish in mono.h for the bound.
     std::vector<std::vector<PartHist> > fh; std::vector<std::string> fcr;
     if(dtype==MONO_F32){ fh.resize((size_t)nP); fcr.resize((size_t)nP);
         for(int k=0;k<nP;k++){ s=readFloatHist(floatHistPath(wd,k/nC,k%nC),geo,fh[(size_t)k],fcr[(size_t)k]); if(!s.ok()) return s; }
@@ -1227,8 +1235,8 @@ Status finishParts(const MonoFinishOptions& o,const MonoManifest& m,const std::s
         fs.colorRange=[&](int c,const std::vector<int>& tps,imscore::ChannelDisplay& d,std::string& text)->imscore::Status{
             if(tps.size()==1){ text=fcr[(size_t)(tps[0]*nC+c)]; sscanf(text.c_str(),"%f %f",&d.rangeMin,&d.rangeMax); return imscore::Status(); }
             std::vector<imscore::ColorHist> perTp; for(int t:tps) perTp.push_back(fullHist(fh[(size_t)(t*nC+c)][0]));
-            imscore::adjustColorRange(imscore::channelColorHistMulti(perTp),d.rangeMin,d.rangeMax);
-            text=imscore::fstr(d.rangeMin,3)+" "+imscore::fstr(d.rangeMax,3); return imscore::Status(); };
+            adjustFloatColorRange(perTp,d.rangeMin,d.rangeMax); const int p=bpLimitDecimals(d.rangeMin,d.rangeMax);
+            text=imscore::fstr(d.rangeMin,p)+" "+imscore::fstr(d.rangeMax,p); return imscore::Status(); };
     }
     FdGuard rfd(res.rechunkedLevels.empty()?-1:open(partial.c_str(),O_RDONLY));
     if(!res.rechunkedLevels.empty()&&rfd.fd<0) return Status(Code::ReadFailed,"cannot open "+partial+": "+strerror(errno));

@@ -218,6 +218,25 @@ more, such as the no-data values -3.4e38 and 3.4e38 among ordinary ones. `Histog
     and float32 images with larger values got a wrong range. `TruncateColorLimit` casts only what fits.
     `src/imscore.h` holds the same rule for the cluster steps.
 
+### Display ranges of small float32 images
+
+Upstream writes the upper limit of a `ColorRange` as a whole number and every limit with three decimals. A
+float32 image of 0 to 1 therefore got the range 0 to 0 and a white thumbnail, and one below about 0.01
+lost its histogram limits too. The voxels were right. uint8, uint16 and uint32 images are not affected.
+
+- `writer/bpImageConverterImpl.cxx`
+  - `AdjustColorRange` keeps the fraction of a float32 image's upper limit if the range before the cut is
+    less than 10 (`bpIsSmallColorRange`, also for an image of one value). Larger ranges are upstream's.
+- `writer/bpHistogram.h`, `writer/bpMultiresolutionImsImage.h`, `.cxx`
+  - `GetBin` takes the limits as whole numbers, so that with two or more time points a range of 0 to 1 was
+    squeezed into half of the bins, and a smaller one into fewer. For the small ranges above the bins now
+    span just the range, and the limits are the ones the file states, which are all the cluster steps know.
+- `writer/bpWriterHDF5.cxx`
+  - `HistogramMin`, `HistogramMax` and `ColorRange` of float32 images get as many decimals as their range
+    needs for 4 significant digits (`bpLimitDecimals`), and never fewer than three; no exponents.
+- `src/imscore.h` (`layoutBin`, `channelColorHistMulti`) and `src/mono.cpp` (`adjustFloatColorRange`)
+  hold the same rules for the cluster steps.
+
 ### Time points with limits far apart
 
 - `writer/bpHistogram.h`, `writer/bpMultiresolutionImsImage.cxx`

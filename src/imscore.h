@@ -606,7 +606,8 @@ inline ColorHist trimmedHist(const std::vector<uint64_t>& bins,bool u8){
 inline float truncateColorLimit(float v){
     return v>=-2147483648.0f&&v<2147483648.0f ? (float)static_cast<int32_t>(v) : std::trunc(v);
 }
-inline void adjustColorRange(const ColorHist& h,float& rMin,float& rMax){
+// The range before its upper limit is cut to a whole number.
+inline void uncutColorRange(const ColorHist& h,float& rMin,float& rMax){
     bpSize vSize=h.bins.size(); if(vSize==0){rMin=0;rMax=0;return;}
     std::vector<float> vOriginal(vSize),vBins(vSize); for(bpSize i=0;i<vSize;i++) vOriginal[i]=(float)h.bins[i];
     bpDeriche::FilterGauss(vOriginal.data(),vBins.data(),vSize,5.0f*vSize/256);
@@ -615,8 +616,9 @@ inline void adjustColorRange(const ColorHist& h,float& rMin,float& rMax){
     bpSize vHighPercentileBinId=vSize-1; uint64_t vTotalVolumeSum=0; for(bpSize b=0;b<vSize;b++) vTotalVolumeSum+=vBins[b];
     uint64_t vVolumeSum=0; for(bpSize b=0;b<vSize;b++){ vVolumeSum+=vBins[b]; if(vTotalVolumeSum&&vVolumeSum/(float)vTotalVolumeSum>0.998f){ vHighPercentileBinId=b; break; } }
     float vMin=h.hmin+(h.hmax-h.hmin)*vFirstModeBinId/vSize, vMax=h.hmin+(h.hmax-h.hmin)*vHighPercentileBinId/vSize;
-    vMax=vMax+(vMax-vMin)*0.2f; vMax=truncateColorLimit(std::min(vMax,h.hmax)); rMin=vMin; rMax=vMax;
+    vMax=vMax+(vMax-vMin)*0.2f; vMax=std::min(vMax,h.hmax); rMin=vMin; rMax=vMax;
 }
+inline void adjustColorRange(const ColorHist& h,float& rMin,float& rMax){ uncutColorRange(h,rMin,rMax); rMax=truncateColorLimit(rMax); }
 // The level-0 channel histogram used for the color range (bpMultiresolutionImsImage::
 // GetChannelHistogram): single timepoint -> GetHistogram(1024) of the trimmed histogram;
 // many timepoints -> each timepoint's trimmed 65536-bin histogram remapped (GetBin of
@@ -625,14 +627,16 @@ inline void adjustColorRange(const ColorHist& h,float& rMin,float& rMax){
 // The same from each timepoint's histogram as its builder gives it (trimmedHist for integers; ImarisWriter's adaptive
 // histogram for float32): the common layout spans [min of the minima, max of the maxima], with bpHistogram's GetBin
 // and GetBinValue arithmetic.
-// The bin of val in the common layout of 65536 bins, or 65536 for none: bpHistogram::GetBin of third_party/imariswriter.
-inline bpSize layoutBin(float val,float vMin,float vMax){
+// The bin of val in the common layout of 65536 bins, or 65536 for none: bpHistogram::GetBin of third_party/imariswriter
+// (step: 0 for small float32 ranges).
+inline bpSize layoutBin(float val,float vMin,float vMax,float step=1.f){
     if(val<=vMin) return 0;
     if(val>=vMax) return 65535;
-    const float pos=(val-vMin)*65536.f/(vMax-vMin+1.f);
+    const float pos=(val-vMin)*65536.f/(vMax-vMin+step);
     return pos<=65536.f ? (bpSize)pos : 0;   // (0: infinite or NaN)
 }
-inline ColorHist channelColorHistMulti(const std::vector<ColorHist>& hs){
+// smallRange: as bpMultiresolutionImsImage::GetChannelHistogram's aIsSmallRange.
+inline ColorHist channelColorHistMulti(const std::vector<ColorHist>& hs,bool smallRange=false){
     ColorHist h; h.hmin=0.f; h.hmax=0.f;
     if(hs.empty()){ h.bins.assign(256,0); return h; }
     if(hs.size()==1){ const ColorHist& a=hs[0]; uint64_t nb=a.bins.size(); h.hmin=a.hmin; h.hmax=a.hmax;
@@ -643,7 +647,8 @@ inline ColorHist channelColorHistMulti(const std::vector<ColorHist>& hs){
     std::vector<uint64_t> layout(65536,0);
     for(size_t t=0;t<hs.size();++t){ const ColorHist& a=hs[t]; bpSize sz=a.bins.size();
         for(bpSize b=0;b<sz;b++){ float val=a.hmin+(a.hmax-a.hmin)*(float)b/(float)sz;
-            const bpSize dest=layoutBin(val,vMin,vMax); if(dest<layout.size()) layout[dest]+=a.bins[b]; } }
+            bpSize dest=layoutBin(val,vMin,vMax,smallRange?0.f:1.f); if(smallRange&&dest>65535) dest=65535;
+            if(dest<layout.size()) layout[dest]+=a.bins[b]; } }
     std::vector<uint64_t> r(1024,0); for(uint64_t i=0;i<65536;i++) r[i*1024/65536]+=layout[i]; h.bins=std::move(r);
     return h;
 }

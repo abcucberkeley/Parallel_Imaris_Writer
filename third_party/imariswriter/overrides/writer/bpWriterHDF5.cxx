@@ -15,7 +15,8 @@
  ***************************************************************************/
 // Modified for Parallel_Imaris_Writer (see third_party/imariswriter/README.md): adds Close(), which closes
 // the file and reports an error instead of losing it in the destructor, the system's reason in the
-// messages of failed writes, and the file format's library-version bounds on the reopen.
+// messages of failed writes, the file format's library-version bounds on the reopen, and more decimals
+// for the histogram limits and ColorRanges of float32 images with a small range.
 #include "bpWriterHDF5.h"
 #include "bpH5LZ4.h"
 #include "bpCompressionAlgorithmFactory.h"
@@ -310,8 +311,9 @@ void bpWriterHDF5::WriteHistogramImpl(const bpHistogram& aHistogram, const bpStr
 
   hid_t vChannelGroupId = GetChannelGroupId(aIndexT, aIndexC, aIndexR);
 
-  WriteAttribute("HistogramMin" + aSuffix, bpFloatToString(aHistogram.GetMin()), vChannelGroupId);
-  WriteAttribute("HistogramMax" + aSuffix, bpFloatToString(aHistogram.GetMax()), vChannelGroupId);
+  const bpInt16 vDecimals = mImageLayout.GetDataType() == bpConverterTypes::bpFloatType ? bpLimitDecimals(aHistogram.GetMin(), aHistogram.GetMax()) : 3;
+  WriteAttribute("HistogramMin" + aSuffix, bpFloatToString(aHistogram.GetMin(), vDecimals), vChannelGroupId);
+  WriteAttribute("HistogramMax" + aSuffix, bpFloatToString(aHistogram.GetMax(), vDecimals), vChannelGroupId);
 
   hsize_t vFileDim[1] = { aHistogram.GetNumberOfBins() };
   hid_t vFileSpaceId = H5Screate_simple(1, vFileDim, nullptr);
@@ -1142,7 +1144,8 @@ void bpWriterHDF5::bpStoreColorInParameters(tParameterMap& aColorParameters, con
     aColorParameters["ColorTable"] = bpConvTableToString(aColorInfo);
     aColorParameters["ColorTableLength"] = bpImsUtils::bpToString(aColorInfo.mColorTable.size());
   }
-  aColorParameters["ColorRange"] = bpFloatToString(aColorInfo.mRangeMin) + " " + bpFloatToString(aColorInfo.mRangeMax);
+  const bpInt16 vDecimals = mImageLayout.GetDataType() == bpConverterTypes::bpFloatType ? bpLimitDecimals(aColorInfo.mRangeMin, aColorInfo.mRangeMax) : 3;
+  aColorParameters["ColorRange"] = bpFloatToString(aColorInfo.mRangeMin, vDecimals) + " " + bpFloatToString(aColorInfo.mRangeMax, vDecimals);
   aColorParameters["ColorOpacity"] = bpFloatToString(aColorInfo.mOpacity);
   aColorParameters["GammaCorrection"] = bpFloatToString(aColorInfo.mGammaCorrection);
 }

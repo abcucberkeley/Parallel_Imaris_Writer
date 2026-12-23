@@ -66,7 +66,8 @@ public:
     const bpConverterTypes::tTimeInfoVector& aTimeInfoPerTimePoint,
     const bpConverterTypes::tColorInfoVector& aColorInfoPerChannel);
 
-  bpHistogram GetChannelHistogram(bpSize aIndexC) const;
+  // aIsSmallRange: float32 images with a small ColorRange (bpIsSmallColorRange)
+  bpHistogram GetChannelHistogram(bpSize aIndexC, bool aIsSmallRange = false) const;
 
 private:
   bpSize GetMemoryBlockIndex(bpSize aBlockIndexX, bpSize aBlockIndexY, bpSize aIndexZ, bpSize aIndexC, bpSize aIndexT, bpSize aIndexR) const;

@@ -1184,6 +1184,25 @@ def test_progress(tmp):
 
 # ---- metadata
 
+def test_small_float32(tmp):
+    z, y, x = np.mgrid[:16, :40, :50]
+    bead = np.exp(-((z - 8)**2 / 20 + (y - 20)**2 / 60 + (x - 25)**2 / 90)).astype(np.float32)
+    for scale, power in ((1, 14), (1e-4, 28)):
+        a = bead * np.float32(scale)
+        f = os.path.join(tmp, 'small.ims')
+        piw.write_ims(f, a)
+        t = piw.ims_info(f)['attributes']
+        lo, hi = (float(v) for v in t['/DataSetInfo/Channel 0/ColorRange'].split())
+        # the range of the same image with large values: the bins of the histogram are the same
+        g = os.path.join(tmp, 'large.ims')
+        piw.write_ims(g, np.ldexp(a, power))
+        large = [np.ldexp(float(v), -power) for v in piw.ims_info(g)['attributes']['/DataSetInfo/Channel 0/ColorRange'].split()]
+        top = float(t['/DataSet/ResolutionLevel 0/TimePoint 0/Channel 0/HistogramMax'])
+        check(np.array_equal(piw.read_ims(f), a), f'float32 of 0 to {scale}: read_ims gives the array')
+        check(np.allclose((lo, hi), large, rtol=0, atol=0.01 * scale) and hi > 0.5 * scale and top >= 0.99 * scale,
+              f'float32 of 0 to {scale}: ims_info gives ColorRange {lo} to {hi} (with large values {large}), HistogramMax {top}')
+
+
 def test_metadata(tmp):
     a = sample((3, 2, 6, 20, 30), np.uint16)
     f = os.path.join(tmp, 'm.ims')
@@ -1817,7 +1836,7 @@ def test_cluster(tmp):
 
 SECTIONS = [('cli', test_cli), ('convert', test_convert), ('dataset', test_dataset), ('roundtrip', test_roundtrip),
             ('layout', test_layout), ('golden', test_golden), ('threads', test_threads), ('progress', test_progress),
-            ('metadata', test_metadata), ('errors', test_errors), ('h5py', test_h5py), ('importorder', test_importorder),
+            ('metadata', test_metadata), ('small_float32', test_small_float32), ('errors', test_errors), ('h5py', test_h5py), ('importorder', test_importorder),
             ('fork', test_fork), ('sigint', test_sigint), ('cluster', test_cluster)]
 
 

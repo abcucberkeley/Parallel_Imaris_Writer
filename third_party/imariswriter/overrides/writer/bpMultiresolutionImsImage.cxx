@@ -17,7 +17,8 @@
 // pipeline's threads ends the conversion with that error instead of being lost (which left
 // FinishWriteDataBlocks waiting forever), the file is closed by WriteMetadata, and the destructor waits
 // until no thread uses the image any more. The histograms of float32 and uint32 blocks are filled with
-// many values a call (AddValues). GetChannelHistogram leaves out a value without a bin. An average of a uint32
+// many values a call (AddValues). GetChannelHistogram leaves out a value without a bin,
+// and joins the time points of small float32 ranges without loss. An average of a uint32
 // image that rounds to 2^32 is stored as 4294967295.
 
 #include "bpMultiresolutionImsImage.h"
@@ -26,7 +27,10 @@
 #include "bpThreadPool.h"
 
 #include <condition_variable>
+#include <iomanip>
+#include <locale>
 #include <mutex>
+#include <sstream>
 
 
 // What the threads of the pipeline share: the first error raised in any of them, and the number of resample
@@ -289,8 +293,28 @@ void bpMultiresolutionImsImage<TDataType>::WriteMetadata(
   mWriter->Close();
 }
 
+// The histogram with its limits as bpWriterHDF5 writes them (HistogramMin and HistogramMax), which is what the cluster
+// steps know of them (src/mono.cpp): from these both get the same ColorRange.
+static bpHistogram WithWrittenLimits(const bpHistogram& aHistogram)
+{
+  const bpInt16 vDecimals = bpLimitDecimals(aHistogram.GetMin(), aHistogram.GetMax());
+  const auto vWritten = [vDecimals](bpFloat aValue) {
+    std::stringstream vStream;
+    vStream.imbue(std::locale::classic());
+    vStream << std::fixed << std::setprecision(vDecimals) << aValue;
+    vStream >> aValue;
+    return aValue;
+  };
+  std::vector<bpUInt64> vBins(aHistogram.GetNumberOfBins());
+  for (bpSize vBinId = 0; vBinId < vBins.size(); vBinId++) {
+    vBins[vBinId] = aHistogram.GetCount(vBinId);
+  }
+  return bpHistogram(vWritten(aHistogram.GetMin()), vWritten(aHistogram.GetMax()), std::move(vBins));
+}
+
+
 template<typename TDataType>
-bpHistogram bpMultiresolutionImsImage<TDataType>::GetChannelHistogram(bpSize aIndexC) const
+bpHistogram bpMultiresolutionImsImage<TDataType>::GetChannelHistogram(bpSize aIndexC, bool aIsSmallRange) const
 {
   const bpImsImage5D<TDataType>& vImage = mImages[0];
   bpSize vSizeT = vImage.GetSizeT();
@@ -304,6 +328,9 @@ bpHistogram bpMultiresolutionImsImage<TDataType>::GetChannelHistogram(bpSize aIn
   bpFloat vMax = 0;
   for (bpSize vIndexT = 0; vIndexT < vSizeT; vIndexT++) {
     vHistograms.push_back(vImage.GetImage3D(vIndexT, aIndexC).GetHistogram(256 * 256));
+    if (aIsSmallRange) {
+      vHistograms.back() = WithWrittenLimits(vHistograms.back());
+    }
     const auto& vHist = vHistograms.back();
     if (vIndexT == 0 || vHist.GetMin() < vMin) {
       vMin = vHist.GetMin();
@@ -316,7 +343,10 @@ bpHistogram bpMultiresolutionImsImage<TDataType>::GetChannelHistogram(bpSize aIn
   bpHistogram vLayout(vMin, vMax, vBins);
   for (const auto& vHist : vHistograms) {
     for (bpSize vBinId = 0; vBinId < vHist.GetNumberOfBins(); vBinId++) {
-      bpSize vDestBinId = vLayout.GetBin(vHist.GetBinValue(vBinId));
+      bpSize vDestBinId = vLayout.GetBin(vHist.GetBinValue(vBinId), aIsSmallRange ? 0.0f : 1.0f);
+      if (aIsSmallRange) {
+        vDestBinId = std::min(vDestBinId, vBins.size() - 1);
+      }
       if (vDestBinId < vBins.size()) {
         vBins[vDestBinId] += vHist.GetCount(vBinId);
       }

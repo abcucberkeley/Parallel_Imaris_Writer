@@ -159,13 +159,14 @@ struct MonoFinishResult {
 // resample threads). Each part's stored histograms are copied as they are: every level of every (t, c) holds what
 // the part's own conversion wrote. ColorRange: with one timepoint it is the part's own (the text a single-node
 // conversion of that volume writes); with more, ImarisWriter's multi-timepoint rule (channelColorHistMulti +
-// adjustColorRange) on the parts' level-0 histograms, whose ranges are known only as the 3-decimal texts
-// HistogramMin/Max. That error, d <= 0.0005 + half a float ulp of the larger |min| or |max|, can move a count into
-// the next of the 65536 layout bins, and so (rarely) the mode or 99.8th-percentile bin by one of 1024 bins: then the
+// adjustFloatColorRange) on the parts' level-0 histograms, whose ranges are known only as the texts HistogramMin/Max.
+// A ColorRange of less than 10 is computed from these texts in a single-node conversion too, so it is the same. For a
+// larger one the texts' error, d <= 0.0005 + half a float ulp of the larger |min| or |max|, can move a count into the
+// next of the 65536 layout bins, and so (rarely) the mode or 99.8th-percentile bin by one of 1024 bins: then the
 // ColorRange minimum differs by at most d + R/1024 and the maximum by at most 1.4 (d + R/1024) + 1 (its integer
-// cut), R = the channel's value range over all timepoints; usually it is the same. The /Thumbnail is coloured with
-// that ColorRange's value; with one timepoint that is the 3-decimal text, not ImarisWriter's exact float, so a few
-// thumbnail bytes can differ by 1.
+// cut; about 2 if the error takes a range of 10 to the other side of 10), R = the channel's value range over all
+// timepoints; usually it is the same. The /Thumbnail is coloured with that ColorRange's value; with one timepoint that
+// is the text, not ImarisWriter's exact float, so a few thumbnail bytes can differ by 1.
 Status monoFinish(const MonoFinishOptions& options, MonoFinishResult* result = nullptr) noexcept;
 
 namespace detail {

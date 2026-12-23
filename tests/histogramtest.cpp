@@ -489,6 +489,14 @@ int main(){
       std::printf("GetBin: 300000 values, %zu without a bin, %zu with an infinite position: %s\n",none,zero,wrong?"WRONG":"ok");
       if(wrong || !none || !zero) failed("GetBin","other bins than upstream's, or not every kind of value"); }
 
+    // --- the same for small float32 ranges, and the decimals of their limits ---
+    { const bpHistogram layout(0.f,1.f,std::vector<bpUInt64>(65536)), tiny(-1e-4f,1e-4f,std::vector<bpUInt64>(65536)); gCompared+=12;
+      if(layout.GetBin(0.25f,0)!=16384 || layout.GetBin(0.5f,0)!=32768 || layout.GetBin(1.f,0)!=65535 || tiny.GetBin(0.f,0)!=32768)
+          failed("GetBin","not the expected bins for a small range");
+      if(bpLimitDecimals(0.f,1000.f)!=3 || bpLimitDecimals(0.f,1.f)!=3 || bpLimitDecimals(0.f,0.9f)!=4 || bpLimitDecimals(100.f,100.5f)!=4 ||
+         bpLimitDecimals(-0.5f,-0.5f)!=4 || bpLimitDecimals(0.f,0.f)!=3 || bpLimitDecimals(0.f,2e-4f)!=7 || bpLimitDecimals(0.f,nan)!=3)
+          failed("bpLimitDecimals","not the expected numbers of decimals"); }
+
     std::printf("histogramTest: %s (%d comparisons, %d failed)\n",gFail?"FAILED":"PASSED",gCompared,gFail);
     return gFail?1:0;
 }
