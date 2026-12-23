@@ -40,7 +40,8 @@ Sections:
               the complete temporary file of write_ims and convert_to_ims and names it in the OSError;
               on Windows the rename waits for a target held 0.3 s, and fails after about 2 s (the
               temporary file kept and named) for one held 3 s
-  h5py        with h5py and hdf5plugin installed: every level read through h5py equals read_ims
+  h5py        with h5py and hdf5plugin installed: every level read through h5py equals read_ims;
+              ims_info of a file whose linked part is missing (an error), read_ims of big-endian data
   importorder with scipy, cpp-zarr and cpp-tiff installed: this package imported and used after
               numpy, scipy, cppzarr and cpptiff were used, and before (fresh processes)
   fork        (Linux, macOS) after a write, a write in a child made by os.fork() ends within 60 s
@@ -1374,6 +1375,27 @@ def test_h5py(tmp):
             ok &= np.array_equal(np.transpose(data, (0, 2, 1)),
                                  piw.read_ims(f, d['resolution_level'], d['timepoint'], d['channel']))
     check(ok, f'h5py: all {len(info["datasets"])} datasets equal read_ims')
+
+    # a part that is missing is an error, not a time point or channel less
+    a = sample((5, 20, 30), np.uint16)
+    piw.write_ims(f, [[a, a], [a, a]])
+    for name in ('DataSet/ResolutionLevel 0/TimePoint 1', 'DataSet/ResolutionLevel 0/TimePoint 0/Channel 1'):
+        g = os.path.join(tmp, 'link.ims')
+        shutil.copyfile(f, g)
+        with h5py.File(g, 'r+') as h:
+            del h[name]
+            h[name] = h5py.ExternalLink('gone.ims', '/' + name)
+        raises(RuntimeError, lambda: piw.ims_info(g), f'ims_info with {name} in a file that is missing')
+    # big-endian data
+    for dtype in (np.uint16, np.uint32, np.float32):
+        a = sample((5, 20, 30), dtype)
+        piw.write_ims(f, a)
+        with h5py.File(f, 'r+') as h:
+            group = h['DataSet/ResolutionLevel 0/TimePoint 0/Channel 0']
+            data, chunks = group['Data'][...], group['Data'].chunks
+            del group['Data']
+            group.create_dataset('Data', data=data.astype(data.dtype.newbyteorder('>')), chunks=chunks, **hdf5plugin.LZ4())
+        check(np.array_equal(piw.read_ims(f), a), f'read_ims of big-endian {np.dtype(dtype).name} data')
 
 
 # ---- importorder

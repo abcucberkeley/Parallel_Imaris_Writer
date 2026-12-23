@@ -637,8 +637,13 @@ bool decodeChunk(const Pipeline& aPipeline, unsigned aMask, std::vector<uint8_t>
     return aChunk.size() == aBytes;
 }
 
+// Turns the bytes of every sample round (big-endian data).
+void swapBytes(std::vector<uint8_t>& aData, size_t aBytes){
+    for(size_t i = 0; i + aBytes <= aData.size(); i += aBytes) std::reverse(aData.begin() + i, aData.begin() + i + aBytes);
+}
+
 // Copies the part of a decoded chunk (dims aChunk, X fastest, at aOrigin) inside [aStart, aEnd)
-// to the output; with aData NULL it writes zeros there (a chunk that is not stored).
+// to the output; with aData NULL it writes zeros there (a chunk that is not stored; its fill value is 0).
 template<typename T>
 void scatterChunk(const T* aData, const uint64_t aChunk[3], const uint64_t aOrigin[3], const uint64_t aStart[3],
                   const uint64_t aEnd[3], T* aOut, const int64_t aStride[3]){
@@ -789,11 +794,24 @@ Status thumbnailCrc(hid_t aFile, uint32_t& aCrc){
     return Status();
 }
 
-// Counts the groups "<aPrefix>0", "<aPrefix>1", ... under aParent.
-unsigned countNumbered(hid_t aFile, const std::string& aParent, const char* aPrefix){
-    unsigned vCount = 0;
-    while(pathExists(aFile, aParent + "/" + aPrefix + std::to_string(vCount))) ++vCount;
-    return vCount;
+// Counts the groups "<aPrefix>0", "<aPrefix>1", ... under aParent. One whose link is there but does not open (the
+// part file of a linkparts .ims is missing or unreadable) is an error, not the end of the count.
+Status countNumbered(hid_t aFile, const std::string& aParent, const char* aPrefix, unsigned& aCount){
+    aCount = 0;
+    std::string vPath;
+    while(pathExists(aFile, vPath = aParent + "/" + aPrefix + std::to_string(aCount))) ++aCount;
+    if(!pathExists(aFile, aParent) || H5Lexists(aFile, vPath.c_str(), H5P_DEFAULT) == 0) return Status();
+    std::string vText = "could not open " + vPath;
+    H5L_info2_t vLink;
+    if(H5Lget_info2(aFile, vPath.c_str(), &vLink, H5P_DEFAULT) >= 0 && vLink.type == H5L_TYPE_EXTERNAL){
+        std::vector<char> vValue(vLink.u.val_size + 1, 0);
+        const char *vPart = NULL, *vObject = NULL;
+        if(H5Lget_val(aFile, vPath.c_str(), vValue.data(), vValue.size(), H5P_DEFAULT) >= 0 &&
+           H5Lunpack_elink_val(vValue.data(), vLink.u.val_size, NULL, &vPart, &vObject) >= 0){
+            vText += std::string(", a link to ") + vObject + " in the file " + vPart + " (is it missing or unreadable?)";
+        }
+    }
+    return Status(Code::ReadFailed, vText);
 }
 
 Status infoLocked(const std::string& aFile, ImsInfo& aInfo, bool aChecksums){
@@ -801,9 +819,10 @@ Status infoLocked(const std::string& aFile, ImsInfo& aInfo, bool aChecksums){
     Status vStatus = openFile(aFile, vFile);
     if(!vStatus.ok()) return vStatus;
     ImsInfo vInfo;
-    vInfo.levels = countNumbered(vFile, "/DataSet", "ResolutionLevel ");
-    if(vInfo.levels) vInfo.timepoints = countNumbered(vFile, "/DataSet/ResolutionLevel 0", "TimePoint ");
-    if(vInfo.timepoints) vInfo.channels = countNumbered(vFile, "/DataSet/ResolutionLevel 0/TimePoint 0", "Channel ");
+    vStatus = countNumbered(vFile, "/DataSet", "ResolutionLevel ", vInfo.levels);
+    if(vStatus.ok() && vInfo.levels) vStatus = countNumbered(vFile, "/DataSet/ResolutionLevel 0", "TimePoint ", vInfo.timepoints);
+    if(vStatus.ok() && vInfo.timepoints) vStatus = countNumbered(vFile, "/DataSet/ResolutionLevel 0/TimePoint 0", "Channel ", vInfo.channels);
+    if(!vStatus.ok()) return Status(vStatus.code, aFile + ": " + vStatus.message);
     if(!vInfo.channels) return Status(Code::ReadFailed, aFile + " is not an .ims file (it has no " + datasetGroup(0, 0, 0) + ").");
 
     for(unsigned vL = 0; vL < vInfo.levels; ++vL){
@@ -905,7 +924,8 @@ Status verifyLocked(const std::string& aFile, ImsVerifyResult& aResult){
         return bad("no usable /DataSetInfo/TimeInfo FileTimePoints (the file was not finished)");
     }
     vResult.timepoints = (unsigned)vTimepoints;
-    vResult.channels = countNumbered(vFile, "/DataSetInfo", "Channel ");
+    vStatus = countNumbered(vFile, "/DataSetInfo", "Channel ", vResult.channels);
+    if(!vStatus.ok()) return bad(vStatus.message);
     if(!vResult.channels) return bad("no /DataSetInfo/Channel 0 (the file was not finished)");
 
     // Level 0's sample type, and the pyramid ImarisWriter makes of that size and type.
@@ -1040,6 +1060,32 @@ Status readLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepoint
     const size_t vChunkBytes = (size_t)(vChunk[0]*vChunk[1]*vChunk[2])*vBytes;
     const int vThreads = aThreads > 0 ? aThreads : omp_get_max_threads();
 
+    // What files of other programs may have: fewer voxels than ImageSizeX/Y/Z say (an error), big-endian samples
+    // (swapped below), and a fill value other than 0, the value of every voxel of a chunk that is not stored.
+    Hid vSpace(H5Dget_space(vData), H5Sclose), vFileType(H5Dget_type(vData), H5Tclose);
+    hsize_t vExtent[3] = {0, 0, 0};
+    if(!vSpace.valid() || !vFileType.valid() || H5Sget_simple_extent_ndims(vSpace) != 3 ||
+       H5Sget_simple_extent_dims(vSpace, vExtent, NULL) != 3 ||
+       vExtent[2] < vSize[0] || vExtent[1] < vSize[1] || vExtent[0] < vSize[2]){
+        const uint64_t vHas[3] = {vExtent[2], vExtent[1], vExtent[0]};
+        return Status(Code::ReadFailed, vPath + " holds " + sizeText(vHas) + " voxels, fewer than its ImageSizeX, Y and Z (" +
+                      sizeText(vSize) + ").");
+    }
+    const bool vSwap = vBytes > 1 && H5Tget_order(vFileType) == H5T_ORDER_BE;
+    std::vector<uint8_t> vFill;   // a chunk of the fill value; empty: 0
+    H5D_fill_value_t vDefined = H5D_FILL_VALUE_DEFAULT;
+    if(H5Pfill_value_defined(vPlist, &vDefined) >= 0 && vDefined == H5D_FILL_VALUE_USER_DEFINED){
+        uint8_t vValue[4] = {0, 0, 0, 0};
+        const hid_t vNative = vType == DataType::Float32 ? H5T_NATIVE_FLOAT : vType == DataType::UInt32 ? H5T_NATIVE_UINT32 :
+                              vType == DataType::UInt16 ? H5T_NATIVE_UINT16 : H5T_NATIVE_UINT8;
+        if(H5Pget_fill_value(vPlist, vNative, vValue) < 0) return Status(Code::ReadFailed, "could not read the fill value of " + vPath);
+        if(vValue[0] || vValue[1] || vValue[2] || vValue[3]){
+            vFill.resize(vChunkBytes);
+            for(size_t i = 0; i < vChunkBytes; ++i) vFill[i] = vValue[i%vBytes];
+        }
+    }
+    const uint8_t* const vMissing = vFill.empty() ? NULL : vFill.data();
+
     // Chunks in (z, y, x) order, read in batches of about 256 MiB of stored bytes; each batch is
     // decoded and copied out in parallel.
     struct Raw { uint64_t origin[3]; unsigned mask; bool stored; std::vector<uint8_t> bytes; };
@@ -1064,7 +1110,8 @@ Status readLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepoint
                                                   std::to_string(vRaw.origin[1]) + "," + std::to_string(vRaw.origin[2]) + " does not decode"; }
                     continue;
                 }
-                scatterChunk(vBytes, vRaw.stored ? vRaw.bytes.data() : NULL, vChunk, vRaw.origin, aStart, aEnd, aOut, aStride);
+                if(vRaw.stored && vSwap) swapBytes(vRaw.bytes, vBytes);
+                scatterChunk(vBytes, vRaw.stored ? vRaw.bytes.data() : vMissing, vChunk, vRaw.origin, aStart, aEnd, aOut, aStride);
                 std::vector<uint8_t>().swap(vRaw.bytes);
             }
         }

@@ -1,5 +1,5 @@
 // Inputs that are not all alike, that change during a run, or that cannot be read whole: the right voxels or an error.
-//   usage: inputTest <path-to-parallelimariswriter> [workdir [box|swap|tiles|folders [number of a box case]]]
+//   usage: inputTest <path-to-parallelimariswriter> [workdir [box|swap|tiles|folders|ims [number of a box case]]]
 //   1. a bounding box over inputs of different sizes (channels or time points with more or fewer rows, columns and
 //      pages): uint8, uint16, uint32 and float32, striped and tiled TIFFs, LZW, zstd and zlib, an ImageJ stack in one
 //      directory beside multi-directory files, and Zarrs; whole and with -C; through piw::convert (the direct engine
@@ -9,6 +9,8 @@
 //   3. tile plans: Zarrs of different sizes under a box, setup's refusal of them, a Zarr replaced after the plan.
 //   4. folders: a listing that fails part-way (a readdir of this program's, not on Windows), a folder given twice under
 //      two spellings or through a link, and names that begin with "._" (macOS's side files), which are no inputs.
+//   5. reading .ims files of other programs: an external link to a part that is missing, big-endian samples, fewer
+//      voxels than ImageSizeX/Y/Z say, chunks that are not stored with a fill value other than 0.
 // Portable; the cluster steps of a time series are not run on Windows, where they are not supported.
 #include <algorithm>
 #include <cerrno>
@@ -26,6 +28,7 @@
 #include <dlfcn.h>
 #include <sys/wait.h>
 #endif
+#include <hdf5.h>
 #include <zlib.h>
 #include "parallelimariswriter.h"
 #include "parallel.h"            // src/: the cluster steps
@@ -471,6 +474,109 @@ static void folderTests(const std::string& exe, const fs::path& work){
     check(s.ok() && plan.timepoints == 6, "the cluster plan: six time points (" + s.message + ")");
 }
 
+// An .ims-like file of one 40 x 20 x 10 (X, Y, Z) image whose Data has the type, extent and fill value given; the
+// voxels (x + 100*y + 10000*z) mod 60000 + 1, of which only the first chunk is written with aSparse.
+static const hsize_t kChunkZYX[3] = {5, 10, 16};
+static void writeIms(const fs::path& path, hid_t fileType, hid_t memType, const hsize_t extent[3], const void* fill, const void* data, bool sparse){
+    const hid_t f = H5Fcreate(path.string().c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+    const hid_t groups = H5Pcreate(H5P_LINK_CREATE);
+    H5Pset_create_intermediate_group(groups, 1);
+    const hid_t g = H5Gcreate2(f, "/DataSet/ResolutionLevel 0/TimePoint 0/Channel 0", groups, H5P_DEFAULT, H5P_DEFAULT);
+    const char* const names[3] = {"ImageSizeX", "ImageSizeY", "ImageSizeZ"};
+    const char* const values[3] = {"40", "20", "10"};
+    for(int i = 0; i < 3; ++i){   // 1-D arrays of one-byte strings, as in every .ims
+        const hsize_t two = 2;
+        const hid_t space = H5Screate_simple(1, &two, NULL), a = H5Acreate2(g, names[i], H5T_C_S1, space, H5P_DEFAULT, H5P_DEFAULT);
+        H5Awrite(a, H5T_C_S1, values[i]);
+        H5Aclose(a); H5Sclose(space);
+    }
+    const hid_t space = H5Screate_simple(3, extent, NULL), create = H5Pcreate(H5P_DATASET_CREATE);
+    H5Pset_chunk(create, 3, kChunkZYX);
+    if(fill) H5Pset_fill_value(create, memType, fill);
+    const hid_t d = H5Dcreate2(g, "Data", fileType, space, H5P_DEFAULT, create, H5P_DEFAULT);
+    const hsize_t zero[3] = {0, 0, 0};
+    const hid_t part = H5Scopy(space);
+    if(sparse) H5Sselect_hyperslab(part, H5S_SELECT_SET, zero, NULL, kChunkZYX, NULL);
+    check(d >= 0 && H5Dwrite(d, memType, part, part, H5P_DEFAULT, data) >= 0, "the file written for the test, " + path.filename().string());
+    H5Sclose(part); H5Dclose(d); H5Pclose(create); H5Sclose(space); H5Gclose(g); H5Pclose(groups); H5Fclose(f);
+}
+
+template<class T> static void imsTypeTests(const fs::path& dir, const char* name, piw::DataType type, hid_t little, hid_t big, hid_t native){
+    const hsize_t extent[3] = {10, 20, 40}, shorter[3] = {10, 20, 32};
+    std::vector<T> want(10*20*40), got(want.size());
+    for(size_t z = 0; z < 10; ++z) for(size_t y = 0; y < 20; ++y) for(size_t x = 0; x < 40; ++x)
+        want[x + 40*y + 800*z] = (T)((x + 100*y + 10000*z)%60000 + 1);
+    const uint64_t start[3] = {0, 0, 0}, end[3] = {40, 20, 10};
+    const int64_t stride[3] = {1, 40, 800};
+    auto read = [&](const fs::path& p){
+        std::fill(got.begin(), got.end(), (T)77);
+        return piw::readIms(p.string(), 0, 0, 0, start, end, type, got.data(), stride, 2);
+    };
+    const fs::path f = dir/(std::string(name) + ".ims");
+    writeIms(f, little, native, extent, NULL, want.data(), false);
+    piw::Status s = read(f);
+    check(s.ok() && got == want, std::string(name) + ", little-endian (" + s.message + ")");
+    writeIms(f, big, native, extent, NULL, want.data(), false);
+    s = read(f);
+    check(s.ok() && got == want, std::string(name) + ", big-endian (" + s.message + ")");
+    writeIms(f, little, native, shorter, NULL, want.data(), false);
+    s = read(f);
+    check(s.code == piw::Code::ReadFailed, std::string(name) + ", Data smaller than ImageSizeX: an error (" + (s.ok() ? "none" : s.message) + ")");
+    std::vector<T> sparse = want;
+    for(const T fill : {(T)0, (T)201}) for(const hid_t order : {little, big}){
+        for(size_t z = 0; z < 10; ++z) for(size_t y = 0; y < 20; ++y) for(size_t x = 0; x < 40; ++x)
+            if(z >= kChunkZYX[0] || y >= kChunkZYX[1] || x >= kChunkZYX[2]) sparse[x + 40*y + 800*z] = fill;
+        writeIms(f, order, native, extent, &fill, want.data(), true);
+        s = read(f);
+        check(s.ok() && got == sparse, std::string(name) + ", chunks that are not stored, fill value " + (fill ? "201" : "0") +
+              (order == big ? ", big-endian (" : " (") + s.message + ")");
+    }
+}
+
+static void imsTests(const fs::path& work){
+    const fs::path dir = work/"ims";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    std::printf("[.ims files with a linked part that is missing]\n");
+    const Image v = image("uint16", 40, 50, 12, 1);
+    piw::WriteOptions o;
+    o.outputFile = (dir/"whole.ims").string();
+    o.dataType = piw::DataType::UInt16;
+    o.size[0] = 50; o.size[1] = 40; o.size[2] = 12;
+    o.channels = 2; o.timepoints = 3;
+    piw::Volume one;
+    one.data = v.data.data();
+    one.stride[0] = 1; one.stride[1] = 50; one.stride[2] = 2000;
+    piw::Status s = piw::writeVolumes(o, std::vector<piw::Volume>(6, one));
+    piw::ImsInfo info;
+    if(s.ok()) s = piw::imsInfo(o.outputFile, info);
+    check(s.ok() && info.levels == 1 && info.timepoints == 3 && info.channels == 2, "the whole file (" + s.message + ")");
+    for(const char* object : {"/DataSet/ResolutionLevel 0/TimePoint 2", "/DataSet/ResolutionLevel 0/TimePoint 0/Channel 1"}){
+        const fs::path f = dir/"linked.ims", part = dir/"part.ims";
+        for(const fs::path& to : {f, part}) fs::copy_file(o.outputFile, to, fs::copy_options::overwrite_existing);
+        const hid_t h = H5Fopen(f.string().c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+        const bool made = H5Ldelete(h, object, H5P_DEFAULT) >= 0 && H5Lcreate_external("part.ims", object, h, object, H5P_DEFAULT, H5P_DEFAULT) >= 0;
+        H5Fclose(h);
+        info = piw::ImsInfo();
+        s = piw::imsInfo(f.string(), info);
+        check(made && s.ok() && info.timepoints == 3 && info.channels == 2, std::string(object) + " in a part: 3 time points, 2 channels (" + s.message + ")");
+        for(int broken = 0; broken < 2; ++broken){
+            fs::remove(part);
+            if(broken) std::ofstream(part) << "no HDF5 file";
+            info = piw::ImsInfo();
+            s = piw::imsInfo(f.string(), info);
+            check(s.code == piw::Code::ReadFailed && s.message.find(object) != std::string::npos && s.message.find("part.ims") != std::string::npos,
+                  std::string(broken ? "a part that is no HDF5 file" : "no part") + ": an error that names it (" +
+                  (s.ok() ? std::to_string(info.timepoints) + " time points, " + std::to_string(info.channels) + " channels" : s.message) + ")");
+        }
+    }
+    std::printf("[.ims files with other byte orders, extents and fill values]\n");
+    imsTypeTests<uint8_t>(dir, "uint8", piw::DataType::UInt8, H5T_STD_U8LE, H5T_STD_U8BE, H5T_NATIVE_UINT8);
+    imsTypeTests<uint16_t>(dir, "uint16", piw::DataType::UInt16, H5T_STD_U16LE, H5T_STD_U16BE, H5T_NATIVE_UINT16);
+    imsTypeTests<uint32_t>(dir, "uint32", piw::DataType::UInt32, H5T_STD_U32LE, H5T_STD_U32BE, H5T_NATIVE_UINT32);
+    imsTypeTests<float>(dir, "float32", piw::DataType::Float32, H5T_IEEE_F32LE, H5T_IEEE_F32BE, H5T_NATIVE_FLOAT);
+}
+
 int main(int argc, char** argv){
     if(argc < 2){ std::fprintf(stderr, "usage: %s <parallelimariswriter> [workdir]\n", argv[0]); return 2; }
     const std::string exe = argv[1];
@@ -482,6 +588,7 @@ int main(int argc, char** argv){
     if(part.empty() || part == "swap") swapTests(work);
     if(part.empty() || part == "tiles") tileTests(exe, work);
     if(part.empty() || part == "folders") folderTests(exe, work);
+    if(part.empty() || part == "ims") imsTests(work);
     if(!gFailures) fs::remove_all(work);
     std::printf(gFailures ? "inputTest FAILED (%d)\n" : "inputTest passed\n", gFailures);
     return gFailures ? 1 : 0;
