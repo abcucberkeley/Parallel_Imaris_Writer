@@ -167,7 +167,7 @@ static void forkOmpTests(const fs::path& work){
     const char* const before[] = {"a parallel region of its own", "a conversion", "setup", "a worker"};
     for(int k = 0; k < 4; ++k){
         const std::string wd = "forkomp_wd" + std::to_string(k);
-        const int code = waitChild(forkFresh([&]{
+        auto parent = [&]{
             omp_set_num_threads(4);
             int threads = 0, rc = 0;
             if(k == 0){
@@ -184,7 +184,9 @@ static void forkOmpTests(const fs::path& work){
             if(child == 0) _exit(setup(wd));
             const int inner = waitChild(child, 20);
             return inner == -1 ? 99 : inner;
-        }), 60);
+        };
+        // in a thread that the child starts: on the thread a fork left, cpp-zarr runs its regions in another thread
+        const int code = waitChild(forkFresh([&]{ int rc = 50; std::thread([&]{ rc = parent(); }).join(); return rc; }), 60);
         check(code == 0 && fs::exists(work/wd/"manifest.json"), std::string("after ") + before[k] + (code == 99 ? ": it hung" : "") + " (" + std::to_string(code) + ")");
     }
 }

@@ -1451,16 +1451,20 @@ struct Timed {
 };
 
 #if defined(__linux__)
-static int helperThreads(){
+// The name of a thread of this process ("" when it has ended: then the open or the read fails, for which a stream throws).
+static std::string threadName(const fs::path& task){
+    char name[64] = {0};
+    if(FILE* f = std::fopen((task/"comm").string().c_str(), "r")){ if(!std::fgets(name, sizeof name, f)) name[0] = 0; std::fclose(f); }
+    name[std::strcspn(name, "\n")] = 0;
+    return name;
+}
+static int threadsNamed(const char* name){
     int n = 0;
     std::error_code ec;
-    for(const auto& e : fs::directory_iterator("/proc/self/task", ec)){
-        std::string comm = readText(e.path()/"comm");
-        while(!comm.empty() && (comm.back() == '\n' || comm.back() == '\r')) comm.pop_back();
-        if(comm == "piw-writeback") ++n;
-    }
+    for(fs::directory_iterator e("/proc/self/task", ec), end; !ec && e != end; e.increment(ec)) if(threadName(e->path()) == name) ++n;
     return n;
 }
+static int helperThreads(){ return threadsNamed("piw-writeback"); }
 
 // The process's descriptors of the file (also once it is removed: "<path> (deleted)").
 static int openDescriptors(const fs::path& file){
@@ -1630,16 +1634,7 @@ static void writebackTests(const std::string& exe, const fs::path& work, const f
 // middle of a batch stops the call at that poll, and a failed write (whose error surfaces at a later CopyBlock
 // or at the finish) gives WriteFailed; either way the output is removed and no fill thread is left.
 #if defined(__linux__)
-static int fillThreads(){
-    int n = 0;
-    std::error_code ec;
-    for(const auto& e : fs::directory_iterator("/proc/self/task", ec)){
-        std::string comm = readText(e.path()/"comm");
-        while(!comm.empty() && (comm.back() == '\n' || comm.back() == '\r')) comm.pop_back();
-        if(comm == "piw-fill") ++n;
-    }
-    return n;
-}
+static int fillThreads(){ return threadsNamed("piw-fill"); }
 #else
 static int fillThreads(){ return 0; }
 #endif
@@ -1681,9 +1676,8 @@ static std::string threadNames(){
     std::vector<std::string> names;
     std::error_code ec;
     for(fs::directory_iterator e("/proc/self/task", ec), end; !ec && e != end; e.increment(ec)){
-        std::string comm = readText(e->path()/"comm");
-        while(!comm.empty() && (comm.back() == '\n' || comm.back() == '\r')) comm.pop_back();
-        names.push_back(comm);
+        const std::string name = threadName(e->path());
+        if(!name.empty()) names.push_back(name);
     }
     std::sort(names.begin(), names.end());
     std::string text;
