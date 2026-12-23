@@ -833,6 +833,17 @@ static void clusterPart(const fs::path& work, const std::string& kind, const std
         if(!verify) break;
         if(fs::exists(out)) copyFolder(saved, wd);
     }
+#ifndef _WIN32
+    if(store != "packs"){   // called by itself, with a result that has no memory yet: when the file has its name, nothing may fail any more
+        piw::MonoFinishOptions mo; mo.workdir = folder; mo.numThreads = fo.numThreads; bool ok = false;
+        s = Sweep();
+        s.name = "monoFinish"; s.least = 10; s.leastLarge = 0; s.every = 5; s.last = 20;
+        s.begin = [&]{ if(fs::exists(out)) copyFolder(saved, wd); };
+        s.call = [&]{ piw::MonoFinishResult r; const piw::Status f = piw::monoFinish(mo, &r); ok = f.ok(); return f; };
+        s.after = [&]{ return !ok && fs::exists(out) ? std::string("a file left") : std::string(); };
+        sweep(s);
+    }
+#endif
     if(fs::exists(out)) copyFolder(saved, wd);
     mustBeOk(finish(), "clusterFinish after the failures");
     const std::string wrong = otherFile(reference, out, isFloat);

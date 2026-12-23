@@ -84,7 +84,7 @@ int reached(const char* call, const char* path, bool direct = false){
     Hook& h = hook();
     if(!h.on || h.call != call || !path || !std::strstr(path, h.part.c_str())) return Go;
     if(h.action == "einval") return direct ? Fail : Go;
-    if(++h.seen != h.nth) return Go;
+    const int now = ++h.seen; if(h.action == "eioon" ? now < h.nth : now != h.nth) return Go;   // eioon: from then on, as on a full disk
     if(h.action == "pause"){ pauseHere(h.dir); h.old = true; }
     else if(h.action == "kill") kill(getpid(), SIGKILL);
     else if(h.action == "killafter") return KillAfter;
@@ -461,7 +461,7 @@ static void types(){
     return true;
 }
 static void packs(){
-    const Kind k = makeKind("packs"); const fs::path wd = gWork / "wd", out = wd / "output.ims"; std::string o, why;
+    const Kind k_ = makeKind("packs"); const Kind& k = k_; const fs::path wd = gWork / "wd", out = wd / "output.ims"; std::string o, why;
     copyTree(k.done, wd); int rc = step(finishArgs(wd, true), &o); check(rc == 0 && has(o, "--verify") && same(k.ref, out, &why), "packs: finish --verify: " + o + why);
     for(const char* cmd : {"finish", "monitor"}){
         copyTree(k.done, wd); fs::path pack; for(const auto& e : fs::directory_iterator(wd / "chunks")) if(e.path().extension() == ".pack" && (pack.empty() || e.path() < pack)) pack = e.path();
@@ -484,11 +484,14 @@ static void packs(){
     int left = 0; for(const auto& e : fs::directory_iterator(wd / "chunks")) if(has(e.path().filename().string(), ".tmp")) left++;
     check(left == 0, "packs: finish leaves " + std::to_string(left) + " temporary files");
     // each write of the merge fails once
-    int failed = 0;
-    for(int n = 1; n <= 400; n++){ copyTree(k.done, wd); const bool sparse = n > 40 && n % 16; if(sparse) continue;
-        rc = step(finishArgs(wd), &o, "pwrite:output.ims:" + std::to_string(n) + ":eio"); if(rc) failed++;
-        check(rc ? !fs::exists(out) : same(k.ref, out, &why), "packs: write " + std::to_string(n) + " of the merge failed: exit status " + std::to_string(rc) + ", the file: " + why);
-        if(rc == 0 && n > 40) break; }
+    int failed = 0, n = 1, from = 1 << 30;
+    const auto failWrite = [&](int k){ copyTree(k_.done, wd);
+        rc = step(finishArgs(wd), &o, "pwrite:output.ims:" + std::to_string(k) + (k < from ? ":eio" : ":eioon")); if(rc) failed++;
+        check(rc ? !fs::exists(out) : same(k_.ref, out, &why), "packs: write " + std::to_string(k) + " of the merge failed: exit status " + std::to_string(rc) + ", the file: " + why); return rc != 0; };
+    for(; n <= 4000; n += n < 40 ? 1 : 16) if(!failWrite(n) && n > 40) break;
+    // and from each of the last ones on, which closing the file makes: after one failure HDF5 writes them again as the program ends
+    from = 0; int last = 0; for(int k = n - 1; k > 40 && last < 12; k--) if(failWrite(k)) last++;
+    check(last == 12, "packs: only " + std::to_string(last) + " of the last writes failed");
     check(failed >= 10, "packs: only " + std::to_string(failed) + " failed writes");
 #endif
 }
