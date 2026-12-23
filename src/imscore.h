@@ -359,8 +359,8 @@ inline void tileBlockRange(const Lev& L,long tile,bpSize cb0[3],bpSize cb1[3]){
     bpSize t[3]={(bpSize)tile%L.nt[0],((bpSize)tile/L.nt[0])%L.nt[1],(bpSize)tile/(L.nt[0]*L.nt[1])};
     for(int a=0;a<3;a++){ cb0[a]=t[a]*L.tb[a]; cb1[a]=std::min(cb0[a]+L.tb[a],L.nch[a]); }
 }
-inline double voxClean(float f){ char b[32]; snprintf(b,sizeof b,"%.7g",(double)f); return atof(b); }
-inline double floatExact(float f){ char b[32]; snprintf(b,sizeof b,"%.9g",(double)f); return atof(b); }   // reads back to f
+inline double voxClean(float f){ const numbertext::PointLocale point; char b[32]; snprintf(b,sizeof b,"%.7g",(double)f); return atof(b); }
+inline double floatExact(float f){ const numbertext::PointLocale point; char b[32]; snprintf(b,sizeof b,"%.9g",(double)f); return atof(b); }   // reads back to f
 // The pyramid of an X*Y*Z volume of elem-byte voxels: per level its size, block (chunk) size, chunk grid, and
 // the grid of cap-voxel tiles (one worker each). chunkBytes = the chunk budget, chunkBudgetBytes() by default.
 // nT = the timepoints of the file: ImarisWriter's block layout takes them into account (a block may span
@@ -615,7 +615,7 @@ inline bool readStrAttr(hid_t o,const char* n,std::string& v){
     if(t<0||np<0||H5Tget_class(t)!=H5T_STRING||H5Tis_variable_str(t)!=0) return false;
     std::vector<char> b((size_t)np*H5Tget_size(t)+1,0); if(np>0&&H5Aread(a,t,b.data())<0) return false;
     v=b.data(); return true; }
-inline std::string fstr(float v,int p){ std::ostringstream o; o.imbue(std::locale::classic()); o.setf(std::ios::fixed); o<<std::setprecision(p)<<v; return o.str(); }
+inline std::string fstr(float v,int p){ const numbertext::PointLocale point; std::ostringstream o; o.imbue(std::locale::classic()); o.setf(std::ios::fixed); o<<std::setprecision(p)<<v; return o.str(); }
 inline bool writeU64(hid_t g,const char* n,const std::vector<uint64_t>& v){
     hsize_t d=v.size(); hid_t sp=H5Screate_simple(1,&d,NULL); if(sp<0) return false;
     hid_t ds=H5Dcreate2(g,n,H5T_STD_U64LE,sp,H5P_DEFAULT,H5P_DEFAULT,H5P_DEFAULT); bool ok=ds>=0&&H5Dwrite(ds,H5T_NATIVE_UINT64,H5S_ALL,H5S_ALL,H5P_DEFAULT,v.data())>=0;

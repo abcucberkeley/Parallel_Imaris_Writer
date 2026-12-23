@@ -19,10 +19,11 @@
 
 namespace numbertext {
 
-// While one lives, this thread has the C locale if the process's decimal point has more than one byte: for the JSON
-// parser, which knows any point of one byte. It must not have it for a comma: on macOS the parser would then ask
-// localeconv, which tells the thread's point, and call strtod, which still takes the process's. Nothing on Windows,
-// whose threads share the locale.
+// For the JSON parser, which asks localeconv for the decimal point, knows any of one byte, and calls strtod. While one
+// lives, this thread has the C locale if its decimal point has more than one byte. On macOS it has the process's locale
+// else: there localeconv and printf take the point of the thread's own locale (uselocale), but strtod the process's, and
+// a C++ stream, which writes with printf, sets only the process's to C for that. So whatever uses two of these needs one
+// there. Nothing on Windows, whose threads share the locale.
 class PointLocale {
 public:
     PointLocale();
@@ -40,7 +41,13 @@ inline const char* decimalPoint(){
     return vLocale && vLocale->decimal_point && *vLocale->decimal_point ? vLocale->decimal_point : ".";
 }
 
-#ifndef _WIN32
+#ifdef __APPLE__
+inline PointLocale::PointLocale() : mPoint((locale_t)0), mBefore(uselocale(LC_GLOBAL_LOCALE)) {
+    if(strlen(decimalPoint()) > 1) mPoint = newlocale(LC_ALL_MASK, "C", (locale_t)0);
+    if(mPoint) uselocale(mPoint);
+}
+inline PointLocale::~PointLocale(){ uselocale(mBefore); if(mPoint) freelocale(mPoint); }
+#elif !defined(_WIN32)
 inline PointLocale::PointLocale() : mPoint(strlen(decimalPoint()) > 1 ? newlocale(LC_ALL_MASK, "C", (locale_t)0) : (locale_t)0),
                                     mBefore(mPoint ? uselocale(mPoint) : (locale_t)0) {}
 inline PointLocale::~PointLocale(){ if(mPoint){ uselocale(mBefore); freelocale(mPoint); } }
@@ -49,6 +56,10 @@ inline PointLocale::PointLocale(){}
 inline PointLocale::~PointLocale(){}
 #endif
 
+#ifdef __APPLE__   // told the locale (NULL: C), since localeconv does not tell which point strtod takes (PointLocale)
+inline double toDouble(const char* aText, char** aEnd = NULL){ return strtod_l(aText, aEnd, NULL); }
+inline float toFloat(const char* aText, char** aEnd = NULL){ return strtof_l(aText, aEnd, NULL); }
+#else
 template<class T> T parse(const char* aText, char** aEnd, T (*aParse)(const char*, char**)){
     const char* vPoint = decimalPoint();
     if(!strcmp(vPoint, ".")) return aParse(aText, aEnd);
@@ -66,6 +77,7 @@ template<class T> T parse(const char* aText, char** aEnd, T (*aParse)(const char
 }
 inline double toDouble(const char* aText, char** aEnd = NULL){ return parse<double>(aText, aEnd, strtod); }
 inline float toFloat(const char* aText, char** aEnd = NULL){ return parse<float>(aText, aEnd, strtof); }
+#endif
 
 // aCount numbers with aSeparator between them (' ': any white space or none, as sscanf takes it). Returns how many
 // were read, *aRest what follows the last one.
@@ -84,7 +96,7 @@ inline int toFloats(const char* aText, char aSeparator, float* aValues, int aCou
     return n;
 }
 
-// printf's text of one number (aFormat: "%.9g", ...).
+// printf's text of one number (aFormat: "%.9g", ...). printf's point is localeconv's on every system.
 inline std::string format(const char* aFormat, double aValue){
     char vBuffer[64];
     snprintf(vBuffer, sizeof vBuffer, aFormat, aValue);

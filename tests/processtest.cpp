@@ -14,8 +14,9 @@
 //                 a stopped task runs when it is started again (Linux and macOS)
 //   locale      : with a comma as the decimal point (LC_NUMERIC) the files, read_ims's numbers and the command line's
 //                 are the C locale's: a conversion with wavelengths, a float32 series plan, setup's and monoinit's
-//                 voxel sizes, linkparts' thumbnail; a plan's numbers with a decimal point of two bytes too (Linux and
-//                 macOS). Skipped when no such locale is installed
+//                 voxel sizes, linkparts' thumbnail; a plan's numbers with a decimal point of two bytes, and a thread
+//                 whose own locale has another point than the process's, too (Linux and macOS). Skipped when no such
+//                 locale is installed
 //   voxel sizes : 0, inf and NaN are refused by convert, writeVolumes and plans
 //   stale parts : a task removes from /dev/shm the parts of killed processes, under the names of 1.4.0 too, and
 //                 leaves those of running ones and of another container's processes (Linux, when it stages there)
@@ -581,9 +582,55 @@ static void manifestNumbers(const std::string& text, const std::string& what){
 #endif
 }
 
+#ifndef _WIN32
+// A thread with a locale of its own (uselocale), whose decimal point is another than the process's: on macOS localeconv
+// tells the thread's and strtod takes the process's. o: a conversion of small float32 values, whose ColorRange is computed
+// from the limits' texts; plain: its file when both have a point. comma: the name of a locale with a comma.
+static void threadLocaleTests(piw::WriteOptions o, const std::vector<piw::Volume>& volumes, const fs::path& plain, const std::string& comma, const fs::path& work){
+    for(const bool own : {true, false}){   // the thread's comma in a process with a point, and the other way round
+        const std::string what = own ? "a thread's own comma: " : "a thread's own point: ";
+        std::setlocale(LC_NUMERIC, own ? "C" : comma.c_str());
+        o.outputFile = native(work/(own ? "loc_thread_comma.ims" : "loc_thread_point.ims"));
+        double d = 0; float f[2] = {0, 0}, j[2] = {0, 0}; double clean = 0, exact = 0; int n = 0; std::string text, fixed, error; bool kept = false; piw::Status s;
+        std::thread([&]{
+            const locale_t mine = newlocale(LC_ALL_MASK, own ? comma.c_str() : "C", (locale_t)0);
+            if(!mine){ error = "no locale for the thread"; return; }
+            uselocale(mine);
+            d = numbertext::toDouble("0.0117");
+            n = numbertext::toFloats("0.0117 0.25", ' ', f, 2);
+            text = numbertext::format("%.4g", 0.0117);
+            fixed = imscore::fstr(0.0117f, 4);
+            clean = imscore::voxClean(0.0117f);
+            exact = imscore::floatExact(0.0117f);
+            try{
+                const std::string b = "[0.0117, 0.25]";
+                nlohmann::json a; imscore::parseJson(std::vector<uint8_t>(b.begin(), b.end()), a);
+                for(int i = 0; i < 2; ++i) j[i] = a.at(i).get<float>();
+            }catch(const std::exception& e){ error = e.what(); }
+            s = piw::writeVolumes(o, volumes);
+            kept = uselocale((locale_t)0) == mine;
+            uselocale(LC_GLOBAL_LOCALE);
+            freelocale(mine);
+        }).join();
+        std::setlocale(LC_NUMERIC, "C");
+        check(d == 0.0117 && n == 2 && f[0] == 0.0117f && f[1] == 0.25f, what + "numbertext reads 0.0117 as " + std::to_string(d) + ", " + std::to_string(f[0]));
+        check(text == "0.0117", what + "numbertext writes 0.0117 as " + text);
+        check(fixed == "0.0117", what + "the attributes' text of 0.0117 is " + fixed);
+        check(clean == 0.0117 && (float)exact == 0.0117f, what + "a voxel size of 0.0117 is " + std::to_string(clean) + ", " + std::to_string(exact) + " in a manifest");
+        check(error.empty() && j[0] == 0.0117f && j[1] == 0.25f, what + "the JSON parser reads 0.0117 as " + std::to_string(j[0]) + " " + error);
+        check(kept, what + "the thread keeps its locale");
+        check(s.ok(), what + "a float32 file of 0 to 1 " + s.message);
+        if(s.ok()) same(plain, o.outputFile, what + "... is that of a point");
+    }
+}
+#endif
+
 static void localeTests(const fs::path& work){
     std::printf("[a decimal comma]\n");
     if(!commaLocale()){ std::printf("  skip: no locale with a decimal comma is installed\n"); return; }
+#ifndef _WIN32
+    const std::string comma = std::setlocale(LC_NUMERIC, nullptr);
+#endif
     std::setlocale(LC_NUMERIC, "C");
     const fs::path dir = work/"loc"; fs::create_directories(dir);
     writeZarr(dir/"CamA_t0000.zarr", volume(7));
@@ -633,6 +680,9 @@ static void localeTests(const fs::path& work){
         piw::Volume a0 = v, a1 = v;
         a0.data = small.data(); a1.data = small.data() + 1;
         check(piw::writeVolumes(two, {a0, a1}).ok(), std::string(what) + "a float32 file of 0 to 1");
+#ifndef _WIN32
+        if(!k) threadLocaleTests(two, {a0, a1}, work/"loc_small_point.ims", comma, work);
+#endif
 
         std::vector<std::string> s = {"setup", native(dir), "CamA", native(work/("loc_wd_" + n)), "64,64,64", "0.5,0.25,1.5", "--store", "packs"};
         s.insert(s.end(), meta.begin(), meta.end());

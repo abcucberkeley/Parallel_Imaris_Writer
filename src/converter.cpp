@@ -1000,6 +1000,7 @@ void ImsWriter::writeMetadata(){
 
     bool aAutoAdjustColorRange = true;
 
+    const numbertext::PointLocale vPoint;   // ImarisWriter writes the colors' text with a stream, on this thread
     bpImageConverterC_Finish(mConverter,
                              &aImageExtent, &aParameters, &aTimeInfoPerTimePoint,
                              &aColorInfoPerChannel, aAutoAdjustColorRange);
