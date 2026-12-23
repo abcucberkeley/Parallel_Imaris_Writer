@@ -305,6 +305,12 @@ def test_cli(tmp):
     f2 = os.path.join(out2, 'second.ims')
     check(rc == 0 and is_hdf5(f2) and ims_matches(f2, vols[:1]), f'run_cli again (-C): exit code {rc}')
     check(piw.run_cli([]) == 1, 'run_cli without arguments: exit code 1')
+    out5, wd5 = os.path.join(tmp, 'again'), os.path.join(tmp, 'again_wd')
+    for again in (['-P', 'CamB'], ['-F', inputs]):      # given twice: refused, nothing written
+        args = ['-P', 'CamA', '-F', inputs, '-o', out5, '-r', 'zarr'] + again
+        rcs = piw.run_cli(args), piw.run_cli(['plan', wd5] + args)
+        check(rcs == (1, 1) and not os.path.exists(out5) and not os.path.exists(wd5),
+              f'run_cli and plan with a second {again[0]}: exit codes {rcs}, nothing written')
     raises(TypeError, lambda: piw.run_cli('-P CamA'), 'run_cli refuses one string')
 
     # python -m parallel_imaris_writer (the console script's main)

@@ -249,8 +249,8 @@ The converter finds its inputs by matching a file-name pattern inside one or mor
 | Flag | Description |
 | --- | --- |
 | `-r` | Reader: `tiff` or `zarr` (default: `tiff`) |
-| `-F` | Comma-separated input folder(s) to search |
-| `-P` | Comma-separated file-name pattern(s), one per channel (files whose names contain a pattern are matched) |
+| `-F` | Comma-separated input folder(s) to search (one `-F`: a second is an error) |
+| `-P` | Comma-separated file-name pattern(s), one per channel (files whose names contain a pattern are matched; one `-P`: a second is an error) |
 | `-o` | Output directory, created (with any missing parent folders) if needed (default: the first input folder) |
 | `-n` | Output file name without extension (default: `output`, producing `output.ims`) |
 | `-v` | Voxel size in µm (microns) as `X,Y,Z`, each greater than 0 (default: `0.108,0.108,0.108`) |

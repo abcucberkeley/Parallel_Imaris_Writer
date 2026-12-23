@@ -10,7 +10,7 @@
 //     (-v a,b,c, -b 64,64,64, -B ...,)
 //   - discovery: no -F or -P, unknown reader, pattern not found, missing folder, -c / -t that do not
 //     match, channels with 3 and 2 files (both orders), a file that matches two patterns, a folder
-//     given twice, .tiff and .TIF, a folder holding X.tif and X.zarr (only the reader's files), two
+//     given twice, -P or -F given again (converter and plan: refused, nothing written), .tiff and .TIF, a folder holding X.tif and X.zarr (only the reader's files), two
 //     folders (2 + 1 files), 12 time points created in shuffled order (ordered by name), '%' in a
 //     file and in a folder name, a space in a path, 100 channels
 //   - paths: timepoints.txt's list, the output verified by its name and that name in --no-overwrite's
@@ -431,6 +431,28 @@ int main(int argc, char** argv){
     {
         expectError("no -F", {"-r", "zarr", "-P", "CamA", "-o", native(out)}, "No input folder", outIms);
         expectError("no -P", {"-r", "zarr", "-F", P, "-o", native(out)}, "No channel pattern", outIms);
+        // -P or -F given again: an error that shows the one list, also for the same value; other options as before
+        const fs::path rep = work/"repeated", o2 = work/"out_repeated";
+        writeZarr(rep/"CamA_t0000.zarr", d, 0); writeZarr(rep/"CamB_t0000.zarr", d, 1);
+        const std::string R = native(rep);
+        const struct { const char* what; std::vector<std::string> args; std::string want; } again[] = {
+            {"-P twice", {"-P", "CamA", "-F", R, "-P", "CamB"}, "-P was given twice; give all patterns in one, separated by commas: -P CamA,CamB"},
+            {"-P three times", {"-PCamA", "-F", R, "-P", "CamB,", "-P", "CamC"}, "-P was given 3 times; give all patterns in one, separated by commas: -P CamA,CamB,CamC"},
+            {"the same -P twice", {"-P", "CamA", "-F", R, "-P", "CamA"}, "-P was given twice; give all patterns in one, separated by commas: -P CamA"},
+            {"-F twice", {"-F", P, "-P", "CamA", "-F", R}, "-F was given twice; give all folders in one, separated by commas: -F "},
+            {"the same -F twice", {"-F", R, "-P", "CamA", "-F", R}, "-F was given twice; give all folders in one, separated by commas: -F "}};
+        for(const auto& k : again){
+            std::vector<std::string> a = {"-r", "zarr", "-o", native(o2)};
+            a.insert(a.end(), k.args.begin(), k.args.end());
+            expectError(k.what, a, k.want, o2);
+            const std::vector<std::string> plan = {"plan", native(work/"wd_repeated")};
+            a.insert(a.begin(), plan.begin(), plan.end());
+            expectError(std::string("plan, ") + k.what, a, k.want, work/"wd_repeated");
+        }
+        check(!fs::exists(o2) && !fs::exists(rep/"timepoints.txt"), "a repeated -P or -F: no output folder, no timepoints.txt");
+        expectOk("one -P CamA,CamB; -v given twice", {"-r", "zarr", "-F", R, "-P", "CamA,CamB", "-v", "1,1,1", "-v", "1,1,2", "-o", native(o2)},
+                 o2/"output.ims", d, {0});
+        check(voxelsEqual(o2/"output.ims", 1, d, {1}), "... its second channel");
         expectError("-r foo", {"-r", "foo", "-F", P, "-P", "CamA", "-o", native(out)}, "Reader type \"foo\"", outIms);
         expectError("pattern not found", {"-r", "zarr", "-F", P, "-P", "NoSuch", "-o", native(out)},
                     "Given pattern \"NoSuch\" was not found", outIms);

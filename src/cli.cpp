@@ -277,6 +277,26 @@ int badValue(char aOption, const char* aText, const char* aExpected)
     return cliError(std::string("Could not read -") + aOption + " \"" + aText + "\": expected " + aExpected + ".");
 }
 
+// The items of -F or -P (aValues: one value for each time it was given) as one value, each item once.
+std::string joinedItems(const std::vector<const char*>& aValues)
+{
+    std::vector<std::string> vItems;
+    for(const char* vValue : aValues)
+        for(const std::string& vItem : listItems(vValue))
+            if(std::find(vItems.begin(), vItems.end(), vItem) == vItems.end()) vItems.push_back(vItem);
+    std::string vText;
+    for(size_t i = 0; i < vItems.size(); ++i) vText += (i ? "," : "") + vItems[i];
+    return vText.find(' ') == std::string::npos ? vText : "\"" + vText + "\"";
+}
+
+// -F and -P take a list: a second one, which would replace the first without a word, is an error.
+int givenAgain(char aOption, const char* aItems, const std::vector<const char*>& aValues)
+{
+    const std::string vOption = std::string("-") + aOption;
+    return cliError(vOption + " was given " + (aValues.size() == 2 ? std::string("twice") : std::to_string(aValues.size()) + " times") +
+                    "; give all " + aItems + " in one, separated by commas: " + vOption + " " + joinedItems(aValues));
+}
+
 // getopt's position and argument are variables of the process: one command line is read at a time (runCli can be
 // called from several threads).
 std::mutex& getoptMutex()
@@ -319,8 +339,7 @@ int readConversion(int argc, char** argv, ConversionArgs& aArgs, const std::vect
     const char* timepointsString = NULL;
     int option_index = 0;
     const char* vVoxelSizes = NULL;
-    const char* folderNames = NULL;
-    const char* patterns = NULL;
+    std::vector<const char*> vFolderValues, vPatternValues;
     const char* reader = NULL;
     const char* blockSizes = NULL;
     const char* blockProcessString = NULL;
@@ -365,13 +384,13 @@ int readConversion(int argc, char** argv, ConversionArgs& aArgs, const std::vect
             channelsString = optarg;
             break;
         case 'P':
-            patterns = optarg;
+            vPatternValues.push_back(optarg);
             break;
         case 't':
             timepointsString = optarg;
             break;
         case 'F':
-            folderNames = optarg;
+            vFolderValues.push_back(optarg);
             break;
         case 'o':
             aArgs.outputDir = optarg;
@@ -412,6 +431,10 @@ int readConversion(int argc, char** argv, ConversionArgs& aArgs, const std::vect
     }
     if(optind < argc) return cliError(std::string("Unexpected argument \"") + argv[optind] + "\". Run with -h for the options.");
     vGetopt.unlock();
+    if(vPatternValues.size() > 1) return givenAgain('P', "patterns", vPatternValues);
+    if(vFolderValues.size() > 1) return givenAgain('F', "folders", vFolderValues);
+    const char* patterns = vPatternValues.empty() ? NULL : vPatternValues[0];
+    const char* folderNames = vFolderValues.empty() ? NULL : vFolderValues[0];
 
     // Tilde expansion item by item (a leading ~ only), then the folders without empty items
     std::vector<std::string>& folders = aArgs.folders;
