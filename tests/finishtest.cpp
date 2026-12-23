@@ -8,6 +8,7 @@
 //   inputs : an input that is written again after the plan: plan, its task (also when it is done already) and worker
 //            refuse it, naming it; the other tasks run. Plans without the inputs' stamps (1.4.0's) work, also with plan
 //            again. setup keeps a workdir's tiles from another setup's; the same setup again goes on.
+//   types  : a zarr of another sample type or shape than the manifest's: every tile task fails and names both.
 //
 //   usage: finishTest <parallelimariswriter (not used)> <workdir> [part ...]
 // The program runs itself for each step (piw::runCli), on Linux with a hook in the calls that touch files. Exit 0 = pass,
@@ -297,6 +298,25 @@ static void inputs(){
         rc = step({"worker", wd.string(), "0", "0", "1000"}, &o); check(rc == 1 && has(o, "A_t1.zarr"), name + ": worker of a changed input returns " + std::to_string(rc) + ": " + o);
     }
 }
+static void types(){
+    struct Case { const char* what; std::function<void(const fs::path&)> make; const char* is; const char* says; };
+    const std::vector<Case> cases = {
+        {"uint8", [](const fs::path& p){ writeZarr<uint8_t>(p, 1, "|u1"); }, "uint8", "uint16"},
+        {"float32", [](const fs::path& p){ writeZarr<float>(p, 1, "<f4"); }, "float32", "uint16"},
+        {"smaller", [](const fs::path& p){ writeZarr<uint16_t>(p, 1, "<u2", X - 30, Y, Z); }, "120x140x56", "150x140x56"},
+        {"fewer slices", [](const fs::path& p){ writeZarr<uint16_t>(p, 1, "<u2", X, Y, Z - 16); }, "150x140x40", "150x140x56"},
+        {"transposed", [](const fs::path& p){ writeZarr<uint16_t>(p, 1, "<u2", Z, Y, X); }, "56x140x150", "150x140x56"},
+        {"larger", [](const fs::path& p){ writeZarr<uint16_t>(p, 1, "<u2", X + 30, Y, Z); }, "180x140x56", "150x140x56"},
+    };
+    for(const std::string& store : {std::string("mono"), std::string("packs")}) for(const bool plan : {true, false}) for(const Case& c : cases){
+        const fs::path in = gWork / "in2", wd = gWork / "wd"; std::string o; fs::remove_all(in); writeInputs(in); fs::remove_all(wd);
+        must(plan ? planArgs(store, wd, in) : Args{"setup", in.string(), "A_", wd.string(), "128,140,56", "--store", store}); dropStamps(wd);
+        c.make(in / "A_t0.zarr");
+        const int rc = step(plan ? taskArgs(wd, tasksOf(wd)[0]) : Args{"worker", wd.string(), "0", "0"}, &o);
+        if(plan && !std::strcmp(c.what, "larger")){ check(rc == 0, store + ": a plan may be a box of a larger input: " + o); continue; }
+        check(rc == 1 && has(o, "A_t0.zarr") && has(o, c.is) && has(o, c.says), store + (plan ? ", plan, " : ", setup, ") + c.what + ": the task returns " + std::to_string(rc) + ": " + o);
+    }
+}
 
 
 int main(int argc, char** argv){
@@ -313,7 +333,7 @@ int main(int argc, char** argv){
 #ifdef __linux__
         {"races", races},
 #endif
-        {"inputs", inputs}};
+        {"inputs", inputs}, {"types", types}};
     for(const auto& p : parts){
         bool wanted = argc == 3; for(int i = 3; i < argc; i++) wanted = wanted || p.first == argv[i];
         if(!wanted) continue;

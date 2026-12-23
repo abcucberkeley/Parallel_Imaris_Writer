@@ -337,15 +337,20 @@ static Status storeMono(const Manifest& m,const std::string& wd,int r,int c,int 
 #endif
 
 static std::string sampleType(std::string t);   // below, at setup
-// The region [lo, hi) of a Zarr of the sample type dtype (the manifest's), malloc'd. Its own shape and type are checked:
-// a read past the end of a Zarr that is smaller than the region (replaced since the plan) gives zeros, not an error, and
-// one of int16 or float16 gives its bytes. A larger one is not noticed: the manifest does not hold the inputs' shapes.
-static Status readZarrRegion(const std::string& path,const std::string& dtype,const bpSize lo[3],const bpSize hi[3],void** out){
+// The region [lo, hi) of an input Zarr, malloc'd. Its own shape and type are checked: a read past the end of a Zarr that is
+// smaller than the manifest's images (replaced since the plan) gives zeros, not an error, and one of int16 or float16 gives
+// its bytes. setup's manifest holds the inputs' own size; a plan's may be a box of them, so a larger one is not noticed.
+static Status readZarrRegion(const Manifest& m,const std::string& path,const bpSize lo[3],const bpSize hi[3],void** out){
     std::string why;
     try{
         zarr Z(path);
-        if(Z.get_ndims()!=3||Z.get_shape(0)<hi[0]||Z.get_shape(1)<hi[1]||Z.get_shape(2)<hi[2]||sampleType(Z.get_dtype())!=dtype)
-            return Status::fail("cannot read "+path+": it does not have the size and sample type of the plan's images");
+        const std::string type=sampleType(Z.get_dtype()), no="cannot read "+path+": it does not have the size and sample type of the plan's images: ";
+        if(type!=m.dtype) return Status::fail(no+"it has "+(type.empty()?"'"+Z.get_dtype()+"'":type)+" samples, the manifest says "+m.dtype);
+        const uint64_t nd=Z.get_ndims(); if(nd!=3) return Status::fail(no+"it has "+std::to_string(nd)+" dimensions");
+        const bpSize size[3]={m.X,m.Y,m.Z}; bool fits=true; std::string is, says;
+        for(int a=0;a<3;a++){ const uint64_t n=Z.get_shape(a), want=m.org[a]+size[a]; fits=fits&&(m.planned?n>=want:n==want);
+            is+=(a?"x":"")+std::to_string(n); says+=(a?"x":"")+std::to_string(want); }
+        if(!fits) return Status::fail(no+"it is "+is+" voxels, the manifest says "+(m.planned?"at least ":"")+says);
         *out=parallelReadZarrWriteWrapper(Z,true,{lo[0],lo[1],lo[2]},{hi[0],hi[1],hi[2]});
     }
     catch(const std::string& e){ why=": "+e; }
@@ -371,7 +376,7 @@ template<class T> static Status workTileT(const Manifest& m,const std::string& w
     if(r==0){
         const bpSize ex=std::min(to[0]+td[0],m.X),ey=std::min(to[1]+td[1],m.Y),ez=std::min(to[2]+td[2],m.Z), rx=ex-to[0],ry=ey-to[1],rz=ez-to[2];
         const bpSize lo[3]={m.org[0]+to[0],m.org[1]+to[1],m.org[2]+to[2]}, hi[3]={m.org[0]+ex,m.org[1]+ey,m.org[2]+ez}; void* got=NULL;
-        const Status rs=readZarrRegion(zarrAt(m,c,t),m.dtype,lo,hi,&got); if(!rs.ok()) return rs;
+        const Status rs=readZarrRegion(m,zarrAt(m,c,t),lo,hi,&got); if(!rs.ok()) return rs;
         Vox<T> reg((T*)got,free);
         if(!m.stamps.empty()){ const Status is=checkInput(zarrAt(m,c,t),m.stamps[(size_t)c*m.nT+t]); if(!is.ok()) return is; }   // written again while it was read?
         if(rx==td[0]&&ry==td[1]&&rz==td[2]) tile=std::move(reg);   // the whole tile is inside the image
