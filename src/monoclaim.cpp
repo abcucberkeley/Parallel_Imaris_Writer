@@ -187,10 +187,12 @@ bool MonoClaims::open(const std::string& dir,const std::string& mode,std::string
     std::string mf=d+"/claims.mode", got;
     if(!readText(mf,got)){
         std::string tmp=d+"/tmp/mode."+mono_process_tag();
+        piw::detail::LostWrites::dropOld(tmp);
         FILE* f=fopen(tmp.c_str(),"wb");
-        bool wrote=f&&fprintf(f,"%s\n",req.c_str())>0;
-        if(f&&fclose(f)!=0) wrote=false;
-        if(!wrote){ unlink(tmp.c_str()); return bad(err,"claims: cannot write "+tmp); }
+        bool wrote=f&&fprintf(f,"%s\n",req.c_str())>0; int e=errno;
+        if(f&&fclose(f)!=0&&wrote){ wrote=false; e=errno; }
+        if(wrote){ e=piw::detail::LostWrites::in(tmp); wrote=e==0; }
+        if(!wrote){ unlink(tmp.c_str()); return bad(err,"claims: cannot write "+tmp+": "+strerror(e)); }
         int lr=link(tmp.c_str(),mf.c_str()); struct stat st;
         bool mine=lr==0||(stat(tmp.c_str(),&st)==0&&st.st_nlink>=2);
         unlink(tmp.c_str());
@@ -369,7 +371,8 @@ bool MonoClaims::appendLink(const std::string& owner,uint64_t size,uint64_t nonc
         }
         MonoClaim r; r.owner=who; r.slot=n; r.offset=havePrev?prev.offset+prev.size:MONO_RAW_BEGIN; r.size=size; r.nonce=nonce; r.seal=seal;
         uint8_t b[REC]; encodeRec(r,seal?KIND_SEAL:KIND_CLAIM,b);
-        if(fd<0){                    // one temporary file per claim, rewritten for each slot tried
+        const bool fresh=fd<0;
+        if(fresh){                   // one temporary file per claim, rewritten for each slot tried
             tmp=dir_+"/tmp/"+(seal?std::string("SEAL"):owner)+"."+mono_process_tag()+"."+u64s(++seq_);
             fd=::open(tmp.c_str(),O_RDWR|O_CREAT|O_EXCL|O_DSYNC,0666);
             if(fd<0) return bad(err,"claims: cannot create "+tmp+": "+strerror(errno));
@@ -377,6 +380,9 @@ bool MonoClaims::appendLink(const std::string& owner,uint64_t size,uint64_t nonc
         // O_DSYNC: the record is on the server before link() publishes its name, so readers on other nodes
         // never see it empty or stale (one synchronous write per attempt instead of write + fsync).
         if(pwrite(fd,b,REC,0)!=(ssize_t)REC){ int e=errno; drop(); return bad(err,"claims: cannot write "+tmp+": "+strerror(e)); }
+        // The pause (on SMB) only for the file's first record: a later one goes over the same bytes, which have their
+        // place on the server, and a pause at each slot would let one claim after the other through, not all at once.
+        if(const int lost=piw::detail::lostWrite(fd,fresh?piw::detail::kLostPause:0)){ drop(); return bad(err,"claims: cannot write "+tmp+": "+strerror(lost)); }
         int lr=link(tmp.c_str(),slotPath(n).c_str()), le=errno;
         struct stat st;
         if(lr==0||(fstat(fd,&st)==0&&st.st_nlink>=2)){ drop(); tailHint_=n+1; out=r; return true; }
@@ -401,6 +407,7 @@ bool MonoClaims::appendLink(const std::string& owner,uint64_t size,uint64_t nonc
 
 bool MonoClaims::appendFcntl(const std::string& owner,uint64_t size,uint64_t nonce,bool seal,MonoClaim& out,std::string* err){
     if(!lockJournal(true,err)) return false;
+    piw::detail::dropOldErrors(jfd_);   // those of the claims that were written while this one waited: not its own
     uint64_t count=0,e=0; bool sealed=false; uint8_t b[REC]; bool ok=readHeader(&count,&e,&sealed,err);
     if(ok&&sealed){
         uint32_t kind=0;

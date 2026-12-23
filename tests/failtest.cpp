@@ -318,7 +318,7 @@ struct Shim {
 // why. again: the same step on the file that is there, with an error of an earlier run that nobody was told: it succeeds.
 static void clusterSteps(const std::string& exe, const std::string& shim, const fs::path& in, const fs::path& work){
     int steps = 0;
-    const auto step = [&](const std::string& what, const std::vector<std::string>& args, const std::string& fault, const std::string& smb, bool fails){
+    const auto step = [&](const std::string& what, const std::vector<std::string>& args, const std::string& fault, const std::string& smb, bool fails, const char* why = "No space left on device"){
         std::printf("[%s%s%s%s]\n", what.c_str(), fault.empty() ? "" : ", ", fault.c_str(), smb.empty() ? "" : ", as on SMB");
         const int before = gFailures;
         const fs::path log = work/("step" + std::to_string(++steps) + ".log");
@@ -326,8 +326,8 @@ static void clusterSteps(const std::string& exe, const std::string& shim, const 
         if(fault.empty()) r = run(exe, args, log, 0, 2);
         else { const Shim on(shim, fault, smb); r = run(exe, args, log, 0, 2); }
         check(r.exitCode == (fails ? 1 : 0), "exit code " + std::to_string(r.exitCode) + ", expected " + (fails ? "1" : "0"));
-        if(fails) check(lower(r.output).find("error:") != std::string::npos && r.output.find("No space left on device") != std::string::npos,
-                        "no \"ERROR: ... No space left on device\" message in the output");
+        if(fails) check(lower(r.output).find("error:") != std::string::npos && r.output.find(why) != std::string::npos,
+                        std::string("no \"ERROR: ... ") + why + "\" message in the output");
         if(gFailures == before) std::printf("  OK\n");
         else std::printf("%s", tail(r.output).c_str());
     };
@@ -366,6 +366,7 @@ static void clusterSteps(const std::string& exe, const std::string& shim, const 
     leave(wdp/"manifest.json.tmp");
     again("packs: the manifest", plan(wdp, packs), "manifest.json.tmp");
     lost("packs: a tile's chunks", task(wdp, "level0"), "late:1:.pack.tmp", "10");                // storePack
+    step("packs: a tile's chunks that cannot be asked about", task(wdp, "level0"), "refuse:1:.pack.tmp", "", true, "Too many open files");
     leave(pack.string() + ".tmp");
     again("packs: a tile's chunks", task(wdp, "level0"), ".pack.tmp");
     others(wdp);
@@ -376,9 +377,11 @@ static void clusterSteps(const std::string& exe, const std::string& shim, const 
 
     const fs::path wd = work/"wd_mono", out = wd/"mono.ims";
     step("single file: plan", plan(wd, mono), "", "", false);
+    lost("single file: the claims' mode", task(wd, "level0"), "late:1:/mono/tmp/mode.", "10");         // MonoClaims::open
     lost("single file: a tile's chunks", task(wd, "level0"), "sync:1:output.ims.partial", "10");       // syncFd
     lost("single file: a tile's index", task(wd, "level0"), "sync:1:.idx.tmp.", "10");                 // mono_write_atomic
     again("single file: a tile's chunks", task(wd, "level0"), "output.ims.partial");
+    lost("single file: a claim", task(wd, "level0", "1"), "write:1:/mono/tmp/", "10");                 // appendLink
     others(wd);
     lost("single file: the structure", finish(wd, out), "sync:1:output.ims.partial", "10");            // pvClose
     again("single file: the structure", finish(wd, out), "output.ims.partial");
@@ -390,7 +393,9 @@ static void clusterSteps(const std::string& exe, const std::string& shim, const 
         const fs::path wdj = work/(std::string("wd_journal") + smb);
         step("single file, fcntl claims: plan", plan(wdj, mono), "", "", false);
         step("single file, fcntl claims: the journal", task(wdj, "level0"), "sync:1:claims.journal", smb, true);   // syncFd
-        again("single file, fcntl claims: another tile's claim in the journal", task(wdj, "level0", "1"), "claims.journal");
+        // the other tile's claim: an error of the journal from before, or one that is there when it gets the lock
+        if(*smb) again("single file, fcntl claims: another tile's claim in the journal", task(wdj, "level0", "1"), "claims.journal");
+        else step("single file, fcntl claims: another task's error at the lock", task(wdj, "level0", "1"), "lock:1:claims.journal", "", false);
     }
     unsetenv("PIW_CLAIM");
     const fs::path wds = work/"wd_series";
@@ -486,11 +491,11 @@ int main(int argc, char** argv){
         // the question before the check of the file, and in time for the one after it.
         const struct { const char* writer; const char* fault; const char* smb; } cases[] = {
             {"", "close:1", ""}, {"", "close:2", ""}, {"", "late:2", ""}, {"", "late:2", "60"},
-            {"iw", "close:2", ""}, {"iw", "late:2", ""}, {"iw", "late:2", "60"}};
+            {"iw", "close:2", ""}, {"iw", "late:2", ""}, {"iw", "late:2", "60"}, {"iw", "refuse:1", ""}};
         for(const auto& c : cases){
             setenv("PIW_ENGINE", c.writer, 1);
             const Shim on(shim, std::string(c.fault) + ":.ims.partial", c.smb);
-            expectWriteFailure(std::string("full disk told late, ") + c.fault + (*c.smb ? ", as on SMB" : "") + (*c.writer ? ", ImarisWriter" : ""),
+            expectWriteFailure(std::string("full disk told late, or a file that cannot be asked about, ") + c.fault + (*c.smb ? ", as on SMB" : "") + (*c.writer ? ", ImarisWriter" : ""),
                                exe, one, work/"out_late", {}, 0, 0);
         }
         if(set) setenv("PIW_ENGINE", engine.c_str(), 1);

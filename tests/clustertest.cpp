@@ -116,11 +116,22 @@ static std::set<std::string> stagedParts(const fs::path& dir){
         if(stat((dir / e->d_name).c_str(), &st) == 0 && st.st_uid == getuid()) parts.insert(e->d_name); }
     closedir(d); return parts;
 }
-// How many of the staged parts in a folder were not there before. By name, not by their number: a task removes the
-// parts that killed tasks left in /dev/shm before this test, so the number can fall.
-static size_t newStagedParts(const fs::path& dir, const std::set<std::string>& before = std::set<std::string>()){
+// How many staged parts this test's tasks left in one of its own folders.
+static size_t partsLeft(const fs::path& dir){
     size_t n = 0;
-    for(const std::string& p : stagedParts(dir)) if(!before.count(p)){ std::printf("  staged part: %s\n", (dir / p).c_str()); n++; }
+    for(const std::string& p : stagedParts(dir)){ std::printf("  staged part: %s\n", (dir / p).c_str()); n++; }
+    return n;
+}
+// The same for /dev/shm, where another job of this user may stage at the same time and an earlier one may have left
+// parts (before): only those of a process this test started (pids: one id a line), whose id follows "piw_part_".
+static size_t partsLeftInMemory(const fs::path& pids, const std::set<std::string>& before){
+    std::string text; readBytes(pids, text);
+    size_t n = 0;
+    for(const std::string& p : stagedParts("/dev/shm")){
+        const std::string pid = p.substr(9, p.find('_', 9) - 9) + "\n";
+        if(before.count(p) || ("\n" + text).find("\n" + pid) == std::string::npos) continue;
+        std::printf("  staged part: /dev/shm/%s\n", p.c_str()); n++;
+    }
     return n;
 }
 // The stage names and task counts of a plan.
@@ -136,8 +147,9 @@ static bool readStages(const fs::path& wd, std::vector<std::pair<std::string, lo
 int main(int argc, char** argv){
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if(argc < 3){ std::fprintf(stderr, "usage: %s <parallelimariswriter> <workdir>\n", argv[0]); return 2; }
-    const std::string E = q(argv[1]);
-    const fs::path work = argv[2];
+    const fs::path work = argv[2], pids = work / "pids";
+    // the program, after its process id is noted (exec keeps it)
+    const std::string E = "PIDS=" + q(pids) + " sh -c 'echo $$ >> \"$PIDS\"; exec \"$0\" \"$@\"' " + q(argv[1]);
     fs::remove_all(work); fs::create_directories(work);
     const fs::path log = work / "cmd.log";
     std::string o;
@@ -219,7 +231,7 @@ int main(int argc, char** argv){
     CHECK(writeBytes(chunks.front(), chunk0), "cannot restore the chunk");
     CHECK(run(task(3, "")) == 0, "task 3 once its input is whole");
     CHECK(run(task(0, ""), &o, log) == 0 && has(o, "already done"), "a done task was not skipped");
-    CHECK(newStagedParts(stage) == 0 && newStagedParts(wd / "stage") == 0 && newStagedParts("/dev/shm", shmBefore) == 0, "a staged part was left behind");
+    CHECK(partsLeft(stage) == 0 && partsLeft(wd / "stage") == 0 && partsLeftInMemory(pids, shmBefore) == 0, "a staged part was left behind");
     CHECK(run(E + " status " + q(wd), &o, log) == 0 && has(o, "6 of 6 tasks done"), "status when every task is done");
     std::printf("[series finish]\n");
     CHECK(run(E + " finish " + q(wd) + " --verify --threads 3") == 0 && fs::exists(out), "finish --verify");
@@ -295,9 +307,9 @@ int main(int argc, char** argv){
     for(int t = 0; t < 2; t++) writeZarr(ones / ("One_t000" + std::to_string(t) + ".zarr"), one, X, Y, Z, "<f4");
     CHECK(run(E + " plan " + q(wdo) + " -F " + q(ones) + " -P One_ -r zarr -v " + VOXEL + " -o " + q(work) + " -n ones", &o, log) == 0 && has(o, "stage convert: 2 tasks"), "plan of the float32 series");
     for(int t = 0; t < 2; t++) CHECK(run(E + " task " + q(wdo) + " convert " + std::to_string(t) + " --threads 2") == 0, "float32 task %d", t);
-    CHECK(newStagedParts(wdo / "stage") == 0, "the float32 tasks left a staged part behind");   // (finish removes the folder)
+    CHECK(partsLeft(wdo / "stage") == 0, "the float32 tasks left a staged part behind");   // (finish removes the folder)
     CHECK(run(E + " finish " + q(wdo) + " --verify") == 0 && fs::exists(outO), "finish --verify of the float32 series");
-    CHECK(newStagedParts("/dev/shm", shmBefore) == 0, "the float32 series left a staged part behind");
+    CHECK(partsLeftInMemory(pids, shmBefore) == 0, "the float32 series left a staged part behind");
 
     if(gFail){ std::printf("clustertest FAILED (%d checks)\n", gFail); return 1; }
     fs::remove_all(work);

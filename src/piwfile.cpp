@@ -44,21 +44,24 @@ int lostWrite(int aFd, int aPauseMs){
 
 void dropOldErrors(int aFd){ ask(aFd); }
 
-void LostWrites::open(const std::string& aFile){
+int LostWrites::open(const std::string& aFile){
     close();
     mFd = ::open(aFile.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);   // (never waits, whatever has that name)
+    mError = mFd < 0 && errno != ENOENT ? errno : 0;
+    return mError;
 }
 
-int LostWrites::find(int aPauseMs){ return mFd < 0 ? 0 : lostWrite(mFd, aPauseMs); }
+int LostWrites::find(int aPauseMs){ return mFd < 0 ? mError : lostWrite(mFd, aPauseMs); }
 
 void LostWrites::close(){
     if(mFd >= 0) ::close(mFd);
     mFd = -1;
+    mError = 0;
 }
 #else
 int lostWrite(int, int){ return 0; }
 void dropOldErrors(int){}
-void LostWrites::open(const std::string&){}
+int LostWrites::open(const std::string&){ return 0; }
 int LostWrites::find(int){ return 0; }
 void LostWrites::close(){}
 #endif

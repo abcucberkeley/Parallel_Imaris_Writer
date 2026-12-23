@@ -7,6 +7,9 @@
 //   late:  the nth such close reports success, and the error is there after it
 //   sync:  the nth fsync or fdatasync reports success, and the error is there after it
 //   old:   the file was there before the program, with an error that nobody was told
+//   write: the nth pwrite reports success, and the error is there after it
+//   lock:  the nth write lock (fcntl) of the file was waited for, and the error of another writer is there after it
+//   refuse: no write is lost: the nth open for reading only of a file that is there fails with "Too many open files"
 // PIW_FAILSHIM_SMB=<ms>: fstatfs says that every file is on an SMB mount, and the error is there only so much later.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -116,6 +119,14 @@ static bool canWrite(int fd){
 template<class F> static F next(const char* name){ return (F)dlsym(RTLD_NEXT, name); }
 
 static int openWith(const char* name, const char* path, int flags, mode_t mode){
+    int n;
+    const char* part;
+    if((flags & O_ACCMODE) == O_RDONLY && isEvent("refuse", n, part) && strstr(path, part) && isThere(path)){
+        pthread_mutex_lock(&gMutex);
+        const bool is = ++gCalls == n;
+        pthread_mutex_unlock(&gMutex);
+        if(is){ errno = EMFILE; return -1; }
+    }
     const bool wasThere = isThere(path);
     const int fd = next<int(*)(const char*, int, ...)>(name)(path, flags, mode);
     const int error = errno;
@@ -144,6 +155,22 @@ template<class F> static int closeWith(int fd, F what){
     errno = ENOSPC;
     return -1;
 }
+static int fcntlWith(const char* name, int fd, int command, void* argument){
+    const int result = next<int(*)(int, int, ...)>(name)(fd, command, argument);
+    const int error = errno;
+    struct stat file;
+    if(result == 0 && command == F_SETLKW && ((struct flock*)argument)->l_type == F_WRLCK && happens("lock", fd) && fstat(fd, &file) == 0) lose(file, 0);
+    errno = error;
+    return result;
+}
+static ssize_t pwriteWith(const char* name, int fd, const void* data, size_t bytes, off64_t offset){
+    const ssize_t result = next<ssize_t(*)(int, const void*, size_t, off64_t)>(name)(fd, data, bytes, offset);
+    const int error = errno;
+    struct stat file;
+    if(result >= 0 && happens("write", fd) && fstat(fd, &file) == 0) lose(file, smb() > 0 ? smb() : 0);
+    errno = error;
+    return result;
+}
 static int syncWith(const char* name, int fd){
     const int result = next<int(*)(int)>(name)(fd);
     if(result != 0) return result;
@@ -166,6 +193,16 @@ FILE* fopen(const char* path, const char* mode){ return fopenWith("fopen", path,
 FILE* fopen64(const char* path, const char* mode){ return fopenWith("fopen64", path, mode); }
 int close(int fd){ return closeWith(fd, [fd]{ return next<int(*)(int)>("close")(fd); }); }
 int fclose(FILE* file){ return closeWith(fileno(file), [file]{ return next<int(*)(FILE*)>("fclose")(file); }); }
+int fcntl(int fd, int command, ...){
+    va_list list; va_start(list, command); void* argument = va_arg(list, void*); va_end(list);
+    return fcntlWith("fcntl", fd, command, argument);
+}
+int fcntl64(int fd, int command, ...){
+    va_list list; va_start(list, command); void* argument = va_arg(list, void*); va_end(list);
+    return fcntlWith("fcntl64", fd, command, argument);
+}
+ssize_t pwrite(int fd, const void* data, size_t bytes, off_t offset){ return pwriteWith("pwrite", fd, data, bytes, offset); }
+ssize_t pwrite64(int fd, const void* data, size_t bytes, off64_t offset){ return pwriteWith("pwrite64", fd, data, bytes, offset); }
 int fsync(int fd){ return syncWith("fsync", fd); }
 int fdatasync(int fd){ return syncWith("fdatasync", fd); }
 int sync_file_range(int fd, off64_t offset, off64_t bytes, unsigned int flags){

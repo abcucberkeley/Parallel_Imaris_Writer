@@ -777,7 +777,9 @@ Status ImsWriter::open(DataType aDataType, const bpConverterTypesC_Size5D& aImag
                 );
     Status vStatus = checkErrors();
     if(!vStatus.ok()) return vStatus;
-    mLost.open(mPartialFile);         // the Imaris writer has created the file
+    // the Imaris writer has created the file
+    if(const int vError = mLost.open(mPartialFile))
+        return Status(Code::WriteFailed, "Could not write to " + mPartialFile + ": it cannot be opened to check the writes: " + strerror(vError) + ".");
     mWriteback.start(mPartialFile);
 
     unsigned long long vBlockSize =

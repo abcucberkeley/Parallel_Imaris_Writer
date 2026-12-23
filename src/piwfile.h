@@ -81,9 +81,11 @@ void dropOldErrors(int aFd);
 // Asks on a descriptor of its own, for a file that another library writes and closes.
 class LostWrites {
 public:
-    LostWrites() : mFd(-1) {}
+    LostWrites() : mFd(-1), mError(0) {}
     ~LostWrites(){ close(); }
-    void open(const std::string& aFile);   // once the file exists, before its data
+    // Once the file exists, before its data. 0, or why it cannot be opened (too many open files ...): then nothing would
+    // be found, so find returns it too. No file of that name is no error here.
+    int open(const std::string& aFile);
     int find(int aPauseMs = kLostPause);   // after the writer's close: 0, or the errno
     void close();                          // before the file is renamed or removed
     // The same for a file that has just been closed, whose errors nobody was told.
@@ -94,6 +96,7 @@ private:
     LostWrites(const LostWrites&);
     LostWrites& operator=(const LostWrites&);
     int mFd;
+    int mError;   // of open
 };
 
 }  // namespace detail
