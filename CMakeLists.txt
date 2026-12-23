@@ -821,6 +821,12 @@ if(PIW_BUILD_TESTS)
     target_include_directories(apiEquivalenceTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
     set_tests_properties(apiEquivalence PROPERTIES TIMEOUT 600)   # about 30 s; a histogram that never ends would hang it
 
+    # Calls that share a process, and what a process has once: threads and fork. Links the core like apiEquivalence.
+    piw_add_test(process tests/processtest.cpp LIBS ${PIW_LINK_LIBRARIES})
+    target_sources(processTest PRIVATE $<TARGET_OBJECTS:piw_core>)
+    target_include_directories(processTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
+    set_tests_properties(process PROPERTIES TIMEOUT 600)
+
     # The direct engine (src/engine.h) writes ImarisWriter's file but for the chunks' places: its arithmetic, whole
     # files over sizes, blocks, slabs, threads and data, the ways of writing and failed writes. Links the core
     # like apiEquivalence. Reports "skipped" on Windows, where the engine is not built.

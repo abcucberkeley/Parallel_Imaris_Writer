@@ -22,6 +22,7 @@
 #include <ctime>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <dirent.h>
 #include <unistd.h>
 #ifndef _WIN32
@@ -818,11 +819,18 @@ static ZarrInfo zarrInfo(const std::string& path){
     return i;
 }
 // Sets the plan's shape and sample type from its first zarr; every other one must have the same (the converter's rule).
-// The metadata files are read by up to omp_get_max_threads() threads: a series can have hundreds.
+// The metadata files are read by up to omp_get_max_threads() threads: a series can have hundreds. They are threads of
+// this call's own and not an OpenMP team, which a child made by fork() does not have any more and would wait for.
 static Status readInputs(Manifest& m){
     const long n=(long)m.zarrs.size(); std::vector<ZarrInfo> in((size_t)n);
-    #pragma omp parallel for schedule(dynamic) if(n>1) num_threads((int)std::min(n,(long)omp_get_max_threads()))
-    for(long i=0;i<n;i++) in[(size_t)i]=zarrInfo(m.zarrs[(size_t)i]);
+    std::atomic<long> next(0); std::atomic<bool> lost(false);
+    auto read=[&](){ try{ for(long i;(i=next++)<n;) in[(size_t)i]=zarrInfo(m.zarrs[(size_t)i]); }catch(...){ lost=true; } };
+    std::vector<std::thread> helpers;
+    try{ long k=std::min(n,(long)omp_get_max_threads()); helpers.reserve((size_t)k);   // first: no started thread may be lost
+        for(;k>1;k--) helpers.push_back(std::thread(read)); }catch(...){}   // fewer threads, or this one alone
+    read();
+    for(std::thread& t:helpers) t.join();
+    if(lost) return Status::fail("out of memory while reading the inputs' metadata");
     const ZarrInfo& f=in[0]; const std::string& first=m.zarrs[0];
     auto size=[](const ZarrInfo& i){ return std::to_string(i.shape[0])+"x"+std::to_string(i.shape[1])+"x"+std::to_string(i.shape[2]); };
     auto type=[](const ZarrInfo& i){ const std::string t=sampleType(i.dtype); return t.empty()?i.dtype:t; };
