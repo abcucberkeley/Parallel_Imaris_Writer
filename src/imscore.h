@@ -328,7 +328,9 @@ private:
     Json& mJson;
 };
 // Parses b into j, which the caller guards: json::parse has a value of its own, which an exception halfway destroys.
+// The numbers are read right in every locale (nlohmann's parser knows a decimal point of one byte).
 inline void parseJson(const std::vector<uint8_t>& b,nlohmann::json& j){
+    numbertext::PointLocale point;
     struct Bytes: std::streambuf { explicit Bytes(const std::vector<uint8_t>& v){ char* p=const_cast<char*>(reinterpret_cast<const char*>(v.data())); setg(p,p,p+v.size()); } } bytes(b);
     std::istream in(&bytes); in>>j;
     if((in>>std::ws).peek()!=std::char_traits<char>::eof()) throw std::runtime_error("text after the end of the JSON value");

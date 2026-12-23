@@ -10,13 +10,44 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#ifndef _WIN32
+#include <locale.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
+#endif
 
 namespace numbertext {
+
+// While one lives, this thread has the C locale if the process's decimal point has more than one byte: for the JSON
+// parser, which knows any point of one byte. It must not have it for a comma: on macOS the parser would then ask
+// localeconv, which tells the thread's point, and call strtod, which still takes the process's. Nothing on Windows,
+// whose threads share the locale.
+class PointLocale {
+public:
+    PointLocale();
+    ~PointLocale();
+private:
+    PointLocale(const PointLocale&);
+    PointLocale& operator=(const PointLocale&);
+#ifndef _WIN32
+    locale_t mPoint, mBefore;
+#endif
+};
 
 inline const char* decimalPoint(){
     const struct lconv* vLocale = localeconv();
     return vLocale && vLocale->decimal_point && *vLocale->decimal_point ? vLocale->decimal_point : ".";
 }
+
+#ifndef _WIN32
+inline PointLocale::PointLocale() : mPoint(strlen(decimalPoint()) > 1 ? newlocale(LC_ALL_MASK, "C", (locale_t)0) : (locale_t)0),
+                                    mBefore(mPoint ? uselocale(mPoint) : (locale_t)0) {}
+inline PointLocale::~PointLocale(){ if(mPoint){ uselocale(mBefore); freelocale(mPoint); } }
+#else
+inline PointLocale::PointLocale(){}
+inline PointLocale::~PointLocale(){}
+#endif
 
 template<class T> T parse(const char* aText, char** aEnd, T (*aParse)(const char*, char**)){
     const char* vPoint = decimalPoint();

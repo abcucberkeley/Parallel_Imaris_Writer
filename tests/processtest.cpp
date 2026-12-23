@@ -14,8 +14,9 @@
 //                 a stopped task runs when it is started again (Linux and macOS)
 //   locale      : with a comma as the decimal point (LC_NUMERIC) the files, read_ims's numbers and the command line's
 //                 are the C locale's: a conversion with wavelengths, a float32 series plan, setup's and monoinit's
-//                 voxel sizes. Skipped when no such locale is installed
-//   voxel sizes : 0, inf and NaN are refused by convert and writeVolumes
+//                 voxel sizes; a plan's numbers with a decimal point of two bytes too (Linux and macOS). Skipped when
+//                 no such locale is installed
+//   voxel sizes : 0, inf and NaN are refused by convert, writeVolumes and plans
 //   stale parts : a task removes from /dev/shm the parts of killed processes, under the names of 1.4.0 too, and
 //                 leaves those of running ones and of another container's processes (Linux, when it stages there)
 //   setup       : no thread can be started: the calling thread reads the inputs (Linux and macOS)
@@ -46,7 +47,9 @@
 #endif
 #include "parallelimariswriter.h"
 #include "parallel.h"
+#include "imscore.h"
 #include "imsutil.h"
+#include "numbertext.h"
 #include "zarr.h"
 #include "parallelwritezarr.h"
 
@@ -457,6 +460,51 @@ static bool same(const fs::path& a, const fs::path& b, const std::string& what){
     const bool ok = imsCompare(a, b, r);
     return check(ok, what + " " + firstDifference(r));
 }
+#ifndef _WIN32
+// A decimal point of two bytes: the manifests' numbers (a series plan's, monoinit's) are read whole.
+static void longPointTests(const fs::path& work){
+    std::printf("[a decimal point of two bytes]\n");
+    const char* found = nullptr;
+    for(const char* n : {"ps_AF.UTF-8", "ps_AF", "fa_IR.UTF-8", "fa_IR"})
+        if(std::setlocale(LC_NUMERIC, n) && std::strlen(std::localeconv()->decimal_point) > 1){ found = n; break; }
+    if(!found){ std::setlocale(LC_NUMERIC, "C"); std::printf("  skip: no such locale is installed\n"); return; }
+    std::setlocale(LC_NUMERIC, "C");
+    writeZarr(work/"long.zarr", volume(8));
+    std::setlocale(LC_NUMERIC, found);
+    piw::ClusterPlanOptions o = planOptions(work/"long_wd", work/"long.zarr");
+    o.convert.voxelSize[0] = 0.5f; o.convert.voxelSize[1] = 0.25f; o.convert.voxelSize[2] = 1.5f;
+    piw::Status s = piw::clusterPlan(o);
+    if(s.ok()) s = piw::clusterTask(o.workdir, "convert", 0, piw::ClusterTaskOptions());
+    if(s.ok()) s = piw::clusterFinish(o.workdir, "");
+    piw::ImsInfo info;
+    if(s.ok()) s = piw::imsInfo((work/"long_wd"/"output.ims").string(), info);
+    const std::string mono = (work/"long_mono").string();
+    const bool placed = s.ok() && run({"monoinit", mono, "1", "1", "0.5,0.25,1.5"}) == 0 &&
+                        run({"monoplace", mono, "0", "0", (work/"long_wd"/"output.ims").string()}) == 0;
+    std::setlocale(LC_NUMERIC, "C");
+    check(s.ok() && info.voxelSize[0] == 0.5f && info.voxelSize[1] == 0.25f && info.voxelSize[2] == 1.5f, std::string("a series plan under ") + found + " (" + s.message + ")");
+    check(placed, "monoinit and monoplace");
+}
+#endif
+// A manifest's voxel size 0.5,0.25,1.5 read by the JSON parser and by numbertext, which must agree on the decimal point.
+static void manifestNumbers(const std::string& text, const std::string& what){
+    float parser[3] = {0, 0, 0}, own[3] = {0, 0, 0};
+    try{
+        nlohmann::json j; imscore::parseJson(std::vector<uint8_t>(text.begin(), text.end()), j);
+        for(int i = 0; i < 3; ++i) parser[i] = j.at("voxel").at(i).get<float>();
+    }catch(const std::exception& e){ check(false, what + "the manifest is read: " + e.what()); return; }
+    const size_t at = text.find('[', text.find("\"voxel\""));
+    const int n = at == std::string::npos ? 0 : numbertext::toFloats(text.c_str() + at + 1, ',', own, 3);
+    check(parser[0] == 0.5f && parser[1] == 0.25f && parser[2] == 1.5f, what + "the JSON parser reads the manifest's voxel size");
+    check(n == 3 && own[0] == 0.5f && own[1] == 0.25f && own[2] == 1.5f, what + "numbertext reads the manifest's voxel size");
+#ifndef _WIN32
+    // On macOS strtod does not follow the thread's locale, on Linux it does: only this shows there that a point of one
+    // byte is left to the parser.
+    const numbertext::PointLocale point;
+    check(uselocale((locale_t)0) == LC_GLOBAL_LOCALE, what + "the thread keeps the process's locale");
+#endif
+}
+
 static void localeTests(const fs::path& work){
     std::printf("[a decimal comma]\n");
     if(!commaLocale()){ std::printf("  skip: no locale with a decimal comma is installed\n"); return; }
@@ -490,6 +538,7 @@ static void localeTests(const fs::path& work){
         s.insert(s.end(), meta.begin(), meta.end());
         check(run(s) == 0, std::string(what) + "setup with the voxel size 0.5,0.25,1.5");
         texts[k][0] = fileText(work/("loc_wd_" + n)/"manifest.json");
+        manifestNumbers(texts[k][0], what);
 #ifndef _WIN32
         const std::string wd = (work/("loc_mono_" + n)).string(), out = (work/("loc_series_" + n + ".ims")).string();
         check(run({"monoinit", wd, "1", "1", "0.37,1,1", "--start-time", "2021-03-04 05:06:07"}) == 0, std::string(what) + "monoinit with the voxel size 0.37,1,1");
@@ -515,6 +564,15 @@ static void voxelSizeTests(const fs::path& work){
         piw::WriteOptions w; w.outputFile = c.outputFile; w.dataType = piw::DataType::UInt16; w.size[0] = X; w.size[1] = Y; w.size[2] = Z; w.voxelSize[2] = bad;
         piw::Volume v; v.data = data.data(); v.stride[0] = 1; v.stride[1] = X; v.stride[2] = X*Y;
         const piw::Status a = piw::convert(c), b = piw::writeVolumes(w, {v});
+#ifndef _WIN32
+        for(const char* kind : {"series", "tiles"}){
+            piw::ClusterPlanOptions p = planOptions(work/"vox_wd", work/"vox.zarr");
+            p.kind = kind; p.convert.voxelSize[0] = bad; for(uint64_t& n : p.tileSize) n = 64;
+            const piw::Status s = piw::clusterPlan(p);
+            check(s.code == piw::Code::InvalidArgument && s.message.find("Voxel sizes") != std::string::npos && !fs::exists(work/"vox_wd"/"manifest.json"),
+                  std::string("a ") + kind + " plan with the voxel size " + std::to_string(bad) + " is refused (" + s.message + ")");
+        }
+#endif
         check(a.code == piw::Code::InvalidArgument && b.code == piw::Code::InvalidArgument && !fs::exists(work/"vox.ims"), "a voxel size of " + std::to_string(bad) + " is refused");
     }
 }
@@ -535,6 +593,9 @@ int main(int argc, char** argv){
     if(wanted("signals")) signalTests(work);
 #endif
     if(wanted("locale")) localeTests(work);
+#ifndef _WIN32
+    if(wanted("locale")) longPointTests(work);
+#endif
     if(wanted("voxels")) voxelSizeTests(work);
 #ifndef _WIN32
     if(wanted("setup")) setupThreadTests(work);
