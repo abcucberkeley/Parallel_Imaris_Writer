@@ -315,6 +315,7 @@ static Status storePack(const std::string& cd,int r,int c,int t,long ti,const bp
 static Status storeMono(const Manifest& m,const std::string& wd,int r,int c,int t,long ti,const bpSize cb0[3],const bpSize cb1[3],
                         const TileChunks& o,int threads,bool* direct){
     const Lev& L=m.lev[r]; const std::string cd=wd+"/chunks", owner=tileOwner(r,c,t,ti); std::string e;
+    const std::string others=piw::detail::othersPartial(wd); if(!others.empty()) return Status::fail(others);
     MonoClaims claims; MonoClaim rec;
     if(!claims.open(monoClaimsDir(wd),"",&e)||!claims.claim(owner,o.bytes,rec,&e)) return Status::fail(e);
     MonoIdx x; x.owner=owner; x.timepoint=t; x.channel=c; x.claimOffset=rec.offset; x.claimSize=rec.size; x.blobBytes=o.bytes;

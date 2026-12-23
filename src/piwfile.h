@@ -43,10 +43,18 @@ inline std::string joinPath(const std::string& aFolder, const std::string& aName
 }
 #endif
 
-// Why no file may be written as aOutput, or "": the file it is written under first, <aOutput>.partial, is the single file
-// of a cluster workdir (mono.h), which holds the parts placed so far, and which every writer of an output takes for what
-// a killed run left, and removes. A finished workdir has none any more: its output.ims can be replaced as any other file.
-std::string placedPartsIn(const std::string& aOutput);
+// Why no file may be written as aOutput, or "" (in mono.cpp). The file it is written under first, <aOutput>.partial, is the
+// single file of a cluster workdir (mono.h), which holds the parts placed so far, or will: every writer of an output takes
+// such a file for what a killed run left and removes it, and the workdir's first task would write into the one of a
+// conversion that runs. Or aOutput is that single file itself, which the rename would replace. From the plan on (not one
+// whose tasks write packs); a finished workdir has no single file any more, and its output.ims can be replaced as any other.
+// aFinish: for the finish of another single file, which renames its own and removes none: only aOutput itself counts.
+std::string placedPartsIn(const std::string& aOutput, bool aFinish = false);
+#ifndef _WIN32
+// Before a task places something in the workdir aFolder: why it cannot, or "" (in mono.cpp): its single file is another
+// program's.
+std::string othersPartial(const std::string& aFolder);
+#endif
 
 #ifdef _WIN32
 // Windows only (src/piwfile.cpp): moving and removing a file that another program's handle is in the way of. A

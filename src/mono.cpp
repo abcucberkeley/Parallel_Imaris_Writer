@@ -618,6 +618,7 @@ Status monoPlace(const MonoPlaceOptions& o,MonoPlaceResult* result) noexcept{
         const int T=threadsOf(o.numThreads), t=o.timepoint, c=o.channel;
         res.owner=ownerOf(t,c); res.threads=T;
         std::string e;
+        const std::string others=detail::othersPartial(wd); if(!others.empty()) return Status(Code::WriteFailed,others);
         MonoClaims claims;
         if(!claims.open(monoDir(wd),"",&e)) return Status(Code::WriteFailed,e);
         { uint64_t end=0; bool sealed=false;
@@ -1485,6 +1486,55 @@ bool monoPartPlaced(const std::string& workdir,int t,int c) noexcept{
     }
     catch(...){ return false; }
 }
+// Whether the tasks of this folder's manifest place chunks in its single file: a time series (plan, or monoinit, whose
+// manifest names neither a kind nor a store), or tiles in the mono store. Another program's manifest.json is none.
+static bool plansSingleFile(const std::string& folder){
+    std::vector<uint8_t> b; if(!imscore::readFileBytes(folder+"/manifest.json",b)) return false;
+    try{ nlohmann::json j; const imscore::JsonGuard<nlohmann::json> guard(j); imscore::parseJson(b,j);
+        if(!j.contains("voxel")) return false;   // every plan has it
+        const std::string kind=j.value("kind",std::string()), store=j.value("store",std::string());
+        return kind=="series"||store=="mono"||(kind.empty()&&store.empty()&&!j.contains("level")); }
+    catch(const std::bad_alloc&){ throw; }
+    catch(const std::exception&){ return false; }
+}
+std::string placedPartsIn(const std::string& output,bool finish){
+#ifdef _WIN32
+    const size_t end=output.find_last_of("/\\");
+#else
+    const size_t end=output.find_last_of('/');
+#endif
+    const std::string folder=end==std::string::npos?std::string("."):output.substr(0,end?end:1), name=end==std::string::npos?output:output.substr(end+1);
+    const std::string single=folder+"/output.ims.partial";
+    const auto there=[](const std::string& p){ struct stat x; return stat(p.c_str(),&x)==0; };
+    // By the name, and by the file (Output.ims, where names differ in more than their case).
+    const auto same=[&single](const std::string& p){ struct stat x, y; return stat(single.c_str(),&x)==0&&x.st_ino&&stat(p.c_str(),&y)==0&&x.st_dev==y.st_dev&&x.st_ino==y.st_ino; };
+    const bool itself=name=="output.ims.partial"||same(output);
+    if(!itself&&(finish||(name!="output.ims"&&!same(output+".partial")))) return std::string();
+#ifndef _WIN32
+    lookAgainIn(folder); lookAgainIn(folder+"/mono");   // the plan, or the first part, may be another machine's of a moment ago
+#endif
+    const bool placed=there(folder+"/mono/claims.mode"), file=there(single);   // claims.mode: written before the first part is placed
+    if((!placed&&!plansSingleFile(folder))||(!file&&there(folder+"/mono/finished"))) return std::string();
+    return "cannot write "+output+": "+(placed&&file?single+" holds the parts placed in that workdir":folder+" is a workdir that is planned and not finished"+(placed?" (its "+single+" is gone)":""))
+          +", whose own finish makes "+(itself?"its output from it":"this file")+"; choose another output";
+}
+#ifndef _WIN32
+// The first task records how ranges are claimed (claims.mode) before it makes the single file, so a file of that name
+// without the record is another program's, such as a conversion's to <workdir>/output.ims that began before the plan.
+// (Of several first tasks at once, and after one that was killed, the record is there.)
+std::string othersPartial(const std::string& wd){
+    const std::string file=partialPath(wd), mode=monoDir(wd)+"/claims.mode";
+    for(int i=0;;i++){
+        if(exists(mode)) return std::string();
+        lookAgainIn(wd); lookAgainIn(monoDir(wd));
+        if(exists(mode)||!exists(file)) return std::string();
+        if(i==50) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));   // the record may be seen later than the file
+    }
+    return file+" is there, but not from a task of this workdir: another program, such as a conversion to "+wd
+          +"/output.ims, is writing it or was killed; when none is running, delete it, and run the task again";
+}
+#endif
 }  // namespace detail
 
 Status monoFinish(const MonoFinishOptions& o,MonoFinishResult* result) noexcept{
@@ -1508,6 +1558,7 @@ Status monoFinish(const MonoFinishOptions& o,MonoFinishResult* result) noexcept{
         }
         if(!tiles&&exists(monoDir(wd)+"/tiles"))
             return Status(Code::InvalidArgument,wd+" holds both parts (monoplace) and tiles (worker): its single file cannot be finished (use a new workdir)");
+        { const std::string parts=detail::placedPartsIn(res.outputFile,true); if(!parts.empty()) return Status(Code::InvalidArgument,parts); }
         s=tiles?finishTiles(o,wd,partial,T,t0,res):finishParts(o,m,wd,partial,T,t0,res);
         if(!s.ok()&&res.alreadyFinished){   // another finish has renamed the file, before this one wrote to it
             res.alreadyFinished=false; finishedBefore(wd,o.outputFile,res,s); }

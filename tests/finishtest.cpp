@@ -17,6 +17,9 @@
 //   outputs: every command that writes a file refuses <workdir>/output.ims while that workdir's single file, which is
 //            written under the same name, holds parts, and leaves it as it is; replaces a symbolic link and not what it
 //            points to; and refuses a folder.
+//   planned: the same before the first part is placed; the first task refuses a file of the single file's name that no
+//            task made, and neither a killed first task nor several at once lock one out; the single file itself as an
+//            output is refused, by the finish of another workdir too.
 //
 //   usage: finishTest <parallelimariswriter (not used)> <workdir> [part ...]
 // The program runs itself for each step (piw::runCli), on Linux with a hook in the calls that touch files. Exit 0 = pass,
@@ -25,6 +28,7 @@
 #include <cstdio>
 int main(){ std::printf("finishTest: skipped (the single-file cluster output is not supported on Windows)\n"); return 77; }
 #else
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdarg>
@@ -580,6 +584,67 @@ static void outputs(){
     }
 }
 
+// ---------------- a planned workdir's output.ims before its first part, and its single file as an output ----------------
+// (without timepoints.txt, which a conversion writes before its output)
+static std::string listing(const fs::path& dir){ std::string s; std::vector<std::string> v; for(const auto& e : fs::recursive_directory_iterator(dir)) if(e.path().filename() != "timepoints.txt") v.push_back(e.path().string()); std::sort(v.begin(), v.end()); for(const auto& x : v) s += x + "\n"; return s; }
+static Args convertArgs(const fs::path& in, const fs::path& f){ const std::string p = f.parent_path().string(); return Args{"-r", "zarr", "-F", in.string(), "-P", "A_", "-o", p.empty() ? "." : p, "-n", f.stem().string()}; }
+static void planned(){
+    const Kind packed = makeKind("packs"); const fs::path wd = gWork / "wd", dir = gWork / "planned", pk = gWork / "wd_packs", conv = gWork / "conv" / "output.ims"; std::string o, why;
+    fs::remove_all(dir); fs::create_directories(dir / "parts"); copyTree(packed.done, pk); fs::create_directories(conv.parent_path()); must(convertArgs(gIn, conv));
+    for(int t = 0; t < 3; t++) must({"combineone", packed.done.string(), std::to_string(t), "0", (dir / "parts" / ("part_t" + std::to_string(t) + "_c0.ims")).string()});
+    struct Command { std::string name; std::function<Args(const fs::path&)> args; };
+    const std::vector<Command> raw = {
+        {"finish of the packs store", [&](const fs::path& f){ return Args{"finish", pk.string(), f.string()}; }}, {"monitor of the packs store", [&](const fs::path& f){ return Args{"monitor", pk.string(), f.string()}; }},
+        {"combineone", [&](const fs::path& f){ return Args{"combineone", pk.string(), "0", "0", f.string()}; }}, {"link", [&](const fs::path& f){ return Args{"link", pk.string(), f.string(), "parts"}; }},
+        {"linkparts", [&](const fs::path& f){ return Args{"linkparts", pk.string(), f.string(), "parts"}; }}};
+    std::vector<Command> all = raw; for(const auto& t : {std::make_pair("uint16", gIn), std::make_pair("float32", gFloat), std::make_pair("uint32", gUint32)}){ const fs::path in = t.second; all.push_back({std::string("the conversion of ") + t.first, [in](const fs::path& f){ return convertArgs(in, f); }}); }
+
+    for(const std::string kind : {"series", "tiles"}){
+        const Kind k = makeKind(kind); const auto plan = [&]{ fs::remove_all(wd); must(planArgs(kind, wd, gIn)); }; const std::string of = " of a planned workdir (" + kind + ")";
+        const auto finishes = [&](const std::string& what){ for(const Task& t : tasksOf(wd)){ const int rc = step(taskArgs(wd, t), &o); check(rc == 0, what + ": a task returns " + std::to_string(rc) + ": " + o); }
+            const int rc = step(finishArgs(wd, true), &o); check(rc == 0 && same(k.ref, wd / "output.ims", &why), what + ": finish returns " + std::to_string(rc) + ": " + o + why); };
+        // no part is there yet: refused, and nothing is touched
+        // (link and linkparts look for the parts beside the output)
+        plan(); copyTree(dir / "parts", wd / "parts"); const std::string before = listing(wd);
+        for(const Command& c : all){ const int rc = step(c.args(wd / "output.ims"), &o); check(rc == 1 && has(o, "planned and not finished") && !has(o, "is gone") && listing(wd) == before, c.name + " to the output.ims" + of + " returns " + std::to_string(rc) + ": " + o); }
+        // the single file itself, before and after the parts are there
+        for(const Command& c : raw){ const int rc = step(c.args(wd / "output.ims.partial"), &o); check(rc == 1 && has(o, "planned and not finished") && listing(wd) == before, c.name + " to the output.ims.partial" + of + " returns " + std::to_string(rc) + ": " + o); }
+        finishes("after the refused outputs" + of);
+        copyTree(k.done, wd); copyTree(dir / "parts", wd / "parts"); const fs::path mine = gWork / "wd_single", file = wd / "output.ims.partial", link = gWork / "alias"; copyTree(k.done, mine); fs::remove(link); fs::create_directory_symlink(wd, link);
+        std::vector<Command> single = raw; single.push_back({"finish of another single file", [&](const fs::path& f){ return finishArgs(mine, false, f); }}); single.push_back({"finish of the same single file", [&](const fs::path& f){ return finishArgs(wd, false, f); }});
+        std::string bytes, now; readBytes(file, bytes); struct stat x{}, y{}; stat(file.string().c_str(), &x);
+        for(const Command& c : single) for(const fs::path& folder : {wd, link}){ const int rc = step(c.args(folder / "output.ims.partial"), &o);
+            check(rc == 1 && has(o, "holds the parts") && readBytes(file, now) && now == bytes && stat(file.string().c_str(), &y) == 0 && x.st_ino == y.st_ino, c.name + " to the output.ims.partial" + of + ", with its parts, returns " + std::to_string(rc) + ": " + o); }
+        check(step(finishArgs(mine), &o) == 0 && same(k.ref, mine / "output.ims", &why), "the other single file's finish after that: " + o + why);
+        // the parts were placed, and their file is gone: the error does not say that it holds them
+        fs::remove(file); for(const Command& c : all){ const int rc = step(c.args(wd / "output.ims"), &o); check(rc == 1 && has(o, "is gone") && !has(o, "holds the parts") && !fs::exists(file) && !fs::exists(wd / "output.ims"), c.name + " to the output.ims" + of + " whose single file is gone returns " + std::to_string(rc) + ": " + o); }
+
+        // what another program left or writes under the single file's name before the first part
+        plan(); writeBytes(file, "another program's"); int rc = step(taskArgs(wd, tasksOf(wd)[0]), &o);
+        check(rc == 1 && has(o, "not from a task") && readBytes(file, now) && now == "another program's", "the first task" + of + " with another program's file returns " + std::to_string(rc) + ": " + o);
+        fs::remove(file); finishes("with that file deleted" + of);
+        // seen before the record of the task that made it, as on a network file system
+        plan(); fs::create_directories(wd / "mono"); writeBytes(file, ""); { Step a; a.start(taskArgs(wd, tasksOf(wd)[0])); usleep(700000); writeBytes(wd / "mono" / "mode.tmp", "link\n"); fs::rename(wd / "mono" / "mode.tmp", wd / "mono" / "claims.mode"); a.end(); check(a.rc == 0, "a first task" + of + " that sees another one's file before its record returns " + std::to_string(a.rc) + ": " + a.out); }
+        finishes("after that" + of);
+        // several first tasks at once
+        for(int i = 0; i < 5; i++){ plan(); const std::vector<Task> t = tasksOf(wd); Step a[3]; for(int n = 0; n < 3; n++) a[n].start(taskArgs(wd, kind == "tiles" ? t[n % 2] : t[n])); for(Step& b : a){ b.end(); check(b.rc == 0, "one of three first tasks at once" + of + " returns " + std::to_string(b.rc) + ": " + b.out); } if(!i) finishes("after three first tasks at once" + of); }
+#ifdef __linux__
+        // the conversion began before the plan, and the first task comes while it writes
+        fs::remove_all(wd); fs::create_directories(wd); reset(); { Step a; a.start(convertArgs(gIn, wd / "output.ims"), "rename:output.ims.partial:1:pause"); check(a.held(), "a conversion is not held before its rename: " + a.out);
+          must(planArgs(kind, wd, gIn)); rc = step(taskArgs(wd, tasksOf(wd)[0]), &o); check(rc == 1 && has(o, "not from a task"), "the first task" + of + " while a conversion to its output.ims runs returns " + std::to_string(rc) + ": " + o);
+          release(); a.end(); check(a.rc == 0 && same(conv, wd / "output.ims", &why), "the conversion that ran: " + a.out + why); }
+        finishes("after a conversion that began before the plan" + of);
+        // a first task that is killed before or after it makes the single file does not lock the others out
+        for(const char* how : {"kill", "killafter"}){ plan(); check(step(taskArgs(wd, tasksOf(wd)[0]), &o, std::string("open:output.ims.partial:1:") + how) == 128 + SIGKILL, "a first task is killed"); finishes(std::string("after a first task that was killed (") + how + ")" + of); }
+#endif
+    }
+    // the packs store has no single file: a planned workdir's output.ims is an output as any other
+    fs::remove_all(wd); must(planArgs("packs", wd, gIn)); int rc = step(convertArgs(gIn, wd / "output.ims"), &o); check(rc == 0 && same(conv, wd / "output.ims", &why), "a conversion to a planned packs workdir's output.ims: " + o + why);
+    // nor has a folder with another program's manifest.json
+    for(const char* text : {"{\"timepoints\": 3}", "[1, 2]", "{\"kind\": 4, \"voxel\": 1}", "{\"name\": \"x\"}", "no JSON", ""}){ fs::remove_all(wd); fs::create_directories(wd); writeBytes(wd / "manifest.json", text);
+        rc = step(convertArgs(gIn, wd / "output.ims"), &o); check(rc == 0, std::string("a conversion beside another manifest.json (") + text + "): " + o); }
+}
+
 int main(int argc, char** argv){
     if(argc > 1 && !std::strcmp(argv[1], "--step")){
         readHook(); if(getenv("HOOK_NOLOCKS")) piw::detail::engineProbe().noLocks = true;
@@ -595,7 +660,7 @@ int main(int argc, char** argv){
 #ifdef __linux__
         {"races", races}, {"probe", probe},
 #endif
-        {"missing", missing}, {"inputs", inputs}, {"types", types}, {"packs", packs}, {"ended", ended}, {"outputs", outputs}};
+        {"missing", missing}, {"inputs", inputs}, {"types", types}, {"packs", packs}, {"ended", ended}, {"outputs", outputs}, {"planned", planned}};
     for(const auto& p : parts){
         bool wanted = argc == 3; for(int i = 3; i < argc; i++) wanted = wanted || p.first == argv[i];
         if(!wanted) continue;
