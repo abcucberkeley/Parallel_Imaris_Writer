@@ -17,6 +17,11 @@
 // is written under the second name and renamed only when complete).
 //   4. a conversion killed with SIGKILL while it writes leaves no output.ims (only output.ims.partial),
 //      and leaves an existing complete output.ims as it was; the next run replaces both.
+//      The next run writes a new file, not into the leftover one: the kernel may hold a write error for that.
+//   5. (Linux) a full disk that is told only after the write: at the close, or after it (tests/failshim.cpp plays the
+//      kernel; PIW_FAILTEST_SHIM is its path), with each writer. No file is left either.
+//   6. (Linux) the same for every file of the cluster steps, and the same step again on what a killed run left, whose
+//      error nobody was told: it succeeds.
 // Then the same inputs convert without a limit: exit code 0, and level 0 equals the input.
 // POSIX only (fork/exec and setrlimit); not built on Windows.
 //   usage: failTest <path-to-parallelimariswriter> [workdir]
@@ -35,6 +40,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __linux__
@@ -297,6 +303,105 @@ static uintmax_t expectSuccess(const std::string& what, const std::string& exe, 
     return size;
 }
 
+#ifdef __linux__
+// While it lives, the programs that are started lose a write (tests/failshim.cpp).
+struct Shim {
+    Shim(const std::string& library, const std::string& fault, const std::string& smb){
+        setenv("PIW_FAILSHIM", fault.c_str(), 1);
+        if(!smb.empty()) setenv("PIW_FAILSHIM_SMB", smb.c_str(), 1);
+        setenv("LD_PRELOAD", library.c_str(), 1);   // (this process has started)
+    }
+    ~Shim(){ unsetenv("LD_PRELOAD"); unsetenv("PIW_FAILSHIM"); unsetenv("PIW_FAILSHIM_SMB"); }
+};
+
+// 6. The cluster steps. Each file they write is asked about; each question has a case here. lost: the step fails and says
+// why. again: the same step on the file that is there, with an error of an earlier run that nobody was told: it succeeds.
+static void clusterSteps(const std::string& exe, const std::string& shim, const fs::path& in, const fs::path& work){
+    int steps = 0;
+    const auto step = [&](const std::string& what, const std::vector<std::string>& args, const std::string& fault, const std::string& smb, bool fails){
+        std::printf("[%s%s%s%s]\n", what.c_str(), fault.empty() ? "" : ", ", fault.c_str(), smb.empty() ? "" : ", as on SMB");
+        const int before = gFailures;
+        const fs::path log = work/("step" + std::to_string(++steps) + ".log");
+        RunResult r;
+        if(fault.empty()) r = run(exe, args, log, 0, 2);
+        else { const Shim on(shim, fault, smb); r = run(exe, args, log, 0, 2); }
+        check(r.exitCode == (fails ? 1 : 0), "exit code " + std::to_string(r.exitCode) + ", expected " + (fails ? "1" : "0"));
+        if(fails) check(lower(r.output).find("error:") != std::string::npos && r.output.find("No space left on device") != std::string::npos,
+                        "no \"ERROR: ... No space left on device\" message in the output");
+        if(gFailures == before) std::printf("  OK\n");
+        else std::printf("%s", tail(r.output).c_str());
+    };
+    const auto lost = [&](const std::string& what, const std::vector<std::string>& args, const std::string& fault, const std::string& smb){
+        step(what, args, fault, "", true);
+        step(what, args, fault, smb, true);
+    };
+    const auto again = [&](const std::string& what, const std::vector<std::string>& args, const std::string& name){
+        step(what + " again", args, "old:1:" + name, "", false);
+    };
+    const auto leave = [](const fs::path& file){   // what a killed run left
+        FILE* f = std::fopen(file.c_str(), "wb");
+        check(f && std::fputs("left", f) >= 0 && std::fclose(f) == 0, "cannot write " + file.string());
+    };
+    const auto plan = [&](const fs::path& wd, const std::vector<std::string>& more){
+        std::vector<std::string> a = {"plan", wd.string(), "-r", "zarr", "-F", in.string(), "-P", "CamA", "-v", "1,1,1"};
+        a.insert(a.end(), more.begin(), more.end());
+        return a;
+    };
+    const auto task = [](const fs::path& wd, const std::string& stage, const std::string& index = "0"){ return std::vector<std::string>{"task", wd.string(), stage, index}; };
+    const auto finish = [](const fs::path& wd, const fs::path& out){ return std::vector<std::string>{"finish", wd.string(), out.string()}; };
+    // The other tasks of a tile plan, as the plan lists them ("  stage level0: 6 tasks: ...").
+    const auto others = [&](const fs::path& wd){
+        const RunResult r = run(exe, {"status", wd.string()}, work/"status.log", 0, 2);
+        for(size_t at = 0; (at = r.output.find("stage ", at)) != std::string::npos;){
+            char stage[32]; int done = 0, all = 0;
+            if(std::sscanf(r.output.c_str() + at, "stage %31[a-z0-9]: %d of %d", stage, &done, &all) == 3)
+                for(int i = 0; i < all; i++) check(run(exe, {"task", wd.string(), stage, std::to_string(i)}, work/"task.log", 0, 2).exitCode == 0,
+                                                    std::string("task ") + stage + " " + std::to_string(i));
+            at += 6;
+        }
+    };
+    const std::vector<std::string> packs = {"--tiles", "512,512,128", "--store", "packs"}, mono = {"--tiles", "256,512,128", "--store", "mono"};
+    const fs::path wdp = work/"wd_packs", outp = work/"packs.ims", pack = wdp/"chunks"/"L0_C0_T0_0.pack";
+    lost("packs: the manifest", plan(wdp, packs), "late:1:manifest.json.tmp", "10");             // writeFileAtomic
+    leave(wdp/"manifest.json.tmp");
+    again("packs: the manifest", plan(wdp, packs), "manifest.json.tmp");
+    lost("packs: a tile's chunks", task(wdp, "level0"), "late:1:.pack.tmp", "10");                // storePack
+    leave(pack.string() + ".tmp");
+    again("packs: a tile's chunks", task(wdp, "level0"), ".pack.tmp");
+    others(wdp);
+    lost("packs: the output", finish(wdp, outp), "late:1:packs.ims", "60");                       // closeOutput
+    check(!fs::exists(outp), "the output of a failed finish was left");
+    leave(outp);
+    again("packs: the output", finish(wdp, outp), "packs.ims");
+
+    const fs::path wd = work/"wd_mono", out = wd/"mono.ims";
+    step("single file: plan", plan(wd, mono), "", "", false);
+    lost("single file: a tile's chunks", task(wd, "level0"), "sync:1:output.ims.partial", "10");       // syncFd
+    lost("single file: a tile's index", task(wd, "level0"), "sync:1:.idx.tmp.", "10");                 // mono_write_atomic
+    again("single file: a tile's chunks", task(wd, "level0"), "output.ims.partial");
+    others(wd);
+    lost("single file: the structure", finish(wd, out), "sync:1:output.ims.partial", "10");            // pvClose
+    again("single file: the structure", finish(wd, out), "output.ims.partial");
+
+    // The journal of the fcntl claims. A claim that failed is in it, and the next run finds it there and writes nothing:
+    // a workdir for each case.
+    setenv("PIW_CLAIM", "fcntl", 1);
+    for(const char* smb : {"", "10"}){
+        const fs::path wdj = work/(std::string("wd_journal") + smb);
+        step("single file, fcntl claims: plan", plan(wdj, mono), "", "", false);
+        step("single file, fcntl claims: the journal", task(wdj, "level0"), "sync:1:claims.journal", smb, true);   // syncFd
+        again("single file, fcntl claims: another tile's claim in the journal", task(wdj, "level0", "1"), "claims.journal");
+    }
+    unsetenv("PIW_CLAIM");
+    const fs::path wds = work/"wd_series";
+    step("series: plan", plan(wds, {}), "", "", false);
+    lost("series: the layout", task(wds, "convert"), "sync:1:/tmp/layout.", "10");                  // checkLayout
+    step("series: task", task(wds, "convert"), "", "", false);
+    step("series: finish", {"finish", wds.string(), (wds/"series.ims").string(), "--verify"}, "", "", false);
+    for(const fs::path& file : {outp, out}) step("verify", {"verify", file.string()}, "", "", false);
+}
+#endif
+
 int main(int argc, char** argv){
     if(argc < 2){ std::fprintf(stderr, "usage: %s <parallelimariswriter> [workdir]\n", argv[0]); return 2; }
     const std::string exe = fs::absolute(argv[1]).string();
@@ -342,8 +447,11 @@ int main(int argc, char** argv){
     }
 
     // 4. killed with SIGKILL while it writes: no output.ims; an earlier complete one is left as it was
-    {
-        std::printf("[SIGKILL while writing]\n");
+    for(const char* writer : {"", "iw"}){
+        const char* set = std::getenv("PIW_ENGINE");
+        const std::string engine = set ? set : "";
+        setenv("PIW_ENGINE", writer, 1);
+        std::printf("[SIGKILL while writing%s]\n", *writer ? ", ImarisWriter" : "");
         const int before = gFailures;
         const fs::path out = work/"out_killed";
         fs::remove_all(out); fs::create_directories(out);
@@ -351,15 +459,45 @@ int main(int argc, char** argv){
         check(runAndKill(exe, convertArgs(two, out, {}), out.string() + ".log", partial, 1), "the run ended before it could be killed");
         check(!fs::exists(ims), "a killed run left output.ims");
         check(fs::exists(partial), "a killed run left no output.ims.partial (expected: it is not removed)");
+        struct stat leftover, written;
+        const int held = open(partial.c_str(), O_RDONLY);   // held open: its inode's number is not used again
+        check(held >= 0 && fstat(held, &leftover) == 0, "output.ims.partial cannot be opened");
         const RunResult next = run(exe, convertArgs(one, out, {}), out.string() + ".next.log", 0, 0);
         check(next.exitCode == 0 && fs::exists(ims) && !fs::exists(partial), "the next run did not replace output.ims.partial by output.ims");
         if(next.exitCode == 0 && fs::exists(ims)){
+            check(stat(ims.c_str(), &written) == 0 && written.st_ino != leftover.st_ino, "the next run wrote into the leftover file");
             const std::string earlier = readText(ims);
             check(runAndKill(exe, convertArgs(two, out, {}), out.string() + ".log2", partial, 1), "the second run ended before it could be killed");
             check(readText(ims) == earlier, "a killed run changed the earlier output.ims");
         }
+        if(held >= 0) close(held);
+        if(set) setenv("PIW_ENGINE", engine.c_str(), 1);
+        else unsetenv("PIW_ENGINE");
         if(gFailures == before) std::printf("  OK\n");
     }
+
+#ifdef __linux__
+    // 5. the disk is full, and the file system tells it at the close, or only after it (SMB mounts)
+    if(const char* shim = std::getenv("PIW_FAILTEST_SHIM")){
+        const char* set = std::getenv("PIW_ENGINE");
+        const std::string engine = set ? set : "";
+        // The second close is the last: the engine closes the file after the chunks and after the structure; ImarisWriter
+        // creates the file, closes it and opens it again. smb: the error comes so many ms after the close, too late for
+        // the question before the check of the file, and in time for the one after it.
+        const struct { const char* writer; const char* fault; const char* smb; } cases[] = {
+            {"", "close:1", ""}, {"", "close:2", ""}, {"", "late:2", ""}, {"", "late:2", "60"},
+            {"iw", "close:2", ""}, {"iw", "late:2", ""}, {"iw", "late:2", "60"}};
+        for(const auto& c : cases){
+            setenv("PIW_ENGINE", c.writer, 1);
+            const Shim on(shim, std::string(c.fault) + ":.ims.partial", c.smb);
+            expectWriteFailure(std::string("full disk told late, ") + c.fault + (*c.smb ? ", as on SMB" : "") + (*c.writer ? ", ImarisWriter" : ""),
+                               exe, one, work/"out_late", {}, 0, 0);
+        }
+        if(set) setenv("PIW_ENGINE", engine.c_str(), 1);
+        else unsetenv("PIW_ENGINE");
+        clusterSteps(exe, shim, one, work);
+    }
+#endif
 
     // The same inputs without a limit.
     expectSuccess("no limit", exe, one, work/"out_ok", {}, 0, {&v0});

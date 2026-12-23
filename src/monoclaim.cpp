@@ -2,6 +2,7 @@
 #include "monoclaim.h"
 #include "monoidx.h"
 #include "monovfd.h"
+#include "piwfile.h"
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -104,11 +105,20 @@ bool mkdirs(const std::string& p,std::string* err){
     if(stat(p.c_str(),&st)<0||!S_ISDIR(st.st_mode)) return bad(err,p+" is not a directory");
     return true;
 }
+// A file that other processes write too, or wrote before: their old write errors are not this one's (piwfile.h).
+int openShared(const std::string& p,int flags){
+    const int fd=::open(p.c_str(),flags,0666);
+    if(fd>=0) piw::detail::dropOldErrors(fd);
+    return fd;
+}
 int syncFd(int fd){
 #ifdef __APPLE__
     return fsync(fd);
 #else
-    return fdatasync(fd);
+    if(fdatasync(fd)<0) return -1;
+    const int lost=piw::detail::lostWrite(fd);   // fdatasync can miss the last error (piwfile.h)
+    if(lost) errno=lost;
+    return lost?-1:0;
 #endif
 }
 uint64_t randomNonce(){
@@ -192,7 +202,7 @@ bool MonoClaims::open(const std::string& dir,const std::string& mode,std::string
 #ifdef __linux__
         std::string why; if(nodeLocalLocks(d,why)) return bad(err,"claims: cannot use fcntl claims: "+why+" (use the default link claims)");
 #endif
-        jfd_=::open((d+"/claims.journal").c_str(),O_RDWR|O_CREAT,0666);
+        jfd_=openShared(d+"/claims.journal",O_RDWR|O_CREAT);
         if(jfd_<0) return bad(err,"claims: cannot open "+d+"/claims.journal: "+strerror(errno));
     }
     dir_=d; mode_=got; return true;
@@ -490,11 +500,11 @@ bool MonoBlobWriter::open(const std::string& path,uint64_t offset,uint64_t capac
     threads=std::max(1,std::min(threads,64));
     int fd=-1; bool direct=false;
 #ifdef O_DIRECT
-    fd=::open(path.c_str(),O_WRONLY|O_CREAT|O_DIRECT,0666);
+    fd=openShared(path,O_WRONLY|O_CREAT|O_DIRECT);
     if(fd>=0) direct=true;
     else if(errno!=EINVAL) return bad(err,"cannot open "+path+": "+strerror(errno));
 #endif
-    if(fd<0&&(fd=::open(path.c_str(),O_WRONLY|O_CREAT,0666))<0) return bad(err,"cannot open "+path+": "+strerror(errno));
+    if(fd<0&&(fd=openShared(path,O_WRONLY|O_CREAT))<0) return bad(err,"cannot open "+path+": "+strerror(errno));
 #ifdef __APPLE__
     if(fcntl(fd,F_NOCACHE,1)==0) direct=true;
 #endif
@@ -507,7 +517,7 @@ bool MonoBlobWriter::open(const std::string& path,uint64_t offset,uint64_t capac
         if(k!=(ssize_t)MONO_ALIGN){
             close(fd);
             if(k>=0||e!=EINVAL) return bad(err,"cannot write "+path+": "+strerror(k<0?e:EIO));
-            if((fd=::open(path.c_str(),O_WRONLY|O_CREAT,0666))<0) return bad(err,"cannot open "+path+": "+strerror(errno));
+            if((fd=openShared(path,O_WRONLY|O_CREAT))<0) return bad(err,"cannot open "+path+": "+strerror(errno));
             direct=false;
         }
     }

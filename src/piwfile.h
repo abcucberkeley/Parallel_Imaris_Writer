@@ -48,6 +48,38 @@ std::string windowsErrorText(unsigned long aError);
 int errnoOf(unsigned long aError);
 #endif
 
+// Writes that were lost after they had reported success. Data goes to the page cache first, and fsync or the close of
+// the writer's descriptor tells what the file system answered to it. On SMB mounts of Linux (through kernel 6.8 at
+// least) both can miss the last answer: cifs ends the pages' writeback before it records their error, and the call
+// looks in between. No call has failed then, the data is nowhere, and what this machine reads of the file can come
+// from its cache. A descriptor is told every error since it was opened, once, whoever else was told, so asking again
+// on one finds it. Asking waits for no data and syncs no disk; on SMB mounts it takes the pause (aPauseMs), after
+// which it asks again. Linux only; elsewhere these find nothing.
+const int kLostPause = 20;       // ms: also under a lock
+const int kLostLastPause = 100;  // ms: the last question for a whole output file
+// 0, or the errno of a write to aFd's file that was lost since aFd was opened (or before, if nobody was told).
+int lostWrite(int aFd, int aPauseMs = kLostPause);
+// For a file that may have been there before aFd was opened: takes the errors nobody was told, as those of a run that
+// was killed, so that aFd is not told them as its own (nor its writes, on NFS). Other descriptors still are.
+void dropOldErrors(int aFd);
+// Asks on a descriptor of its own, for a file that another library writes and closes.
+class LostWrites {
+public:
+    LostWrites() : mFd(-1) {}
+    ~LostWrites(){ close(); }
+    void open(const std::string& aFile);   // once the file exists, before its data
+    int find(int aPauseMs = kLostPause);   // after the writer's close: 0, or the errno
+    void close();                          // before the file is renamed or removed
+    // The same for a file that has just been closed, whose errors nobody was told.
+    static int in(const std::string& aFile, int aPauseMs = kLostPause){ LostWrites vLost; vLost.open(aFile); return vLost.find(aPauseMs); }
+    // Before a file of a name that may be taken is created by another library, which keeps the file: dropOldErrors.
+    static void dropOld(const std::string& aFile){ LostWrites vLost; vLost.open(aFile); if(vLost.mFd >= 0) dropOldErrors(vLost.mFd); }
+private:
+    LostWrites(const LostWrites&);
+    LostWrites& operator=(const LostWrites&);
+    int mFd;
+};
+
 }  // namespace detail
 }  // namespace piw
 

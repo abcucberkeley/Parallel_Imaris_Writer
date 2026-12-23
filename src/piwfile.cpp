@@ -1,7 +1,70 @@
 // Windows: the path joins of piwfile.h (double-byte code pages included), and its file moves and removes, waited for
-// while another program's handle is in the way.
+// while another program's handle is in the way. Linux: its lost writes.
 // (Here rather than in the header, so that <windows.h> and its macros stay out of every other source.)
 #include "piwfile.h"
+
+#if defined(__linux__)
+#include <cerrno>
+#include <chrono>
+#include <thread>
+#include <fcntl.h>
+#include <sys/vfs.h>
+#include <unistd.h>
+#endif
+
+namespace piw {
+namespace detail {
+
+#if defined(__linux__)
+namespace {
+int ask(int aFd){
+    // This call waits for the writeback of a range, here one far behind the end of the file, so for nothing, and
+    // returns the errors of the whole file. (fsync would write the file to the disk, an SMB server's too.)
+    if(sync_file_range(aFd, (off64_t)1 << 60, 1, SYNC_FILE_RANGE_WAIT_AFTER) == 0) return 0;
+    return errno == ENOSYS || errno == EPERM ? 0 : errno;   // not on this kernel, or a sandbox refuses the call
+}
+bool onSmb(int aFd){
+    struct statfs vFs;
+    if(fstatfs(aFd, &vFs) != 0) return false;
+    const unsigned vType = (unsigned)vFs.f_type;
+    return vType == 0xff534d42u || vType == 0xfe534d42u;   // CIFS, SMB2
+}
+}  // namespace
+
+int lostWrite(int aFd, int aPauseMs){
+    int vError = ask(aFd);
+    if(!vError && onSmb(aFd)){
+        // The kernel records the error a moment after the close: some microseconds, more on a machine whose
+        // processors are taken away meanwhile.
+        std::this_thread::sleep_for(std::chrono::milliseconds(aPauseMs));   // usleep would end at a signal
+        vError = ask(aFd);
+    }
+    return vError;
+}
+
+void dropOldErrors(int aFd){ ask(aFd); }
+
+void LostWrites::open(const std::string& aFile){
+    close();
+    mFd = ::open(aFile.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);   // (never waits, whatever has that name)
+}
+
+int LostWrites::find(int aPauseMs){ return mFd < 0 ? 0 : lostWrite(mFd, aPauseMs); }
+
+void LostWrites::close(){
+    if(mFd >= 0) ::close(mFd);
+    mFd = -1;
+}
+#else
+int lostWrite(int, int){ return 0; }
+void dropOldErrors(int){}
+void LostWrites::open(const std::string&){}
+int LostWrites::find(int){ return 0; }
+void LostWrites::close(){}
+#endif
+
+}  // namespace detail
+}  // namespace piw
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN

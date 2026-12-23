@@ -8,6 +8,7 @@
 #include "monobuild.h"
 #include "monoidx.h"
 #include "monovfd.h"
+#include "piwfile.h"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -184,7 +185,9 @@ Status checkLayout(const std::string& wd,const std::vector<MonoIdxLevel>& lv,con
         std::string text=layoutText(lv), tmp=monoDir(wd)+"/tmp/layout."+mono_process_tag();
         int fd=open(tmp.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0666);
         if(fd<0) return Status(Code::WriteFailed,"cannot create "+tmp+": "+strerror(errno));
+        piw::detail::dropOldErrors(fd);
         bool ok=write(fd,text.data(),text.size())==(ssize_t)text.size()&&fsync(fd)==0; int we=errno;
+        if(ok){ we=piw::detail::lostWrite(fd); ok=we==0; }
         if(close(fd)!=0&&ok){ ok=false; we=errno; }
         if(!ok){ unlink(tmp.c_str()); return Status(Code::WriteFailed,"cannot write "+tmp+": "+strerror(we)); }
         int lr=link(tmp.c_str(),p.c_str()), le=errno; struct stat st;

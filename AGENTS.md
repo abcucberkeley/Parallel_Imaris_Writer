@@ -18,7 +18,7 @@ OpenMP threads, on one machine or split into independent tasks that many machine
 - Runs on: Linux x86-64 (glibc 2.28 or newer), macOS 13 or newer on Apple silicon, Windows 10 or newer x86-64;
   Python 3.9 to 3.15 (3.14 and 3.15 free-threaded on Linux and macOS). Needs: nothing else (Imaris only to view files).
 - Status: maintained. License: Apache-2.0; third-party licenses in `THIRD_PARTY_NOTICES.md` and `licenses/`.
-- Docs: `README.md`. Builds on the packages `cpp-tiff` and `cpp-zarr` (readers), ImarisWriter and HDF5; used by `petakit5d`.
+- Docs: `README.md`. Builds on `cpp-tiff` and `cpp-zarr` (readers), ImarisWriter and HDF5; used by `petakit5d`.
 
 ## Use it
 
@@ -97,22 +97,22 @@ cluster steps) and `src/mono.h`: all `noexcept`, all return a `piw::Status` but 
 
 | Name | Effect |
 |---|---|
-| `OMP_NUM_THREADS` | default thread count of every call and step (else every CPU the process may use) |
-| `PIW_TIMING` | `1`: the command line's conversion, `finish --verify` and `monofinish --verify` print a timing line on stderr (Python's calls do not) |
-| `PIW_CLAIM` | `fcntl`: cluster jobs claim with an `fcntl` lock instead of `link()` (only where locks work across machines) |
-| `PIW_CHUNK_BYTES` | tile plans: output chunk size in bytes (default 1048576, the converter's) |
-| `PIW_STORE` | `setup`'s default store, `mono` or `packs` (default `mono`; Windows `packs`) |
-| `PIW_MONITOR_TIMEOUT` | seconds after which `monitor` gives up and names the missing tiles (unset: it waits without end) |
+| `OMP_NUM_THREADS` | default thread count of every call and step (unset: every CPU it may use) |
+| `PIW_TIMING` | `1`: the command line's conversion, `finish --verify` and `monofinish --verify` print a timing line on stderr (not Python's) |
+| `PIW_CLAIM` | `fcntl`: cluster jobs claim with an `fcntl` lock instead of `link()` (where locks work across machines) |
+| `PIW_CHUNK_BYTES` | tile plans: output chunk size in bytes (default 1048576) |
+| `PIW_STORE` | `setup`'s default store, `mono` or `packs` (unset: `mono`; Windows `packs`); `--store` overrides it |
+| `PIW_MONITOR_TIMEOUT` | seconds until `monitor` gives up and names missing tiles (else never) |
 | `SLURM_MEM_PER_NODE`, `SLURM_MEM_PER_CPU`, `SLURM_CPUS_PER_TASK` | read by `task` to size its `/dev/shm` staging |
-| `PIW_BUILD_JOBS` | parallel jobs of `python/setup.py`'s CMake build (default: the CPUs it may use) |
+| `PIW_BUILD_JOBS` | parallel jobs of `python/setup.py`'s CMake build (default: all CPUs it may use) |
 
-Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`buffered`, `direct`, `einval`), `PIW_ENGINETEST_LONG`, `PIW_VERIFY_READERS`, `PIW_VERIFY_QUEUE`, `PIW_VERIFY_STAGE`, `PIW_VERIFY_SEGMENT`, `PIW_VERIFY_READFAIL`, `PIW_FAILTEST_TIMEOUT`.
+Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`buffered`, `direct`, `einval`), `PIW_ENGINETEST_LONG`, `PIW_VERIFY_READERS`, `PIW_VERIFY_QUEUE`, `PIW_VERIFY_STAGE`, `PIW_VERIFY_SEGMENT`, `PIW_VERIFY_READFAIL`, `PIW_FAILTEST_TIMEOUT`, `PIW_FAILTEST_SHIM`.
 
 ### Threads and memory
 
-- A call uses `OMP_NUM_THREADS` threads, or every CPU; `num_threads` (Python), `--threads N` (`task`, `finish`,
-  `monoplace`, `monofinish`, `monitor`) set it for one call. `worker` takes `OMP_NUM_THREADS` only.
-- One conversion runs at a time in a process (calls from other threads wait); Python releases the GIL. Convert
+- `num_threads` (Python) and `--threads N` (`task`, `finish`, `monoplace`, `monofinish`, `monitor`) set one call's
+  threads. `worker` takes `OMP_NUM_THREADS` only.
+- One conversion runs at a time in a process (other calls wait); Python releases the GIL. Convert
   several files at once in separate processes, each with its share of the CPUs.
 - Without `-C` (`process_block_size`) a whole time point is held in memory, plus what waits to be
   written: about 0.6 GB (uint8, uint16; Linux, macOS), else at least 2 GB. `task` stages each part in `/dev/shm`
@@ -125,9 +125,11 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
 - A TIFF's Z is its pages, or an ImageJ stack's `images=` count when it is one uncompressed, untiled page followed
   by its slices (through 1.3.1: its first slice only).
 - float32: NaN, infinities and no-data values such as -3.4e38 stay in the voxels; the display limits (`HistogramMin`,
-  `HistogramMax`, `ColorRange`) are finite. Through 1.4.0 these could be `nan` or `inf`, and +inf and a few other
-  values hung the conversion.
+  `HistogramMax`, `ColorRange`) are finite (through 1.4.0 `nan` or `inf` too, and +inf and a few
+  others hung the conversion).
 - Files up to 1.4.0 can hold a chunk stored at its raw size: h5py and Imaris misread it, not `read_ims`.
+- Convert again what 1.4.0 or earlier wrote from Linux to a full (or over quota) SMB mount: despite exit status 0,
+  data can be missing, and `verify` can miss it.
 - 3-D only; `uint8`, `uint16`, `uint32` and `float32`; no RGB TIFFs; `-C` splits a TIFF along Z only. The
   single-file cluster steps need a shared POSIX file system and are not on Windows, where paths are written with `/`.
 - Exit status: 0 done; 1 any error (one `ERROR:` line on stderr); 2 a subcommand's usage error (a `usage:`
@@ -143,17 +145,17 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
 src/                       the converter, the command line (cli.cpp), the cluster steps, the API headers
 python/                    the Python package, its bindings, setup.py, tests/ and tools/
 src/engine.cpp             writes uint8 and uint16 files (Linux, macOS); ImarisWriter writes all others
-tests/                     the C++ tests: each makes its own data; most run the release folder's program
-third_party/imariswriter/  modified ImarisWriter files used in place of upstream's (its README lists the changes)
-licenses/                  third-party license files; python/ holds copies of these and of LICENSE and THIRD_PARTY_NOTICES.md
+tests/                     the C++ tests: each makes its data; most run the release folder's program
+third_party/imariswriter/  changed ImarisWriter files (see its README)
+licenses/                  third-party license files (copies in python/)
 ```
 
-The first configure fetches the dependencies into `build/_deps/`; the build makes `build/Parallel_Imaris_Writer/`.
+The first configure downloads dependencies into `build/_deps/`; the build makes `build/Parallel_Imaris_Writer/`.
 
 ### Build
 
 GCC on Linux; Homebrew's `gcc@13` on macOS (`CC` and `CXX` set to it; Apple Clang has no OpenMP); MSYS2
-UCRT64's gcc, libgomp, cmake and ninja on Windows. CMake 3.26 or newer. The first configure needs the network.
+UCRT64's gcc, libgomp, cmake and ninja on Windows. CMake 3.26+.
 
 ```sh
 cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DPIW_BUILD_TESTS=ON -DPIW_BUILD_PYTHON_LIB=ON -DCMAKE_INSTALL_LIBDIR=lib   # 1 to 1.5 min: downloads
@@ -200,7 +202,7 @@ PYTHONPATH=python python python/tests/test_python.py
 
 - `.github/workflows/tests.yml`: every push, pull requests, by hand. License copies match and this file's
   check (ubuntu-24.04); build, ctest, symbol report and Python tests on ubuntu-24.04, macos-15 and windows-2025
-  (MSYS2, Ninja); a Windows build with MinGW Makefiles. About 10 minutes (8 to 15). No check is required.
+  (MSYS2, Ninja); a Windows build with MinGW Makefiles. About 10 minutes. No check is required.
 - `.github/workflows/wheels.yml`: tags `v*`, by hand. cibuildwheel, CPython 3.9 to 3.15: Linux x86-64
   (manylinux_2_28), macOS arm64 (macos-15 runner: macosx_15_0), Windows AMD64; 3.14t and 3.15t on Linux and
   macOS. Tests and checks each wheel (`python/tools/check_wheel.py`), then tests it next to `cpp-tiff` and
@@ -223,12 +225,12 @@ PYTHONPATH=python python python/tests/test_python.py
 
 - The version is `project(... VERSION x.y.z)` in `CMakeLists.txt` alone: the program, `piw::version()`, the
   files' ImarisDataSet Version attribute and the Python package follow it, and the tests compare with it.
-- A release: a tag `vX.Y.Z`; a GitHub release with the three systems' release folders, from the maintainers' own
+- A release: a tag `vX.Y.Z`; a GitHub release with the three systems' release folders, from the maintainers'
   release builds; wheels on PyPI: Linux and Windows from a `wheels.yml` run of the release commit, which a
   maintainer uploads, and macOS from the maintainers' release builds, built for macOS 13 (they run on 13 or newer).
 - Wheels from a clone: `cibuildwheel python --output-dir wheelhouse` (Linux: Docker or Podman; about 10 min for
-  all Pythons on a 4-core CI runner; `CIBW_BUILD=cp312-*` for one).
-- Agents prepare a release; tagging, uploading and publishing need a maintainer's go for that release.
+  all Pythons on 4 cores; `CIBW_BUILD=cp312-*` for one).
+- Agents prepare a release; the rest needs a maintainer's go ("Never").
 
 ## Never
 

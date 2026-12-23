@@ -876,7 +876,7 @@ if(PIW_BUILD_TESTS)
     # Mono-core test: placement VFD, claim allocator and sidecars of the single-file
     # cluster output, on synthetic data (HDF5 + lz4 only, no executable to stage).
     # Reports "skipped" on Windows, where the single-file path is not supported.
-    add_executable(monoCoreTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/monocoretest.cpp ${MONO_SRCS})
+    add_executable(monoCoreTest ${CMAKE_CURRENT_SOURCE_DIR}/tests/monocoretest.cpp ${MONO_SRCS} ${SRC_DIR}/piwfile.cpp)
     set_target_properties(monoCoreTest PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
     target_include_directories(monoCoreTest PRIVATE
         ${SRC_DIR} ${hdf5_SOURCE_DIR}/src ${hdf5_BINARY_DIR}/src ${LZ4_INCLUDE_DIR})
@@ -915,6 +915,13 @@ if(PIW_BUILD_TESTS)
     if(NOT WIN32)
         piw_add_test(failtest tests/failtest.cpp LIBS cppZarr_shared)
         set_tests_properties(failtest PROPERTIES TIMEOUT 300)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT PIW_SANITIZE)
+            # write errors that come late, as from a network file system (a sanitizer's runtime must be loaded first)
+            add_library(failshim MODULE tests/failshim.cpp)
+            target_link_libraries(failshim PRIVATE ${CMAKE_DL_LIBS})
+            add_dependencies(release failshim)
+            set_property(TEST failtest APPEND PROPERTY ENVIRONMENT "PIW_FAILTEST_SHIM=$<TARGET_FILE:failshim>")
+        endif()
     endif()
 
     # The single-file finisher of a tile workdir (setup's mono store) from generated sidecars, without

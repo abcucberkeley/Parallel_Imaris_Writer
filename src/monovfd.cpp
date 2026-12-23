@@ -3,6 +3,7 @@
 #include "H5FDdevelop.h"
 #include "h5plugins.h"   // piwNoFilterPlugins
 #include "h5handle.h"
+#include "piwfile.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstdarg>
@@ -85,6 +86,7 @@ H5FD_t* pvOpen(const char* name,unsigned flags,hid_t fapl,haddr_t){
     struct stat own;
     if(s.owned>=0&&(fstat(s.owned,&own)<0||own.st_dev!=sb.st_dev||own.st_ino!=sb.st_ino)){
         close(fd); fail(s,"%s is not the file the chunks were written to",name); return NULL; }
+    piw::detail::dropOldErrors(fd);   // of a killed finish or placer: a placer that ended well was asked
     // A new HDF5 structure over the placed chunks: zero the header region and drop the tail of an earlier
     // finish, so nothing stale is left in the file.
     // calloc, not a vector: nothing may throw here, with fd open and HDF5's own code above this function.
@@ -103,6 +105,7 @@ H5FD_t* pvOpen(const char* name,unsigned flags,hid_t fapl,haddr_t){
 herr_t pvClose(H5FD_t* _f){
     PFile* f=(PFile*)_f; MonoVfd& s=*f->s;   // errors are recorded only, as in a write
     if(s.sync&&fsync(f->fd)<0){ fail(s,"fsync failed: %s",strerror(errno)); }
+    else if(const int lost=s.sync?piw::detail::lostWrite(f->fd):0){ fail(s,"write failed: %s",strerror(lost)); }
     if(close(f->fd)<0){ fail(s,"close failed: %s",strerror(errno)); }
     s.st.eoa=f->eoa; s.inUse=false; free(f); return 0;
 }

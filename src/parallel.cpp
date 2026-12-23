@@ -13,6 +13,7 @@
 #include "mono.h"
 #include "monoclaim.h"
 #include "monoidx.h"
+#include "piwfile.h"
 #include "zarr.h"
 #include "parallelreadzarr.h"
 #include <atomic>
@@ -267,7 +268,7 @@ template<class T> static Status encodeTile(const T* tile,const bpSize td[3],cons
 // packs store: every chunk of the tile in ONE file (body, then the index, then the count), then its histogram;
 // the pack's name is the commit point the monitor waits for.
 static Status storePack(const std::string& cd,int r,int c,int t,long ti,const bpSize cb0[3],const bpSize cb1[3],const TileChunks& o){
-    const std::string pp=packName(cd,r,c,t,ti), ptmp=pp+".tmp"; FILE* pf=fopen(ptmp.c_str(),"wb");
+    const std::string pp=packName(cd,r,c,t,ti), ptmp=pp+".tmp"; piw::detail::LostWrites::dropOld(ptmp); FILE* pf=fopen(ptmp.c_str(),"wb");
     if(!pf) return Status::fail("cannot create "+ptmp+": "+strerror(errno));
     std::vector<uint64_t> pidx; bool wok=true; size_t k=0;
     for(bpSize bz=cb0[2];bz<cb1[2];bz++)for(bpSize by=cb0[1];by<cb1[1];by++)for(bpSize bx=cb0[0];bx<cb1[0];bx++,k++){
@@ -277,6 +278,7 @@ static Status storePack(const std::string& cd,int r,int c,int t,long ti,const bp
     if(wok&&N) wok=fwrite(pidx.data(),8,pidx.size(),pf)==pidx.size();
     if(wok) wok=fwrite(&N,8,1,pf)==1;
     int e=errno; wok=(fclose(pf)==0)&&wok;
+    if(wok){ e=piw::detail::LostWrites::in(ptmp); wok=e==0; }
     if(!wok){ removeFileQuiet(ptmp); return Status::fail("cannot write "+ptmp+": "+strerror(e?e:errno)); }
     Status s=writeFileAtomic(histName(cd,r,c,t,ti),o.hist.data(),o.hist.size()*sizeof(uint64_t));
     if(!s.ok()){ removeFileQuiet(ptmp); return s; }
@@ -507,6 +509,8 @@ static Status writePackThumbnail(hid_t out,const Manifest& m,const std::string& 
 // close the file; on any failure remove the half-written output
 static Status closeOutput(hid_t out,const std::string& outPath,Status s){
     if(H5Fclose(out)<0&&s.ok()) s=Status::fail("cannot close "+outPath+" (HDF5 error above)");
+    const int lost=piw::detail::LostWrites::in(outPath,piw::detail::kLostLastPause);
+    if(lost&&s.ok()) s=Status::fail("cannot write "+outPath+": "+strerror(lost)+" (reported after the write)");
     if(!s.ok()){ remove(outPath.c_str()); return Status::fail(s.message+"; removed "+outPath); }
     return Status();
 }

@@ -633,6 +633,7 @@ private:
     Status writeWithEngine(int aC, int aT, const uint64_t aBlockBase[3], const uint64_t aBlockLimit[3],
                            const void* aSrc, uint64_t aX0, uint64_t aY0, uint64_t aZ0, const int64_t aStride[3]);
     void writeMetadata();
+    Status lostWrite(int aPauseMs);
     Status verifyWritten();
     static void onProgress(bpConverterTypesC_Float aProgress, bpConverterTypesC_UInt64 aTotalBytesWritten, void* aUserData);
 
@@ -656,11 +657,13 @@ private:
     bool mKeepPartial;   // complete but not renamed (the output's name is taken, e.g. open elsewhere): kept
     double mFeedSeconds, mFinishSeconds, mVerifySeconds;
     Writeback mWriteback;
+    detail::LostWrites mLost;   // on the partial file, when ImarisWriter writes it
 };
 
 ImsWriter::~ImsWriter(){
     mFill.stop();
     mWriteback.stop();   // joined (and its descriptor closed) before the file is closed or removed
+    mLost.close();
     // Without a successful finish, destroying the writer stops it (third_party/imariswriter/README.md):
     // no histograms, metadata or thumbnail are written, and the incomplete file is removed below
     // (also a complete one that failed its check; one that could not be renamed is kept).
@@ -744,6 +747,7 @@ Status ImsWriter::open(DataType aDataType, const bpConverterTypesC_Size5D& aImag
     bpConverterTypesC_ProgressCallback aProgressCallback = mCallbacks.progress ? onProgress : NULL;
 
     piwNoFilterPlugins();   // before ImarisWriter registers its LZ4 filter
+    removeOutput(mPartialFile);   // a killed run's: a new file has none of its write errors (piwfile.h)
     mConverter = bpImageConverterC_Create(
                 vType, &mImageSize, &aSample,
                 &aDimensionSequence, &mBlockSize,
@@ -753,7 +757,8 @@ Status ImsWriter::open(DataType aDataType, const bpConverterTypesC_Size5D& aImag
                 );
     Status vStatus = checkErrors();
     if(!vStatus.ok()) return vStatus;
-    mWriteback.start(mPartialFile);   // the Imaris writer has created the file
+    mLost.open(mPartialFile);         // the Imaris writer has created the file
+    mWriteback.start(mPartialFile);
 
     unsigned long long vBlockSize =
             (unsigned long long)mBlockSize.mValueX *
@@ -983,6 +988,7 @@ Status ImsWriter::finish(){
         mBuffer = NULL;
     }
     mFinishSeconds = secondsSince(vStart);
+    if(vStatus.ok()) vStatus = lostWrite(detail::kLostPause);
     if(!vStatus.ok()) return vStatus;
     if(mVerify){
         say(mCallbacks, "Checking the written file\n");
@@ -991,6 +997,9 @@ Status ImsWriter::finish(){
         mVerifySeconds = secondsSince(vCheck);
         if(!vStatus.ok()) return vStatus;
     }
+    vStatus = lostWrite(detail::kLostLastPause);   // again: the later, the surer (piwfile.h)
+    if(!vStatus.ok()) return vStatus;
+    mLost.close();
     if(mByEngine){
         vStatus = mOwn.check();
         if(!vStatus.ok()) return vStatus;
@@ -1006,6 +1015,13 @@ Status ImsWriter::finish(){
     mKeepPartial = true;
     return Status(Code::WriteFailed, vStatus.message + " The complete file was kept as " + mPartialFile +
                   "; rename it to " + mOutputFile + " once that name is free.");
+}
+
+// After the writer's close: whether the file system refused data that it had taken before.
+Status ImsWriter::lostWrite(int aPauseMs){
+    const int vError = mByEngine ? detail::lostWrite(mOwn.descriptor(), aPauseMs) : mLost.find(aPauseMs);
+    if(!vError) return Status();
+    return Status(Code::WriteFailed, "Could not write to " + mPartialFile + ": " + strerror(vError) + " (reported after the write).");
 }
 
 // The closed file is complete (verifyIms) and holds what was written: the image size, sample type,

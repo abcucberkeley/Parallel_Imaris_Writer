@@ -1,5 +1,6 @@
 // .idx sidecars of the single-file cluster output (format in monoidx.h) and small file helpers.
 #include "monoidx.h"
+#include "piwfile.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -164,10 +165,12 @@ bool mono_write_atomic(const std::string& path,const void* data,size_t n,std::st
     std::string tmp=path+".tmp."+mono_process_tag();
     int fd=open(tmp.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0666);
     if(fd<0) return bad(err,"cannot create "+tmp+": "+strerror(errno));
+    piw::detail::dropOldErrors(fd);
     const char* p=(const char*)data; size_t put=0; bool ok=true;
     while(put<n){ ssize_t k=write(fd,p+put,n-put); if(k<0&&errno==EINTR) continue; if(k<=0){ ok=false; break; } put+=(size_t)k; }
     std::string why=ok?std::string():strerror(errno);
     if(ok&&fsync(fd)<0){ ok=false; why=strerror(errno); }
+    if(const int lost=ok?piw::detail::lostWrite(fd):0){ ok=false; why=strerror(lost); }
     if(close(fd)<0&&ok){ ok=false; why=strerror(errno); }
     if(ok&&rename(tmp.c_str(),path.c_str())<0){ ok=false; why=strerror(errno); }
     if(!ok){ unlink(tmp.c_str()); return bad(err,"cannot write "+path+": "+why); }

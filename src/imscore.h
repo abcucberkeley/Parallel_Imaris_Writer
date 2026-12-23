@@ -31,9 +31,9 @@
 #include <functional>
 #include <map>
 #include <sys/stat.h>
+#include "piwfile.h"
 #ifdef _WIN32
 #include <direct.h>
-#include "piwfile.h"
 #endif
 
 namespace imscore {
@@ -284,9 +284,10 @@ inline Status makeDirs(const std::string& path){
 }
 // write p.tmp, then rename it to p: readers see the old file or the whole new one
 inline Status writeFileAtomic(const std::string& p,const void* d,size_t n){
-    std::string t=p+".tmp"; FILE* f=fopen(t.c_str(),"wb");
+    std::string t=p+".tmp"; piw::detail::LostWrites::dropOld(t); FILE* f=fopen(t.c_str(),"wb");
     if(!f) return Status::fail("cannot create "+t+": "+strerror(errno));
     bool ok=(n==0||fwrite(d,1,n,f)==n); int e=errno; ok=(fclose(f)==0)&&ok;
+    if(ok){ e=piw::detail::LostWrites::in(t); ok=e==0; }
     if(!ok){ removeFileQuiet(t); return Status::fail("cannot write "+t+": "+strerror(e?e:errno)); }
     if(!renameReplace(t,p)){ e=errno; removeFileQuiet(t); return Status::fail("cannot rename "+t+" to "+p+": "+strerror(e)); }
     return Status();
@@ -537,7 +538,7 @@ inline bool writeU64(hid_t g,const char* n,const std::vector<uint64_t>& v){
     hid_t ds=H5Dcreate2(g,n,H5T_STD_U64LE,sp,H5P_DEFAULT,H5P_DEFAULT,H5P_DEFAULT); bool ok=ds>=0&&H5Dwrite(ds,H5T_NATIVE_UINT64,H5S_ALL,H5S_ALL,H5P_DEFAULT,v.data())>=0;
     if(ds>=0)H5Dclose(ds);
     H5Sclose(sp); return ok; }
-inline hid_t imsCreate(const std::string& path){ hid_t fapl=H5Pcreate(H5P_FILE_ACCESS); H5Pset_libver_bounds(fapl,H5F_LIBVER_V18,H5F_LIBVER_V18); hid_t f=H5Fcreate(path.c_str(),H5F_ACC_TRUNC,H5P_DEFAULT,fapl); H5Pclose(fapl); return f; }
+inline hid_t imsCreate(const std::string& path){ piw::detail::LostWrites::dropOld(path); hid_t fapl=H5Pcreate(H5P_FILE_ACCESS); H5Pset_libver_bounds(fapl,H5F_LIBVER_V18,H5F_LIBVER_V18); hid_t f=H5Fcreate(path.c_str(),H5F_ACC_TRUNC,H5P_DEFAULT,fapl); H5Pclose(fapl); return f; }
 inline hid_t imsDtype(bpSize elem){ return elem==2?H5Tcopy(H5T_STD_U16LE):(elem==1?H5Tcopy(H5T_STD_U8LE):H5Tcopy(H5T_IEEE_F32LE)); }
 // DataSetInfo/Channel Color as ImarisWriter writes it (bpConvColorToString)
 inline std::string imsColorString(const piw::Color& k){ return fstr(k.red,3)+" "+fstr(k.green,3)+" "+fstr(k.blue,3); }
