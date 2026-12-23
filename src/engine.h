@@ -1,4 +1,4 @@
-// The direct engine: writes a uint8 or uint16 .ims without ImarisWriter's pipeline. Internal to the converter
+// The direct engine: writes an .ims without ImarisWriter's pipeline. Internal to the converter
 // (ImsWriter in converter.cpp chooses it); Linux and macOS.
 //
 // ImarisWriter copies every voxel twice on the feeding thread and hands every compressed chunk to one HDF5 thread,
@@ -12,7 +12,11 @@
 //
 // The chunks' bytes, the histograms, the attributes, the levels and the thumbnail are those ImarisWriter writes, for
 // every block size and thread count. Only the chunks' places differ: ImarisWriter's change from run to run; the
-// engine's depend on the image and the regions (-C) alone, not on the threads.
+// engine's depend on the image and the regions (-C) alone, not on the threads. And for float32 and uint32:
+//   - the histograms of the levels above 0 depend on the order in which the chunks are counted. ImarisWriter's changes
+//     with its threads; the engine's is fixed (enginechains.h). Now and then the two files' bins differ there, and with
+//     them HistogramMin and HistogramMax. Level 0's, and with it the ColorRange, are ImarisWriter's for the same blocks;
+//   - a NaN averaged from several NaN (or infinities) can have another sign or payload.
 #ifndef PIW_ENGINE_H
 #define PIW_ENGINE_H
 
@@ -28,8 +32,11 @@ namespace piw {
 namespace detail {
 
 struct EngineImage {
-    DataType type = DataType::UInt16;                // UInt8 or UInt16
+    DataType type = DataType::UInt16;
     uint64_t size[3] = {0, 0, 0};                    // Imaris X, Y, Z
+    // The blocks in which ImarisWriter would get the voxels: the order in which it counts float32 and uint32, and so
+    // their level-0 histogram, follows from them (enginechains.h). Not used for uint8 and uint16.
+    uint64_t block[3] = {64, 64, 64};
     int channels = 1, timepoints = 1;
     float voxelSize[3] = {1, 1, 1};
     imsmeta::Metadata metadata;
@@ -59,7 +66,7 @@ public:
 // lock tells the next conversion to the same output that this one runs. Where the file system has no locks (or, as SMB
 // mounts of Linux, ones that refuse the holder's own writes), check finds out that another one took the name, unless
 // that happens between the check and the rename. (A shared lock: HDF5 takes one too when it reads a file.) ImarisWriter
-// knows nothing of all this: a float32 or uint32 conversion to the same output is not kept apart.
+// knows nothing of all this: a conversion that it writes is not kept apart from another to the same output.
 class OwnFile {
 public:
     OwnFile() : mFd(-1) {}
@@ -88,7 +95,8 @@ struct EngineProbe {
 };
 EngineProbe& engineProbe();
 
-// Whether the engine writes this image: uint8 and uint16, not on Windows, and not with PIW_ENGINE=iw (tests).
+// Whether the engine writes this image: not on Windows, not with PIW_ENGINE=iw (tests), and not the rare image with a
+// level whose chunks have an odd size along an axis that is halved (ImarisWriter then writes it).
 bool engineTakes(const EngineImage& image);
 
 // file: created, and open longer than the engine. name: its name. threads: the thread count of the call (OMP_NUM_THREADS). callbacks:

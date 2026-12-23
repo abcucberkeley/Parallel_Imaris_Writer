@@ -631,7 +631,7 @@ bool validDataType(DataType aType){
     return aType == DataType::UInt8 || aType == DataType::UInt16 || aType == DataType::Float32 || aType == DataType::UInt32;
 }
 
-// One output file, through the direct engine (engine.h: uint8 and uint16, not on Windows) or else the
+// One output file, through the direct engine (engine.h: not on Windows) or else the
 // ImarisWriter C interface. open, writeRegion and finish make the file, under partialName(aOutputFile) until
 // finish has checked it (aVerify) and renamed it; without a successful finish the destructor stops the writer
 // and removes the partial file.
@@ -739,6 +739,9 @@ Status ImsWriter::open(DataType aDataType, const bpConverterTypesC_Size5D& aImag
     vImage.size[0] = aImageSize.mValueX;
     vImage.size[1] = aImageSize.mValueY;
     vImage.size[2] = aImageSize.mValueZ;
+    vImage.block[0] = aBlockSize.mValueX;
+    vImage.block[1] = aBlockSize.mValueY;
+    vImage.block[2] = aBlockSize.mValueZ;
     vImage.channels = (int)aImageSize.mValueC;
     vImage.timepoints = (int)aImageSize.mValueT;
     for(int i = 0; i < 3; ++i) vImage.voxelSize[i] = aVoxelSize[i];
@@ -1223,7 +1226,9 @@ Status convertValidated(const ConvertOptions& aOptions, const Callbacks& aCallba
             say(aCallbacks, "Current File: %s\n", fileName);
             // Iterate the Imaris block grid in read-block-sized groups and read only
             // that sub-region of the timepoint at a time (bounded RAM). Walking the
-            // SAME grid as a whole read keeps the output byte-for-byte identical.
+            // SAME grid as a whole read keeps the voxels identical, and for uint8 and uint16
+            // the rest too (float32's and uint32's histograms, and with them the display
+            // range and the thumbnail, can move with the regions).
             for (uint64_t vZbase = 0; vZbase < vNBlocksZ; vZbase += cbZ) {
               uint64_t vZlimit = (vZbase+cbZ < vNBlocksZ) ? vZbase+cbZ : vNBlocksZ;
               uint64_t z0 = vZbase*aBlockSize.mValueZ;

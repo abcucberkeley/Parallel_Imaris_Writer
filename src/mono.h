@@ -153,13 +153,14 @@ struct MonoFinishResult {
 // raw region. Tiles are already laid out for nT timepoints.
 //
 // float32 parts: the data equals a single-node conversion's (the chunk bytes are copied, re-chunked levels are
-// encoded as ImarisWriter encodes them). The histograms cannot be exact: ImarisWriter's float32 histogram
+// encoded as ImarisWriter encodes them). The histograms cannot be exact: a float32 histogram
 // (bpHistogramBuilderAdaptive) is 1000 bins whose range grows with the values added, so its bins depend on the order
-// the values come in (for levels >= 1 even ImarisWriter's own runs differ by a bin now and then: the order of its
-// resample threads). Each part's stored histograms are copied as they are: every level of every (t, c) holds what
-// the part's own conversion wrote. ColorRange: with one timepoint it is the part's own (the text a single-node
-// conversion of that volume writes); with more, ImarisWriter's multi-timepoint rule (channelColorHistMulti +
-// adjustFloatColorRange) on the parts' level-0 histograms, whose ranges are known only as the texts HistogramMin/Max.
+// the values come in. (The direct engine's order is fixed for the same image and regions; where ImarisWriter writes
+// the part, the order of its resample threads moves a bin of the levels >= 1 now and then.) Each part's stored
+// histograms are copied as they are: every level of every (t, c) holds what the part's own conversion wrote.
+// ColorRange: with one timepoint it is the part's own (the text a single-node conversion of that volume writes); with
+// more, ImarisWriter's multi-timepoint rule (channelColorHistMulti +
+// adaptiveColorRange) on the parts' level-0 histograms, whose ranges are known only as the texts HistogramMin/Max.
 // A ColorRange of less than 10 is computed from these texts in a single-node conversion too, so it is the same. For a
 // larger one the texts' error, d <= 0.0005 + half a float ulp of the larger |min| or |max|, can move a count into the
 // next of the 65536 layout bins, and so (rarely) the mode or 99.8th-percentile bin by one of 1024 bins: then the

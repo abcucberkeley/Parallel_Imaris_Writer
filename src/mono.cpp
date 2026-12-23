@@ -476,12 +476,12 @@ Status rechunkLevel(int fd,hid_t g,const MonoIdxLevel& from,const MonoIdxLevel& 
     if(!d.close()&&s.ok()) s=Status(Code::WriteFailed,"cannot close a re-chunked dataset");
     return s;
 }
-// ---------------- float32 parts: the histograms ImarisWriter stored, copied ----------------
-// ImarisWriter's float32 histograms are adaptive (bpHistogramBuilderAdaptive: 1000 bins whose range grows with the
-// values added, so the result depends on the order the values come in), not exact counts that could be summed or
-// rebuilt. A float32 part's sidecar mono/P_C<c>_T<t>.fhist therefore carries what the part's conversion stored: every
-// level's Histogram / Histogram1024 with their HistogramMin/Max texts (written into the file unchanged) and the
-// part's ColorRange (written unchanged when the file has one timepoint).
+// ---------------- float32 parts: the histograms their conversion stored, copied ----------------
+// float32's histograms are adaptive (ImarisWriter's bpHistogramBuilderAdaptive, which the direct engine uses too: 1000
+// bins whose range grows with the values added, so the result depends on the order the values come in), not exact
+// counts that could be summed or rebuilt. A float32 part's sidecar mono/P_C<c>_T<t>.fhist therefore carries what the
+// part's conversion stored: every level's Histogram / Histogram1024 with their HistogramMin/Max texts (written into the
+// file unchanged) and the part's ColorRange (written unchanged when the file has one timepoint).
 std::string floatHistText(const std::vector<PartLevel>& lv,const std::string& colorRange){
     nlohmann::ordered_json j=imscore::jsonObject(); const imscore::JsonGuard<nlohmann::ordered_json> guard(j); j["colorRange"]=colorRange; nlohmann::ordered_json a=nlohmann::ordered_json::array(); const imscore::JsonGuard<nlohmann::ordered_json> guardA(a);
     for(const PartLevel& L:lv){ const PartHist& h=L.hist; nlohmann::ordered_json e=imscore::jsonObject(); const imscore::JsonGuard<nlohmann::ordered_json> guardE(e);
@@ -515,13 +515,6 @@ bool writeCopiedHist(hid_t g,const PartHist& h){
     bool ok=imscore::setStrAttr(g,"HistogramMin",h.min); ok&=imscore::setStrAttr(g,"HistogramMax",h.max); ok&=imscore::writeU64(g,"Histogram",h.bins);
     if(h.has1024){ ok&=imscore::setStrAttr(g,"HistogramMin1024",h.min1024); ok&=imscore::setStrAttr(g,"HistogramMax1024",h.max1024); ok&=imscore::writeU64(g,"Histogram1024",h.bins1024); }
     return ok;
-}
-// float32 data: hs[t] is timepoint t's histogram with the limits its file has. As bpImageConverterImpl's AdjustColorRange:
-// a small range keeps the fraction of its upper limit.
-void adjustFloatColorRange(const std::vector<imscore::ColorHist>& hs,float& rMin,float& rMax){
-    imscore::uncutColorRange(imscore::channelColorHistMulti(hs),rMin,rMax);
-    if(bpIsSmallColorRange(rMin,rMax)) imscore::uncutColorRange(imscore::channelColorHistMulti(hs,true),rMin,rMax);
-    else rMax=imscore::truncateColorLimit(rMax);
 }
 // The full histogram of a copied level (GetHistogram: Histogram1024 when written, else the 256-bin one), as the
 // ColorRange's input: its range from the texts (see finishParts).
@@ -806,7 +799,7 @@ Status writeThumbnail(hid_t f,const std::vector<MonoIdxLevel>& geo,const imscore
     for(const MonoIdxLevel& g:geo){ imscore::Vec3 v={{g.size[0],g.size[1],g.size[2]}}; sizes.push_back(v); }
     float ext[3]; imscore::imsExtentMax(im.X,im.Y,im.Z,im.vox,ext);
     const unsigned dt=geo[0].dtype;
-    const imsthumb::Sample type=dt==MONO_U8?imsthumb::Sample::UInt8:dt==MONO_F32?imsthumb::Sample::Float32:imsthumb::Sample::UInt16;
+    const imsthumb::Sample type=dt==MONO_U8?imsthumb::Sample::UInt8:dt==MONO_F32?imsthumb::Sample::Float32:dt==MONO_U32?imsthumb::Sample::UInt32:imsthumb::Sample::UInt16;
     imscore::Status s=imsthumb::writeThumbnailOfBytes(f,sizes,vol,type,display,ext);
     return s.ok()?Status():Status(Code::WriteFailed,s.message);
 }
@@ -835,7 +828,23 @@ Status checkBlobEnds(const std::string& partial,const std::vector<BlobEnds>& v,i
     return Status();
 }
 
+int limitDecimals(float lo,float hi,bool isFloat){ return isFloat?bpLimitDecimals(lo,hi):3; }
+
 }  // namespace
+
+bool detail::writeAdaptiveHist(hid_t g,const imscore::ColorHist& h,bool isFloat){ return imscore::writeHistogram(g,h,limitDecimals(h.hmin,h.hmax,isFloat)); }
+imscore::ColorHist detail::withWrittenLimits(const imscore::ColorHist& h,bool isFloat){
+    imscore::ColorHist w=h; const int p=limitDecimals(h.hmin,h.hmax,isFloat);
+    w.hmin=numbertext::toFloat(imscore::fstr(h.hmin,p).c_str()); w.hmax=numbertext::toFloat(imscore::fstr(h.hmax,p).c_str()); return w;
+}
+void detail::adaptiveColorRange(const std::vector<imscore::ColorHist>& hs,const std::vector<imscore::ColorHist>& hsSmall,bool isFloat,
+                                imscore::ChannelDisplay& d,std::string& text){
+    imscore::uncutColorRange(imscore::channelColorHistMulti(hs),d.rangeMin,d.rangeMax);
+    if(isFloat&&bpIsSmallColorRange(d.rangeMin,d.rangeMax)) imscore::uncutColorRange(imscore::channelColorHistMulti(hsSmall,true),d.rangeMin,d.rangeMax);
+    else d.rangeMax=imscore::truncateColorLimit(d.rangeMax);
+    const int p=limitDecimals(d.rangeMin,d.rangeMax,isFloat);
+    text=imscore::fstr(d.rangeMin,p)+" "+imscore::fstr(d.rangeMax,p);
+}
 
 // Step 3: the HDF5 structure over the placed chunks (monobuild.h; also the direct engine's last step).
 Status detail::buildFile(const FileSpec& s,MonoVfd& vfd,const std::vector<std::vector<uint8_t> >& thumbVol,MonoFinishResult& res,Library library){
@@ -1250,7 +1259,7 @@ Status finishParts(const MonoFinishOptions& o,const MonoManifest& m,const std::s
     fs.hist=[&](int r,int t,int c,std::vector<uint64_t>& bins){ return readHist(histPath(wd,r,t,c),geo[(size_t)r],bins); };
     // float32: every part's stored histograms are written as they are, and the ColorRange comes from them: with one
     // timepoint it is the part's own (the same text a single-node conversion writes); with more, ImarisWriter's
-    // multi-timepoint channel histogram (channelColorHistMulti) of the parts' level-0 histograms, by adjustFloatColorRange.
+    // multi-timepoint channel histogram (channelColorHistMulti) of the parts' level-0 histograms, by adaptiveColorRange.
     // The histograms' ranges are known only as the texts in the parts. A small ColorRange is computed from these texts
     // in a single-node conversion too; another can differ from its: see monoFinish in mono.h for the bound.
     std::vector<std::vector<PartHist> > fh; std::vector<std::string> fcr;
@@ -1261,8 +1270,7 @@ Status finishParts(const MonoFinishOptions& o,const MonoManifest& m,const std::s
         fs.colorRange=[&](int c,const std::vector<int>& tps,imscore::ChannelDisplay& d,std::string& text)->imscore::Status{
             if(tps.size()==1){ text=fcr[(size_t)(tps[0]*nC+c)]; float range[2]={d.rangeMin,d.rangeMax}; numbertext::toFloats(text.c_str(),' ',range,2); d.rangeMin=range[0]; d.rangeMax=range[1]; return imscore::Status(); }
             std::vector<imscore::ColorHist> perTp; for(int t:tps) perTp.push_back(fullHist(fh[(size_t)(t*nC+c)][0]));
-            adjustFloatColorRange(perTp,d.rangeMin,d.rangeMax); const int p=bpLimitDecimals(d.rangeMin,d.rangeMax);
-            text=imscore::fstr(d.rangeMin,p)+" "+imscore::fstr(d.rangeMax,p); return imscore::Status(); };
+            detail::adaptiveColorRange(perTp,perTp,true,d,text); return imscore::Status(); };
     }
     FdGuard rfd(res.rechunkedLevels.empty()?-1:open(partial.c_str(),O_RDONLY));
     if(!res.rechunkedLevels.empty()&&rfd.fd<0) return Status(Code::ReadFailed,"cannot open "+partial+": "+strerror(errno));

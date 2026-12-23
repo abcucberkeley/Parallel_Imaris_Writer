@@ -10,14 +10,14 @@
 ## What this is
 
 Converts TIFF and Zarr image stacks, and NumPy arrays, into one multi-resolution Imaris 5 (`.ims`) file, with
-OpenMP threads, on one machine or split into independent tasks that many machines run.
+OpenMP threads, on one machine or split into independent tasks for many machines.
 
 - Ships: the program `parallelimariswriter` (release folders with `libcppTiff` and `libcppZarr`); the PyPI
   package `parallel-imaris-writer` (import `parallel_imaris_writer`, the same program as its console script);
   the C++ library `libparallelImarisWriter` (`src/parallelimariswriter.h`), built from source only.
 - Runs on: Linux x86-64 (glibc 2.28 or newer), macOS 13 or newer on Apple silicon, Windows 10 or newer x86-64;
   Python 3.9 to 3.15 (3.14 and 3.15 free-threaded on Linux and macOS). Needs: nothing else (Imaris only to view files).
-- Status: maintained. License: Apache-2.0; third-party licenses in `THIRD_PARTY_NOTICES.md` and `licenses/`.
+- Status: maintained. License: Apache-2.0; third-party: `THIRD_PARTY_NOTICES.md` and `licenses/`.
 - Docs: `README.md`. Builds on `cpp-tiff` and `cpp-zarr` (readers), ImarisWriter and HDF5; used by `petakit5d`.
 
 ## Use it
@@ -115,13 +115,13 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
 - One conversion runs at a time in a process (other calls wait; never fork meanwhile); Python releases the GIL. Convert
   several files at once in separate processes, each with its share of the CPUs.
 - Without `-C` (`process_block_size`) a whole time point is held in memory, plus what waits to be
-  written: about 0.6 GB (uint8, uint16; Linux, macOS), else at least 2 GB. `task` stages each part in `/dev/shm`
+  written: about 0.6 GB (Linux, macOS), else at least 2 GB. `task` stages each part in `/dev/shm`
   when it fits in the job's memory. `finish --verify` and `monofinish --verify` read the whole output file.
 
 ### Limits and pitfalls
 
 - The command line writes `<name>.ims.partial`, then renames it; Python writes `<stem>_<8 hex>.ims` first. Do
-  not run two to one output at once: only uint8 and uint16 runs refuse it, where file locks work.
+  not run two to one output at once: the second is refused only where file locks work, and not on Windows.
 - A TIFF's Z is its pages, or an ImageJ stack's `images=` count when it is one uncompressed, untiled page, then
   its slices (through 1.3.1: only the first).
 - float32: NaN, infinities and no-data values such as -3.4e38 stay in the voxels; display limits (`HistogramMin`,
@@ -147,7 +147,7 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
 ```text
 src/                       the converter, the command line (cli.cpp), the cluster steps, the API headers
 python/                    the Python package, its bindings, setup.py, tests/ and tools/
-src/engine.cpp             writes uint8 and uint16 files (Linux, macOS); ImarisWriter all others
+src/engine.cpp             writes the files on Linux and macOS; ImarisWriter those on Windows
 tests/                     the C++ tests: each makes its data; most run the release folder's program
 third_party/imariswriter/  changed ImarisWriter files (see its README)
 licenses/                  third-party license files (copies in python/)
@@ -179,7 +179,7 @@ ctest --test-dir build --output-on-failure  # the suite: about 2 min on 8 cores
 ctest --test-dir build -R runtimeIsolation -V --no-tests=error  # what each binary binds to the readers
 ```
 
-- A pass: every test passes; on Windows 6 report "skipped" by design. Before a commit: the suite.
+- A pass: all pass; on Windows 7 report "skipped" by design. Before a commit: the suite.
 - Python (Linux, after the build; macOS and Windows flags: the "Python tests" step of `tests.yml`),
   about 40 s; cases print `skip` unless cpp-zarr, cpp-tiff, scipy, h5py and hdf5plugin are installed:
 
@@ -213,9 +213,9 @@ PYTHONPATH=python python python/tests/test_python.py
 
 ### Conventions
 
-- With the same inputs and options the program, the library, Python and the cluster steps write the same file, but
-  for the chunks' places in it, and so do `src/engine.cpp` and ImarisWriter
-  (compare with `build/imscompare`); a file named `<name>.ims` is always complete.
+- With the same inputs and options the program, library, Python and cluster steps write the same file, but
+  for the chunks' places, and so do `src/engine.cpp` and ImarisWriter (uint32, float32: but for the
+  reduced levels' histograms; compare with `build/imscompare`); a file named `<name>.ims` is always complete.
 - `LICENSE`, `THIRD_PARTY_NOTICES.md` and `licenses/` have copies in `python/` that must match (CI checks it):
   never change one side only.
 - A dependency bump (`GIT_TAG` or URL in `CMakeLists.txt`) also changes both notices and both `licenses/`

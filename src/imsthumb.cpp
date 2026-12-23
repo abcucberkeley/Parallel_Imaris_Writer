@@ -160,6 +160,7 @@ imscore::Status writeThumbnailOfBytes(hid_t file, const std::vector<imscore::Vec
                                       const std::vector<imscore::ChannelDisplay>& display, const float extentMax[3]){
     if(type == Sample::UInt8) return buildAndWrite(file, levelSizes, asVolumes(volumes), display, extentMax);
     if(type == Sample::UInt16) return buildAndWrite(file, levelSizes, volumesInBytes<uint16_t>(volumes), display, extentMax);
+    if(type == Sample::UInt32) return buildAndWrite(file, levelSizes, volumesInBytes<uint32_t>(volumes), display, extentMax);
     return buildAndWrite(file, levelSizes, volumesInBytes<float>(volumes), display, extentMax);
 }
 

@@ -685,6 +685,14 @@ inline ColorHist trimmedHist(const std::vector<uint64_t>& bins,bool u8){
     uint32_t vMax=65535; while(256u<vMax&&bins[vMax]==0)--vMax;
     h.bins.assign(bins.begin(),bins.begin()+vMax+1); h.hmax=(float)vMax; return h;
 }
+// A histogram of up to 1024 bins as bpWriterHDF5::WriteHistogram writes it, its limits with that many decimals.
+inline bool writeHistogram(hid_t g,const ColorHist& h,int decimals){
+    const std::string mn=fstr(h.hmin,decimals),mx=fstr(h.hmax,decimals); const size_t n=h.bins.size();
+    std::vector<uint64_t> h256(256,0); for(size_t i=0;i<n;i++) h256[i*256/n]+=h.bins[i];
+    bool ok=setStrAttr(g,"HistogramMin",mn); ok&=setStrAttr(g,"HistogramMax",mx); ok&=writeU64(g,"Histogram",h256);
+    if(n!=256){ ok&=setStrAttr(g,"HistogramMin1024",mn); ok&=setStrAttr(g,"HistogramMax1024",mx); ok&=writeU64(g,"Histogram1024",h.bins); }
+    return ok;
+}
 // As TruncateColorLimit of third_party/imariswriter's bpImageConverterImpl.cxx.
 inline float truncateColorLimit(float v){
     return v>=-2147483648.0f&&v<2147483648.0f ? (float)static_cast<int32_t>(v) : std::trunc(v);

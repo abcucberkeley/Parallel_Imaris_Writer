@@ -153,8 +153,8 @@ PIW_API Status findInputFiles(const std::vector<std::string>& folders, const std
 // removed first). So a file under the name outputFile is always a complete one: after any failure
 // the partial file is removed and an existing outputFile is left as it was, and a process that is
 // killed leaves only the .partial file, which the next call replaces. Two programs must not write
-// one output at once: a call whose .partial file another one is writing fails (WriteFailed) for
-// uint8 and uint16 on Linux and macOS where file locks work, but not otherwise. A folder
+// one output at once: a call whose .partial file another one is writing fails (WriteFailed) on
+// Linux and macOS where file locks work, but not otherwise. A folder
 // named outputFile is refused (WriteFailed) before anything is read. One conversion runs at a time
 // in a process (calls from other threads wait).
 PIW_API Status convert(const ConvertOptions& options, const Callbacks& callbacks = Callbacks()) noexcept;
@@ -162,8 +162,9 @@ PIW_API Status convert(const ConvertOptions& options, const Callbacks& callbacks
 // Writes options.outputFile from volumes in memory: volumes[channel*timepoints + timepoint] (the
 // converter's file order), all of options.size. The file equals a conversion of files holding the
 // same data with the same voxel size and metadata (the block size does not change the
-// file, except that for uint32 and float32 the bins of the histograms can move, and with them the
-// display range (ColorRange) and the thumbnail; the voxels stay the same). Fails with
+// file, except that for uint32 and float32 the bins of level 0's histograms can move, and with them
+// the display range (ColorRange) and the thumbnail; the voxels stay the same. On Windows, or with
+// PIW_ENGINE=iw, the reduced levels' histograms of these types can differ from run to run). Fails with
 // InvalidArgument before creating the output when an option or volume is unusable. The file is
 // written under a temporary name, checked and renamed as convert does. The volumes are only read.
 PIW_API Status writeVolumes(const WriteOptions& options, const std::vector<Volume>& volumes,

@@ -76,8 +76,8 @@ namespace piw {
 // Tiled ("tiles"): stage "level<r>" (after "level<r-1>"), task i = tiles i*tilesPerTask .. of that level (setup's
 // tile workers, parallel.h); store "mono" writes straight into the single file (Linux and macOS), "packs" one file
 // per tile that clusterFinish merges (every platform). Zarr input; uint8 or uint16 (packs: uint16). float32 tiles are
-// refused: ImarisWriter's float32 histograms depend on the order of the values (a single float32 volume: a series
-// plan of it).
+// refused: float32 histograms depend on the order of the values, whichever writer counts them (a single float32
+// volume: a series plan of it).
 
 struct ClusterPlanOptions {
     std::string workdir;                     // created if needed; must not hold another plan

@@ -6,9 +6,10 @@ fetches at a pinned commit (`b128e6e7d1a147261e9d5caf24ebc6b5c9c63779`, see `CMa
 They are Apache-2.0 like the rest of ImarisWriter, keep the original copyright and license header,
 and say at the top that they were modified; `NOTICE` says the same for the directory.
 
-The converter writes float32 and uint32 images, and every image on Windows, with it. uint8 and uint16
-images on Linux and macOS are written by `src/engine.cpp`, which must give the same chunks, histograms,
-metadata and thumbnail: the `engine` test compares the two (`PIW_ENGINE=iw` sends every image here). It
+The converter writes the images on Windows with it. On Linux and macOS `src/engine.cpp` writes them, which
+must give the same chunks, histograms, metadata and thumbnail: the test `engine` compares
+the two (`PIW_ENGINE=iw` sends every image here; float32 and uint32: see `src/enginechains.h` for the
+histograms, which copy the order in which `bpImsImage3D` counts, and for what may differ). It
 takes the pyramid and the chunk sizes from `src/imscore.h`, and the thumbnail from ImarisWriter's builder,
 so moving the pin or changing how the voxels are averaged, counted or compressed concerns both.
 
@@ -257,7 +258,7 @@ lost its histogram limits too. The voxels were right. uint8, uint16 and uint32 i
 - `writer/bpWriterHDF5.cxx`
   - `HistogramMin`, `HistogramMax` and `ColorRange` of float32 images get as many decimals as their range
     needs for 4 significant digits (`bpLimitDecimals`), and never fewer than three; no exponents.
-- `src/imscore.h` (`layoutBin`, `channelColorHistMulti`) and `src/mono.cpp` (`adjustFloatColorRange`)
+- `src/imscore.h` (`layoutBin`, `channelColorHistMulti`) and `src/mono.cpp` (`adaptiveColorRange`)
   hold the same rules for the cluster steps.
 
 ### Time points with limits far apart
@@ -294,8 +295,8 @@ up to 1.4.0, by `read_ims`.
     an average of 4294967168 or more rounds to 2^32, which uint32 cannot hold, and the cast is undefined:
     x86-64 gave 0, arm64 4294967295, so a label image with 4294967295 for "no label" showed 0 there in
     every reduced level. `AverageToVoxel` gives 4294967295 on every processor; every other value is as it
-    was. The direct engine (uint8, uint16) and the cluster steps, whose own averages (`boxDown` in
-    `src/imscore.h`, `downChunk` in `src/parallel.cpp`) take uint8 and uint16 only, need no such rule.
+    was. The direct engine has the same rule (`src/enginekernels.h`). The cluster steps, whose own averages
+    (`boxDown` in `src/imscore.h`, `downChunk` in `src/parallel.cpp`) take uint8 and uint16 only, need none.
 
 ### The file format does not depend on the HDF5 library's defaults
 

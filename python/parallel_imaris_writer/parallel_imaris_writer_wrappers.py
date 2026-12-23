@@ -391,9 +391,10 @@ def write_ims(file_name, data, voxel_size=None, block_size=None, order='C', num_
     mapping with the keys 'x', 'y' and 'z'. voxel_size defaults to 0.108 for all three.
     block_size is the size of the pieces handed to the Imaris writer; by default 64 each, and for
     uint8 and uint16 on Windows equal pieces of at most 256 along each axis. It does not
-    change the file, except that for uint32 and float32 the bins of the histograms (HistogramMin,
-    HistogramMax) can move, and with them the display range (ColorRange) and the thumbnail; the
-    voxels stay the same.
+    change the file, except that for uint32 and float32 the bins of level 0's histograms
+    (HistogramMin, HistogramMax) can move, and with them the display range (ColorRange) and the
+    thumbnail; the voxels stay the same. (On Windows the reduced levels' histograms of these types
+    can differ from run to run.)
     num_threads: the threads this call uses (by default OMP_NUM_THREADS, or every CPU); it
     changes no other thread's setting. The GIL is released while writing.
     progress: progress(fraction, bytes_written), called on the calling thread at most about ten

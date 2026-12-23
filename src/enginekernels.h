@@ -215,6 +215,18 @@ private:
 };
 template<class T> const size_t ValueCounts<T>::kValues;
 
+// In its place for float32 and uint32, whose histograms are made otherwise (enginechains.h): nothing to do.
+template<class T>
+struct NoCounts {
+    static const size_t kValues = 0;
+    bool full(uint64_t) const { return false; }
+    void add(const T*, size_t){}
+    void addZeros(uint64_t){}
+    void moveTo(uint64_t*, size_t, size_t){}
+    void restart(){}
+};
+template<class T> const size_t NoCounts<T>::kValues;
+
 // ---------------- the codec's first step ----------------
 // The bytes of n uint16 samples grouped by position: every low byte, then every high byte (imscore.h's shuffle2).
 inline void shuffleBytesScalar(const uint16_t* in, size_t n, uint8_t* out){

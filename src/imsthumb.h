@@ -49,7 +49,7 @@ imscore::Status writeThumbnail(hid_t file, const std::vector<imscore::Vec3>& lev
 imscore::Status writeThumbnail(hid_t file, const std::vector<imscore::Vec3>& levelSizes, const std::vector<std::vector<float> >& volumes,
                                const std::vector<imscore::ChannelDisplay>& display, const float extentMax[3]);
 // The same for volumes held as bytes.
-enum class Sample { UInt8, UInt16, Float32 };
+enum class Sample { UInt8, UInt16, UInt32, Float32 };
 imscore::Status writeThumbnailOfBytes(hid_t file, const std::vector<imscore::Vec3>& levelSizes, const std::vector<std::vector<uint8_t> >& volumes, Sample type,
                                       const std::vector<imscore::ChannelDisplay>& display, const float extentMax[3]);
 

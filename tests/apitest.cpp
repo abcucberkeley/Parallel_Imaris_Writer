@@ -458,10 +458,10 @@ static piw::ImsInfo infoOf(const fs::path& f, bool checksums = true){
 }
 
 // ImarisWriter's histograms of 32-bit samples (uint32, float32) are adaptive: their bin range grows
-// as the values arrive. At resolution levels 1 and up the values arrive in the order the resampling
-// threads finish, so the same data can give bins shifted by one (other HistogramMin/Max; 12 and 7 of
-// 200 writes of one 130x70x67 volume). Only their presence is compared below (that each level has
-// its HistogramMin/Max); level 0, and every level of uint8 and uint16 (exact bins), are compared.
+// as the values arrive. At resolution levels 1 and up ImarisWriter's values arrive in the order its
+// resampling threads finish, so the same data can give bins shifted by one (other HistogramMin/Max; 12
+// and 7 of 200 writes of one 130x70x67 volume); the direct engine's order is fixed but for -C. Only their
+// presence is compared below (that each level has its HistogramMin/Max); level 0, and every level of uint8 and uint16 (exact bins), are compared.
 static bool isLowerLevelHistogramAttribute(const std::string& key){
     const std::string prefix = "/DataSet/ResolutionLevel ";
     if(key.compare(0, prefix.size(), prefix) != 0 || key.compare(prefix.size(), 2, "0/") == 0) return false;

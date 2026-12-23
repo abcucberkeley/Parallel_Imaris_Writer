@@ -23,11 +23,21 @@ struct FileSpec {
     std::function<void(int k,size_t r,size_t& n,MonoChunkAt& at)> chunks;            // dataset (k, r): its chunks, (z, y, x) order
     std::function<Status(int r,int t,int c,std::vector<uint64_t>& bins)> hist;        // level r of (t, c): exact 65536 bins
     std::function<Status(int r,int t,int c,hid_t g)> writeHist;                       // set: writes level r of (t, c)'s histograms
-                                                                                      // itself (float32), and hist is not used
-    imscore::ColorRangeFn colorRange;                                                 // set: the ColorRange (float32)
+                                                                                      // itself (float32, uint32); hist is not used
+    imscore::ColorRangeFn colorRange;                                                 // set: the ColorRange (float32, uint32)
     std::function<Status(int k,size_t r,hid_t g,MonoVfd& vfd)> data;                  // writes <g>/Data (library mutex held)
     uint64_t armedWant=0;            // chunks indexed through the placement driver
 };
+
+// The adaptive histograms of float32 (isFloat) and uint32 data as ImarisWriter writes them: the limits of float32 ones
+// have as many decimals as their range needs.
+bool writeAdaptiveHist(hid_t g,const imscore::ColorHist& h,bool isFloat);
+imscore::ColorHist withWrittenLimits(const imscore::ColorHist& h,bool isFloat);   // the limits as those texts have them
+// A channel's ColorRange, d's and as text, from its timepoints' level-0 histograms, as bpImageConverterImpl's
+// AdjustColorRange. A small float32 range keeps the fraction of its upper limit and is computed from hsSmall: the same
+// histograms, those of several timepoints with their limits as written.
+void adaptiveColorRange(const std::vector<imscore::ColorHist>& hs,const std::vector<imscore::ColorHist>& hsSmall,bool isFloat,
+                        imscore::ChannelDisplay& d,std::string& text);
 
 // HDF5 is called under the library mutex: these take it, or the caller has it (a conversion holds it throughout).
 enum class Library { Take, Held };

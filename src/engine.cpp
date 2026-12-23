@@ -4,10 +4,11 @@
 // file. finish() builds the HDF5 structure over them.
 //
 // The order in the file. Within a region (all of a time point, or one -C block) the level-0 chunks are taken in row
-// order: z, then y, then x, the order in which HDF5 reads the chunks of a selection. Every chunk has the number it
-// would get if one thread did all the work: a level-0 chunk, then the parents it completes. Chunks enter the file by
-// number, whichever thread was first; each level is cut into segments of its own; and so the file does not depend on
-// the number of threads or their timing. About one XY layer of the region's parent chunks is open at a time.
+// order: z, then y, then x, the order in which HDF5 reads the chunks of a selection; those of float32 and uint32
+// parent by parent (depthFirst). Every chunk has the number it would get if one thread did all the work: a level-0
+// chunk, then the parents it completes. Chunks enter the file by number, whichever thread was first; each level is cut
+// into segments of its own; and so the file does not depend on the number of threads or their timing. About one XY layer
+// of the region's parent chunks is open at a time, of float32 and uint32 a few chunks a level.
 //
 // A chunk that is ready too early waits, compressed; no thread starts a level-0 chunk while more than mMaxWaiting
 // wait. This cannot stop the work: the lowest number still missing always belongs to a chunk that a running thread
@@ -392,11 +393,12 @@ private:
 
 // ---------------- the layout ----------------
 
+size_t sampleBytes(DataType type){ return type == DataType::UInt8 ? 1 : type == DataType::UInt16 ? 2 : 4; }
+
 // ImarisWriter's pyramid and chunks for the image (imscore.h).
 std::vector<Level> layout(const EngineImage& image){
     const imscore::bpSize tile[3] = {1, 1, 1};   // the cluster steps' tiles: not used here
-    const size_t elem = image.type == DataType::UInt8 ? 1 : 2;
-    const std::vector<imscore::Lev> found = imscore::makeLevels(image.size[0], image.size[1], image.size[2], elem, tile,
+    const std::vector<imscore::Lev> found = imscore::makeLevels(image.size[0], image.size[1], image.size[2], sampleBytes(image.type), tile,
                                                                 (imscore::bpSize)1 << 20, (imscore::bpSize)image.timepoints);
     std::vector<Level> levels(found.size());
     uint64_t first = 0;
@@ -428,6 +430,12 @@ uint64_t structureBytes(const EngineImage& image){
 
 // ---------------- the engine ----------------
 
+// The file's sample types.
+inline unsigned storedType(const uint8_t*){ return MONO_U8; }
+inline unsigned storedType(const uint16_t*){ return MONO_U16; }
+inline unsigned storedType(const uint32_t*){ return MONO_U32; }
+inline unsigned storedType(const float*){ return MONO_F32; }
+
 template<class T>
 class DirectEngine : public Engine {
 public:
@@ -440,14 +448,21 @@ public:
     bool buffered() const override { return !mWriter.direct(); }
 
 private:
+    // The histograms: of uint8 and uint16 every thread counts every value, and the counts are added up at the end; those
+    // of float32 and uint32 depend on the order of the chunks, which mChains keeps.
+    static const bool kChained = sizeof(T) == 4;
+    typedef typename std::conditional<kChained, NoCounts<T>, ValueCounts<T> >::type Counter;
+    typedef typename std::conditional<kChained, HistogramChains<T>, NoChains<T> >::type Chains;
+
     // What a finished volume leaves for finish(): where its chunks are, and each level's counts from the first value
-    // that occurs to the last.
+    // that occurs to the last, or its histogram.
     struct Counts { size_t first = 0; std::vector<uint64_t> bins; };
     struct Written {
         bool complete = false;
         std::vector<uint64_t> offset;   // per chunk, level after level (Level::first)
         std::vector<uint32_t> size;
         std::vector<Counts> counts;     // per level
+        std::vector<imscore::ColorHist> hists;   // per level, of float32 and uint32 in place of counts
     };
     // The volume being written. A chunk that more than one thread or region fills has a shared buffer from the first
     // voxels to the last; left counts what is still to come: voxels for level 0, chunks of the level below for the others.
@@ -476,13 +491,15 @@ private:
         uint8_t* packed = NULL;       // where the next chunk is compressed to
         std::vector<Copy> copies;
         std::vector<T> chunk;
+        std::vector<T> dense;         // for mChains
         std::vector<uint8_t> shuffled;
-        std::vector<std::unique_ptr<ValueCounts<T> > > counts;   // per level, made when first needed
+        std::vector<std::unique_ptr<Counter> > counts;   // per level, made when first needed
     };
 
     void beginVolume(int channel, int timepoint);
-    void endVolume();
+    Status endVolume();
     std::vector<uint32_t> plan(const uint64_t lo[3], const uint64_t hi[3]);
+    void depthFirst(std::vector<uint32_t>& chunks) const;
     void numberChunk(size_t r, uint64_t index);
     bool parentsOf(size_t r, const Xyz& chunk, Xyz& first, Xyz& last) const;
     bool waitForRoom(const std::atomic<bool>& stop);
@@ -531,6 +548,7 @@ private:
     std::mutex mTotalsMutex, mBufferMutex;
     std::vector<std::unique_ptr<T[]> > mBuffers;   // all shared buffers made
     std::vector<T*> mFreeBuffers;
+    Chains mChains;
     SegmentWriter mWriter;
     WorkerPool mPool;                    // last: its threads use everything above
 };
@@ -538,7 +556,8 @@ private:
 template<class T>
 DirectEngine<T>::DirectEngine(const EngineImage& image, const OwnFile& own, const std::string& file, int threads, const Callbacks& callbacks)
     : mImage(image), mRawBegin(structureBytes(image)), mOwn(own), mFile(file), mThreads(std::max(1, threads)), mLevels(layout(image)), mVolumeChunks(0), mLargest(0),
-      mEnd(mRawBegin), mNumbers(0), mNextNumber(0), mMaxWaiting(0), mCopying(0), mPackedBytes(0), mWriter(callbacks) {
+      mEnd(mRawBegin), mNumbers(0), mNextNumber(0), mMaxWaiting(0), mCopying(0), mPackedBytes(0),
+      mChains(mLevels, image.block, [this](T* buffer){ returnBuffer(buffer); }), mWriter(callbacks) {
     // ImarisWriter, told to use N threads, runs N that compress, up to N that read ahead, and three that feed, copy and
     // write: about 2N busy ones when N is small. The same number here, but never more than there are CPUs.
     mWorkers = std::max(1, std::min(2*mThreads, omp_get_num_procs()));
@@ -552,7 +571,7 @@ DirectEngine<T>::DirectEngine(const EngineImage& image, const OwnFile& own, cons
         sizes.push_back(size);
         const std::vector<uint8_t> zeros((size_t)level.voxels*sizeof(T), 0);
         std::vector<uint8_t> packed;
-        if(!imscore::encodeChunk(zeros.data(), zeros.size(), packed, sizeof(T))) throw std::runtime_error("LZ4 could not compress a chunk");
+        if(!imscore::encodeChunk(zeros.data(), zeros.size(), packed, (size_t)mono_dtype_shuffle(storedType((const T*)NULL)))) throw std::runtime_error("LZ4 could not compress a chunk");
         mZeroChunk.push_back(packed);
     }
     mThumbLevel = imsthumb::thumbnailLevel(sizes);
@@ -610,6 +629,7 @@ bool DirectEngine<T>::parentsOf(size_t r, const Xyz& c, Xyz& first, Xyz& last) c
 template<class T>
 void DirectEngine<T>::numberChunk(size_t r, uint64_t index){
     mOpen->number[(size_t)(mLevels[r].first + index)] = mNumbers++;
+    mChains.add(r, index);
     Xyz first, last, p;
     if(r + 1 == mLevels.size() || !parentsOf(r, mLevels[r].chunkAt(index), first, last)) return;
     const Level& next = mLevels[r + 1];
@@ -637,14 +657,37 @@ std::vector<uint32_t> DirectEngine<T>::plan(const uint64_t lo[3], const uint64_t
     chunks.reserve((size_t)n);
     for(c[2] = first[2]; c[2] <= last[2]; ++c[2])
         for(c[1] = first[1]; c[1] <= last[1]; ++c[1])
-            for(c[0] = first[0]; c[0] <= last[0]; ++c[0]){
-                const uint64_t index = level.indexOf(c);
-                uint32_t voxels = 1;
-                for(int a = 0; a < 3; ++a) voxels *= (uint32_t)(std::min(level.end(c, a), hi[a]) - std::max(level.begin(c, a), lo[a]));
-                chunks.push_back((uint32_t)index);
-                if((mOpen->planned[(size_t)index] -= voxels) == 0) numberChunk(0, index);
-            }
+            for(c[0] = first[0]; c[0] <= last[0]; ++c[0]) chunks.push_back((uint32_t)level.indexOf(c));
+    if(kChained) depthFirst(chunks);
+    for(const uint32_t index : chunks){
+        c = level.chunkAt(index);
+        uint32_t voxels = 1;
+        for(int a = 0; a < 3; ++a) voxels *= (uint32_t)(std::min(level.end(c, a), hi[a]) - std::max(level.begin(c, a), lo[a]));
+        if((mOpen->planned[(size_t)index] -= voxels) == 0) numberChunk(0, index);
+    }
+    mChains.order();
     return chunks;
+}
+
+// float32's and uint32's chunks of level 0 are thin (often 4 slices, where level 1's have 16), so in row order a whole
+// plane of parents is open at a time: 1.2 GB of buffers for 5120 x 11008 x 256 voxels, and four times that for a plane
+// four times as large. So they go parent by parent, those too in the order of their parents, and so on: then only a few
+// are open. (uint8's and uint16's stay in row order: theirs are deeper, and their order in the file is as it was.)
+template<class T>
+void DirectEngine<T>::depthFirst(std::vector<uint32_t>& chunks) const {
+    typedef std::pair<uint64_t, uint32_t> Under;   // the chunk above it in the level at hand; the chunk
+    std::vector<Under> order;
+    order.reserve(chunks.size());
+    for(const uint32_t index : chunks) order.push_back(Under(index, index));
+    for(size_t r = 0; r + 1 < mLevels.size(); ++r){   // the highest level's order is the last sort's, so it comes first
+        for(Under& u : order){
+            Xyz first, last;
+            if(parentsOf(r, mLevels[r].chunkAt(u.first), first, last)) u.first = mLevels[r + 1].indexOf(first);
+            else u.first = mLevels[r + 1].chunks - 1;   // the image's last odd row or column: averaged into nothing
+        }
+        std::stable_sort(order.begin(), order.end(), [](const Under& a, const Under& b){ return a.first < b.first; });
+    }
+    for(size_t i = 0; i < chunks.size(); ++i) chunks[i] = order[i].second;
 }
 
 // Runs a worker's step; whatever it throws ends the conversion.
@@ -668,7 +711,8 @@ void DirectEngine<T>::beginVolume(int channel, int timepoint){
     open->left.reset(new std::atomic<uint32_t>[(size_t)mVolumeChunks]);
     open->planned.resize((size_t)mVolumeChunks);
     open->number.resize((size_t)mVolumeChunks);
-    open->totals.assign(mLevels.size(), std::vector<uint64_t>(ValueCounts<T>::kValues, 0));
+    open->totals.assign(mLevels.size(), std::vector<uint64_t>(Counter::kValues, 0));
+    mChains.beginVolume();
     open->chunksDone = 0;
     for(size_t r = 0; r < mLevels.size(); ++r){
         const Level& level = mLevels[r];
@@ -686,10 +730,20 @@ void DirectEngine<T>::beginVolume(int channel, int timepoint){
     mOpen.swap(open);
 }
 
-// Every chunk is in a segment: the counts of all threads become the levels' histograms.
+// Every chunk is in a segment: the counts of all threads, or the chains, become the levels' histograms.
 template<class T>
-void DirectEngine<T>::endVolume(){
-    const size_t values = ValueCounts<T>::kValues, parts = values > 256 ? 16 : 1, levels = mLevels.size();
+Status DirectEngine<T>::endVolume(){
+    if(kChained){
+        std::vector<imscore::ColorHist>& hists = mOpen->written->hists;
+        hists.resize(mLevels.size());
+        for(size_t r = 0; r < mLevels.size(); ++r)
+            if(!mChains.histogram(r, hists[r]))
+                return Status(Code::Internal, "Internal error: the histogram does not count every voxel of level " + std::to_string(r) + ".");
+        mOpen->written->complete = true;
+        mOpen.reset();
+        return Status();
+    }
+    const size_t values = Counter::kValues, parts = values > 256 ? 16 : 1, levels = mLevels.size();
     std::atomic<size_t> next(0);
     const std::function<void(int)> merge = [&](int){
         for(;;){
@@ -701,7 +755,7 @@ void DirectEngine<T>::endVolume(){
         }
     };
     mPool.run(parts > 1 ? mWorkers : 1, merge);
-    for(Worker& worker : mState) for(std::unique_ptr<ValueCounts<T> >& counts : worker.counts) if(counts) counts->restart();
+    for(Worker& worker : mState) for(std::unique_ptr<Counter>& counts : worker.counts) if(counts) counts->restart();
     for(size_t r = 0; r < levels; ++r){
         const std::vector<uint64_t>& all = mOpen->totals[r];
         size_t first = 0, last = values;
@@ -713,6 +767,7 @@ void DirectEngine<T>::endVolume(){
     }
     mOpen->written->complete = true;
     mOpen.reset();
+    return Status();
 }
 
 template<class T>
@@ -723,33 +778,45 @@ Status DirectEngine<T>::writeRegion(int channel, int timepoint, const uint64_t l
         return Status(Code::Internal, "Internal error: a volume was started before the last one was complete.");
     if(!mOpen) beginVolume(channel, timepoint);
 
+    mChains.beginRegion(lo, hi, (const T*)src, stride);
     const std::vector<uint32_t> chunks = plan(lo, hi);
-    std::atomic<size_t> next(0);
+    const uint64_t steps = chunks.size() + mChains.planned();   // to make a chunk and to count one: one step each
+    std::atomic<size_t> next(0), nextChain(0);
+    std::atomic<uint64_t> counted(0);
     std::atomic<bool> stop(false);
-    uint64_t polled = 0;                      // on the calling thread only
+    uint64_t polled = 0, made = 0;            // on the calling thread only
     auto pollUpTo = [&](uint64_t due){
         while(polled < due && !stop && !mWriter.failed()){
             ++polled;
             if(cancelled()) stop = true;
         }
     };
+    auto poll = [&]{ pollUpTo((uint64_t)((double)polls*(double)(made + counted)/(double)steps)); };
     const std::function<void(int)> body = [&](int id){
         guarded([&]{
             Worker& worker = mState[(size_t)id];
+            // Level 0's chains (none for uint8 and uint16) read the region a second time: every other thread begins with
+            // them, and the rest follow when no chunk is left.
+            const auto runChains = [&]{
+                const auto stopped = [&]{ ++counted; if(id == 0) poll(); return stop || mWriter.failed(); };
+                for(size_t b; (b = nextChain.fetch_add(1)) < mChains.chains();) mChains.run(b, worker.dense, stopped);
+            };
+            if(id % 2 == 1) runChains();
             while(waitForRoom(stop)){
                 const size_t i = next.fetch_add(1);
                 if(i >= chunks.size()) break;
                 gather(worker, chunks[i], lo, hi, (const T*)src, stride);
-                if(id == 0) pollUpTo((uint64_t)((double)polls*(double)i/(double)chunks.size()));
+                if(id == 0){ made = i; poll(); }
             }
+            runChains();
         });
     };
     mPool.run((int)std::min<size_t>((size_t)mWorkers, chunks.size()), body);
     pollUpTo(polls);
     if(mWriter.failed()) return mWriter.status();
     if(stop) return Status(Code::Cancelled, "The conversion was cancelled.");
-    if(mOpen->chunksDone == mVolumeChunks) endVolume();
-    return Status();
+    if(!mChains.finished()) return Status(Code::Internal, "Internal error: not every chunk was counted.");
+    return mOpen->chunksDone == mVolumeChunks ? endVolume() : Status();
 }
 
 // Copies the region's part of a level-0 chunk. A chunk that lies in the region is done in the worker's own buffer;
@@ -796,7 +863,7 @@ void DirectEngine<T>::process(Worker& worker, size_t r, uint64_t index, T* data,
     const Level& level = mLevels[r];
     const Xyz c = level.chunkAt(index);
     const bool zero = allZero(data, (size_t)level.voxels*sizeof(T));   // common: the empty corners of a deskewed volume
-    count(worker, r, c, data, zero);
+    if(!kChained) count(worker, r, c, data, zero);
     if(r == mThumbLevel && mOpen->timepoint == 0){
         const imscore::bpSize block[3] = {level.block[0], level.block[1], level.block[2]}, size[3] = {level.size[0], level.size[1], level.size[2]};
         imscore::chunkToVolume(data, block, c[0], c[1], c[2], size, (T*)mThumb[(size_t)mOpen->channel].data());
@@ -813,24 +880,25 @@ void DirectEngine<T>::process(Worker& worker, size_t r, uint64_t index, T* data,
     const bool stored = store(worker, r, index, data, zero);
     if(isShared){
         mOpen->shared[(size_t)(level.first + index)] = NULL;
-        returnBuffer(data);
+        if(!kChained) returnBuffer(data);
     }
     if(!stored) return;
     ++mOpen->chunksDone;
+    if(isShared) mChains.hand(r, index, data, worker.dense, [this]{ return mWriter.failed(); });   // returns the buffer
     for(const uint64_t parent : ready) process(worker, r + 1, parent, mOpen->shared[(size_t)(mLevels[r + 1].first + parent)], true);
 }
 
 template<class T>
 void DirectEngine<T>::count(Worker& worker, size_t r, const Xyz& c, const T* data, bool zero){
     const Level& level = mLevels[r];
-    std::unique_ptr<ValueCounts<T> >& counts = worker.counts[r];
-    if(!counts) counts.reset(new ValueCounts<T>());
+    std::unique_ptr<Counter>& counts = worker.counts[r];
+    if(!counts) counts.reset(new Counter());
     uint64_t n[3], voxels = 1;   // inside the image: the padding is not counted
     for(int a = 0; a < 3; ++a) voxels *= n[a] = level.end(c, a) - level.begin(c, a);
     if(zero){ counts->addZeros(voxels); return; }
     if(counts->full(voxels)){
         std::lock_guard<std::mutex> lock(mTotalsMutex);
-        counts->moveTo(mOpen->totals[r].data(), 0, ValueCounts<T>::kValues);
+        counts->moveTo(mOpen->totals[r].data(), 0, Counter::kValues);
         counts->restart();
     }
     if(voxels == level.voxels){ counts->add(data, (size_t)voxels); return; }
@@ -866,6 +934,12 @@ bool DirectEngine<T>::reduce(size_t r, const Xyz& c, const T* data, bool zero, u
 inline const uint8_t* codecInput(const uint8_t* data, size_t, std::vector<uint8_t>&){ return data; }   // uint8 is not shuffled
 inline const uint8_t* codecInput(const uint16_t* data, size_t voxels, std::vector<uint8_t>& shuffled){
     if(shuffled.size() < 2*voxels) shuffled.resize(2*voxels);
+    shuffleBytes(data, voxels, shuffled.data());
+    return shuffled.data();
+}
+inline const uint8_t* codecInput(const float* data, size_t, std::vector<uint8_t>&){ return (const uint8_t*)data; }   // nor is float32
+inline const uint8_t* codecInput(const uint32_t* data, size_t voxels, std::vector<uint8_t>& shuffled){
+    if(shuffled.size() < 4*voxels) shuffled.resize(4*voxels);
     shuffleBytes(data, voxels, shuffled.data());
     return shuffled.data();
 }
@@ -1065,7 +1139,7 @@ Status DirectEngine<T>::finish(bool check){
     for(size_t r = 0; r < mLevels.size(); ++r){
         MonoIdxLevel level;
         level.level = (uint32_t)r;
-        level.dtype = sizeof(T) == 1 ? MONO_U8 : MONO_U16;
+        level.dtype = storedType((const T*)NULL);
         level.nChunks = mLevels[r].chunks;
         for(int a = 0; a < 3; ++a){
             level.size[a] = mLevels[r].size[a];
@@ -1080,7 +1154,7 @@ Status DirectEngine<T>::finish(bool check){
     spec.im.Y = mImage.size[1];
     spec.im.Z = mImage.size[2];
     spec.im.elem = sizeof(T);
-    spec.im.dtype = imscore::dtypeOfElem(sizeof(T));
+    spec.im.dtype = mImage.type == DataType::UInt32 ? "uint32" : imscore::dtypeOfElem(sizeof(T));
     for(int a = 0; a < 3; ++a) spec.im.vox[a] = mImage.voxelSize[a];
     spec.im.meta = mImage.metadata;
     spec.armedWant = mVolumeChunks*mWritten.size();
@@ -1104,6 +1178,24 @@ Status DirectEngine<T>::finish(bool check){
         std::copy(counts.bins.begin(), counts.bins.end(), bins.begin() + (std::ptrdiff_t)counts.first);
         return Status();
     };
+    if(kChained){
+        const bool isFloat = mImage.type == DataType::Float32;
+        const auto histOf = [this](int r, int t, int c) -> const imscore::ColorHist& {
+            return mWritten[(size_t)t*(size_t)mImage.channels + (size_t)c].hists[(size_t)r];
+        };
+        spec.writeHist = [=](int r, int t, int c, hid_t group){
+            return writeAdaptiveHist(group, histOf(r, t, c), isFloat) ? Status() : Status(Code::WriteFailed, "cannot write the histograms (HDF5 error above)");
+        };
+        spec.colorRange = [=](int c, const std::vector<int>& timepoints, imscore::ChannelDisplay& display, std::string& text){
+            std::vector<imscore::ColorHist> exact, written;
+            for(const int t : timepoints){
+                exact.push_back(histOf(0, t, c));
+                written.push_back(withWrittenLimits(exact.back(), isFloat));
+            }
+            adaptiveColorRange(exact, exact.size() == 1 ? exact : written, isFloat, display, text);   // as GetChannelHistogram
+            return imscore::Status();
+        };
+    }
     spec.data = [&spec](int k, size_t r, hid_t group, MonoVfd& vfd){
         size_t n;
         MonoChunkAt at;
@@ -1241,7 +1333,6 @@ EngineProbe& engineProbe(){
 }
 
 bool engineTakes(const EngineImage& image){
-    if(image.type != DataType::UInt8 && image.type != DataType::UInt16) return false;
     const char* engine = getenv("PIW_ENGINE");   // tests only
     if(engine && strcmp(engine, "iw") == 0) return false;
     // A chunk is averaged on its own, so no box may reach into the next one.
@@ -1252,6 +1343,8 @@ bool engineTakes(const EngineImage& image){
 
 std::unique_ptr<Engine> openEngine(const EngineImage& image, const OwnFile& own, const std::string& file, int threads, const Callbacks& callbacks, Status& status){
     if(image.type == DataType::UInt8) return make<uint8_t>(image, own, file, threads, callbacks, status);
+    if(image.type == DataType::UInt32) return make<uint32_t>(image, own, file, threads, callbacks, status);
+    if(image.type == DataType::Float32) return make<float>(image, own, file, threads, callbacks, status);
     return make<uint16_t>(image, own, file, threads, callbacks, status);
 }
 
