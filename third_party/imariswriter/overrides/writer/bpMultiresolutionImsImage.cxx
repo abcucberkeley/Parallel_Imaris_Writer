@@ -126,19 +126,25 @@ private:
 
 
 // The message of the exception being handled (call inside a catch block); ImarisWriter also throws C strings.
-static bpString GetCurrentExceptionMessage()
+// It throws nothing, or the failure would be lost: the texts given here are short enough to need no memory.
+static bpString GetCurrentExceptionMessage() noexcept
 {
   try {
-    throw;
-  }
-  catch (const bpException& aException) {
-    return aException.what();
-  }
-  catch (const char* aMessage) {
-    return aMessage ? aMessage : "Unknown error";
+    try {
+      throw;
+    }
+    catch (const bpException& aException) {
+      return aException.what();
+    }
+    catch (const char* aMessage) {
+      return aMessage ? aMessage : "Unknown error";
+    }
+    catch (...) {
+      return "Unknown error";
+    }
   }
   catch (...) {
-    return "Unknown error";
+    return "out of memory";
   }
 }
 

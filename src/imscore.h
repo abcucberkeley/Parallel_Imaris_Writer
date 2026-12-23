@@ -457,7 +457,8 @@ inline Status readManifest(const std::string& wd,Manifest& m){
             for(int c=0;c<m.nC;c++) for(int t=0;t<m.nT;t++) o.files[c].push_back(zarrAt(m,c,t));
             std::string e=imsmeta::resolveMetadata(o,m.meta); if(!e.empty()) return Status::fail(p+": "+e);
         }
-    }catch(const std::exception& e){ return Status::fail("invalid "+p+": "+e.what()); }
+    }catch(const std::bad_alloc&){ throw; }   // not the file's fault: the caller reports it
+    catch(const std::exception& e){ return Status::fail("invalid "+p+": "+e.what()); }
     return Status();
 }
 

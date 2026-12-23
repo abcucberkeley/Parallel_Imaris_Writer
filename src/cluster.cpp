@@ -167,7 +167,8 @@ Status readPlanFile(const std::string& workdir,PlanFile& pf){
         const std::string axes=c.value("inputAxes",std::string("yxz"));
         if(axes=="zyx") o.inputAxes=piw::InputAxes::ZYX;
         else if(axes!="yxz") return Status(Code::InvalidArgument,p+": unknown convert.inputAxes '"+axes+"' (expected yxz or zyx)");
-    }catch(const std::exception& e){ return Status(Code::InvalidArgument,"invalid "+p+": "+e.what()); }
+    }catch(const std::bad_alloc&){ throw; }   // not the file's fault: the caller reports it
+    catch(const std::exception& e){ return Status(Code::InvalidArgument,"invalid "+p+": "+e.what()); }
     return Status();
 }
 

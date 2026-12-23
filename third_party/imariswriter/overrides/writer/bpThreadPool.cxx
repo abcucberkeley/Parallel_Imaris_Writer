@@ -14,11 +14,13 @@
  *   limitations under the License.                                        *
  ***************************************************************************/
 // Modified for Parallel_Imaris_Writer (see third_party/imariswriter/README.md): a task's function, and
-// everything it captured, is destroyed before the task counts as finished, and every waiter is woken when a
-// task finishes.
+// everything it captured, is destroyed before the task counts as finished, every waiter is woken when a task
+// finishes, and once a task is queued nothing about it needs memory.
 #include "bpThreadPool.h"
 
 #include <deque>
+#include <exception>
+#include <list>
 
 #include <thread>
 #include <condition_variable>
@@ -50,28 +52,37 @@ public:
 
   void Run(tFunction aFuntion, tCallback aCallback, bool aHighPriority)
   {
+    // The task's list node goes with it from list to list (splice), so that only this call can run out of memory.
+    std::list<tTask> vTask;
+    vTask.emplace_back();
+    vTask.front().mFunction = std::move(aFuntion);
+    vTask.front().mCallback = std::move(aCallback);
+
     std::lock_guard<std::mutex> vLock(mMutex);
     if (mNumberOfThreads == 0) {
-      if (aFuntion) {
-        aFuntion();
+      if (vTask.front().mFunction) {
+        vTask.front().mFunction();
       }
-      if (aCallback) {
-        mFinishedCallbacks.emplace_back(std::move(aCallback), tError());
+      if (vTask.front().mCallback) {
+        mFinishedTasks.splice(mFinishedTasks.end(), vTask);
       }
       mTaskFinishedCondition.notify_all();
       return;
     }
 
     if (mNumberOfRunningTasks >= mThreads.size() && mThreads.size() < mNumberOfThreads) {
-      mThreads.emplace_back([this] { TreadLoop(); });
+      try {
+        mThreads.emplace_back([this] { TreadLoop(); });
+      }
+      catch (...) {
+        if (mThreads.empty()) {
+          throw;
+        }
+        // the threads there are do the task
+      }
     }
 
-    if (aHighPriority) {
-      mTasks.emplace_front(std::move(aFuntion), std::move(aCallback));
-    }
-    else {
-      mTasks.emplace_back(std::move(aFuntion), std::move(aCallback));
-    }
+    mTasks.splice(aHighPriority ? mTasks.begin() : mTasks.end(), vTask);
     mTaskAddedCondition.notify_one();
   }
 
@@ -98,87 +109,84 @@ public:
 
   void CallFinishedCallbacks()
   {
-    std::deque<tFinishedCallback> vFinishedCallbacks;
+    std::list<tTask> vFinishedTasks;
     {
       std::lock_guard<std::mutex> vLock(mMutex);
-      if (mFinishedCallbacks.empty()) return;
-      std::swap(vFinishedCallbacks, mFinishedCallbacks);
+      vFinishedTasks.swap(mFinishedTasks);
     }
-    tError vError;
-    for (tFinishedCallback& vCallback : vFinishedCallbacks) {
-      vCallback.first();
-      if (!vError && vCallback.second) {
-        vError = std::move(vCallback.second);
+    std::exception_ptr vError;
+    for (tTask& vTask : vFinishedTasks) {
+      vTask.mCallback();
+      if (!vError) {
+        vError = vTask.mError;
       }
     }
     if (vError) {
-      throw *vError;
+      std::rethrow_exception(vError);
     }
   }
 
 private:
-  using tTask = std::pair<tFunction, tCallback>;
-  using tError = bpUniquePtr<bpError>;
-  using tFinishedCallback = std::pair<tCallback, tError>;
+  struct tTask
+  {
+    tFunction mFunction;
+    tCallback mCallback;
+    std::exception_ptr mError;
+  };
 
   void TreadLoop()
   {
     while (true) {
-      tCallback vCallback;
-      tError vError;
-      {
-        tTask vTask;
-        if (!PopTask(vTask)) {
-          return;
-        }
-        vCallback = std::move(vTask.second);
+      std::list<tTask> vTask;
+      if (!PopTask(vTask)) {
+        return;
+      }
 
-        if (vTask.first) {
-          try {
-            vTask.first();
-          }
-          catch (bpError& aError) {
-            vError = std::make_unique<bpError>(std::move(aError));
-          }
-          catch (...) {
-            vError = std::make_unique<bpError>("Unknown error");
-          }
+      if (vTask.front().mFunction) {
+        try {
+          vTask.front().mFunction();
+        }
+        catch (...) {
+          vTask.front().mError = std::current_exception();
         }
         // The function, and what it captured, is destroyed here, before the task counts as finished: a thread
         // that waits for the task (WaitAll) may destroy what the captures refer to as soon as it returns. It
         // was destroyed after the count and the notification, so when a converter was destroyed right after
         // its writer threads had finished, the memory blocks the last write task held were returned to the
         // writer's memory manager after it had been freed (heap corruption, "free(): corrupted unsorted chunks").
+        vTask.front().mFunction = nullptr;
+      }
+      if (!vTask.front().mCallback) {
+        vTask.clear();
       }
 
       std::lock_guard<std::mutex> vLock(mMutex);
       --mNumberOfRunningTasks;
-      if (vCallback) {
-        mFinishedCallbacks.emplace_back(std::move(vCallback), std::move(vError));
-      }
+      mFinishedTasks.splice(mFinishedTasks.end(), vTask);
       // all waiters: several threads may wait on one pool (WaitAll, WaitOne and WaitSome), and with a
       // single notification the thread woken may not be the one whose condition now holds
       mTaskFinishedCondition.notify_all();
     }
   }
 
-  bool PopTask(tTask& aTask)
+  // Moves the first task to aTask, an empty list; false when the pool is being destroyed.
+  bool PopTask(std::list<tTask>& aTask)
   {
     std::unique_lock<std::mutex> vLock(mMutex);
     mTaskAddedCondition.wait(vLock, [this] { return !mTasks.empty() || mTerminated; });
-    if (!mTasks.empty()) {
-      aTask = std::move(mTasks.front());
-      mTasks.pop_front();
-      ++mNumberOfRunningTasks;
+    if (mTerminated) {
+      return false;
     }
-    return !mTerminated;
+    aTask.splice(aTask.end(), mTasks, mTasks.begin());
+    ++mNumberOfRunningTasks;
+    return true;
   }
 
   bpSize mNumberOfThreads;
   bool mTerminated = false;
   std::deque<std::thread> mThreads;
-  std::deque<tTask> mTasks;
-  std::deque<tFinishedCallback> mFinishedCallbacks;
+  std::list<tTask> mTasks;
+  std::list<tTask> mFinishedTasks;   // those with a callback
   bpSize mNumberOfRunningTasks = 0;
   std::mutex mMutex;
   std::condition_variable mTaskAddedCondition;
@@ -194,7 +202,7 @@ bpThreadPool::bpThreadPool(bpSize aNumberOfThreads)
 
 void bpThreadPool::Run(tFunction aFuntion, tCallback aCallback, bool aHighPriority)
 {
-  mImpl->Run(aFuntion, aCallback, aHighPriority);
+  mImpl->Run(std::move(aFuntion), std::move(aCallback), aHighPriority);
 }
 
 

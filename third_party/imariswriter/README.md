@@ -82,7 +82,7 @@ call) and `bpImageConverterC_Finish` report it through `bpImageConverterC_GetLas
 ### Nothing stays open when memory runs out
 
 A failed allocation in the first two places left the file open for as long as the process ran, and in the
-third it ended the process.
+others it ended the process or was not reported.
 
 - `c/bpImageConverterC.cxx`
   - `bpImageConverterC_Create` destroys the converter, which has the file open, when it ends with an
@@ -95,6 +95,12 @@ third it ended the process.
 - `writer/bpMemoryManager.cxx`
   - `GetMemory` frees the block's memory when the clean-up that would return it cannot be made, and
     `ReturnMemory`, which destructors call, frees it when the list of free memory cannot grow.
+- `writer/bpThreadPool.cxx`
+  - A task's place in the pool's lists is made by `Run` and goes with the task until its callback has been
+    called, and its error is kept as an `exception_ptr`: a worker that finished a task needed memory for both,
+    and an exception there ended the process. A thread that cannot be started leaves its tasks to the others.
+- `writer/bpWriterThreads.cxx`, `writer/bpMultiresolutionImsImage.cxx`
+  - A failure whose message cannot be copied is kept as "out of memory"; the exception was lost in the pool.
 
 ### Destroy at any point
 

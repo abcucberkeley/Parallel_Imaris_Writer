@@ -550,6 +550,8 @@ static Status closeOutput(hid_t out,const std::string& outPath,Status s){
     if(!s.ok()){ remove(outPath.c_str()); return Status::fail(s.message+"; removed "+outPath); }
     return Status();
 }
+// The exception being handled, as the status an output is closed with.
+static Status caught(){ std::atomic<bool> failed(false); Status s; firstException(failed,s.message); s.failed=true; return s; }
 static int finishOutput(hid_t out,const std::string& outPath,Status s){ s=closeOutput(out,outPath,s); return s.ok()?0:fail(s); }
 
 // packs store: every tile's packs and histograms into one new .ims (checked by checkPacks first)
@@ -565,7 +567,7 @@ static Status combinePacks(const Manifest& m,const std::string& wd,const std::st
     // parallel-read each (r,t,c)'s tile .pack files across threads; single writer does H5Dwrite_chunk
     for(int r=0;r<nR&&s.ok();r++) for(int t=0;t<nT&&s.ok();t++) for(int c=0;c<nC&&s.ok();c++) s=writeOneDataset(out,m,cd,lcpl,dtype,r,t,c,t,c);
     if(s.ok()) s=writePackThumbnail(out,m,cd,iota0(nC),0,display);
-    }catch(...){ std::atomic<bool> failed(false); std::string err; firstException(failed,err); s.failed=true; s.message.swap(err); }
+    }catch(...){ s=caught(); }
     return closeOutput(out,outPath,s);
 }
 static int doCombine(const Manifest& m,const std::string& wd,const std::string& outPath){
@@ -583,13 +585,14 @@ static int combineOne(const std::string& wd,int T,int C,const std::string& outPa
     std::string cd=wd+"/chunks"; int nR=(int)m.lev.size();
     if(T<0||T>=m.nT||C<0||C>=m.nC){ fprintf(stderr,"(t=%d,c=%d) out of range (nT=%d,nC=%d)\n",T,C,m.nT,m.nC); return 1; }
     hid_t out=imsCreate(outPath); if(out<0){ fprintf(stderr,"cannot create %s\n",outPath.c_str()); return 1; }
-    hid_t lcpl=H5Pcreate(H5P_LINK_CREATE); H5Pset_create_intermediate_group(lcpl,1);
+    try{   // an exception too must close the file and remove it
+    const H5Handle lcpl(H5Pcreate(H5P_LINK_CREATE),H5Pclose); H5Pset_create_intermediate_group(lcpl,1);
     std::vector<ChannelDisplay> display;
     s=writeImsMeta(out,m,cd,lcpl,std::vector<int>{C},std::vector<int>{T},&display);
-    hid_t dtype=imsDtype(m.elem);
+    const H5Handle dtype(imsDtype(m.elem),H5Tclose);
     for(int r=0;r<nR&&s.ok();r++) s=writeOneDataset(out,m,cd,lcpl,dtype,r,T,C,0,0);
     if(s.ok()) s=writePackThumbnail(out,m,cd,std::vector<int>{C},T,display);
-    H5Tclose(dtype); H5Pclose(lcpl);
+    }catch(...){ s=caught(); }
     if(finishOutput(out,outPath,s)) return 1;
     printf("combined (t=%d,c=%d) x %d levels -> %s\n",T,C,nR,outPath.c_str()); return 0;
 }
@@ -599,23 +602,23 @@ static Status partLevels(hid_t f,const std::string& p,std::vector<Vec3>& sizes){
     sizes.clear();
     for(int r=0;;r++){ std::string g="/DataSet/ResolutionLevel "+std::to_string(r);
         if(!h5PathExists(f,g)) break;
-        g+="/TimePoint 0/Channel 0"; hid_t gr=h5PathExists(f,g)?H5Gopen2(f,g.c_str(),H5P_DEFAULT):-1;
+        g+="/TimePoint 0/Channel 0"; const H5Handle gr(h5PathExists(f,g)?H5Gopen2(f,g.c_str(),H5P_DEFAULT):-1,H5Gclose);
         if(gr<0) return Status::fail(p+": no "+g);
         Vec3 v; const char* k[3]={"ImageSizeX","ImageSizeY","ImageSizeZ"};
         for(int a=0;a<3;a++) v[a]=strtoull(readStrAttr(gr,k[a]).c_str(),NULL,10);
-        H5Gclose(gr); sizes.push_back(v); }
+        sizes.push_back(v); }
     if(sizes.empty()) return Status::fail(p+" has no ResolutionLevels");
     return Status();
 }
+static hid_t openQuiet(const std::string& p){ H5Quiet q; return H5Fopen(p.c_str(),H5F_ACC_RDONLY,H5P_DEFAULT); }
 // Every part_t{t}_c{c}.ims in partDir must open and have the levels and level sizes of `want`.
 static Status checkParts(const std::string& partDir,int nT,int nC,const std::vector<Vec3>& want){
     int bad=0; std::string first;
     for(int t=0;t<nT;t++)for(int c=0;c<nC;c++){ std::string p=partDir+"/"+partName(t,c); Status s;
-        hid_t f; { H5Quiet q; f=H5Fopen(p.c_str(),H5F_ACC_RDONLY,H5P_DEFAULT); }
+        const H5Handle f(openQuiet(p),H5Fclose);
         if(f<0) s=Status::fail("cannot open part "+p);
         else { std::vector<Vec3> got; s=partLevels(f,p,got);
-            if(s.ok()&&got!=want) s=Status::fail(p+" has "+std::to_string(got.size())+" levels / sizes that differ from the expected "+std::to_string(want.size()));
-            H5Fclose(f); }
+            if(s.ok()&&got!=want) s=Status::fail(p+" has "+std::to_string(got.size())+" levels / sizes that differ from the expected "+std::to_string(want.size())); }
         if(!s.ok()){ if(bad<10) fprintf(stderr,"%s\n",s.message.c_str()); if(!bad) first=s.message; bad++; } }
     if(bad) return Status::fail(std::to_string(bad)+" of "+std::to_string(nT*nC)+" parts missing or inconsistent (first: "+first+")");
     return Status();
@@ -626,8 +629,8 @@ static Status checkParts(const std::string& partDir,int nT,int nC,const std::vec
 static Status readPartLevel(const std::string& p,size_t r,const Vec3& S,std::vector<uint16_t>& vol,bool& u16){
     const std::string dp="/DataSet/ResolutionLevel "+std::to_string(r)+"/TimePoint 0/Channel 0/Data";
     const Status bad=Status::fail("thumbnail: cannot read "+p+":"+dp+" (HDF5 error above)");
-    hid_t f=H5Fopen(p.c_str(),H5F_ACC_RDONLY,H5P_DEFAULT); if(f<0) return Status::fail("thumbnail: cannot open part "+p);
-    hid_t d=H5Dopen2(f,dp.c_str(),H5P_DEFAULT), ty=d<0?-1:H5Dget_type(d), pl=d<0?-1:H5Dget_create_plist(d);
+    const H5Handle f(H5Fopen(p.c_str(),H5F_ACC_RDONLY,H5P_DEFAULT),H5Fclose); if(f<0) return Status::fail("thumbnail: cannot open part "+p);
+    const H5Handle d(H5Dopen2(f,dp.c_str(),H5P_DEFAULT),H5Dclose), ty(d<0?-1:H5Dget_type(d),H5Tclose), pl(d<0?-1:H5Dget_create_plist(d),H5Pclose);
     u16=ty>=0&&H5Tget_class(ty)==H5T_INTEGER&&H5Tget_size(ty)==2;
     hsize_t ck[3]={0,0,0}; Status s=(d<0||ty<0||pl<0)?bad:Status();
     if(s.ok()&&u16&&H5Pget_chunk(pl,3,ck)!=3) s=bad;
@@ -645,10 +648,6 @@ static Status readPartLevel(const std::string& p,size_t r,const Vec3& S,std::vec
             else chunkToVolume((const uint16_t*)vox.data(),b,cx,cy,cz,size,vol.data());
         }
     }
-    if(pl>=0){ H5Pclose(pl); }
-    if(ty>=0){ H5Tclose(ty); }
-    if(d>=0){ H5Dclose(d); }
-    H5Fclose(f);
     return s;
 }
 // /Thumbnail of a link file from its parts: channel c from TimePoint 0/Channel 0 of part_t0_c{c}.ims (the thumbnail
@@ -675,19 +674,20 @@ static int buildLink(const std::string& wd,const std::string& outPath,const std:
     std::string outDir=dirOf(outPath), partDir=partRel.empty()?outDir:outDir+"/"+partRel;
     s=checkParts(partDir,nT,nC,want); if(!s.ok()) return fail(s.message+" (run combineone for every (t,c) first)");
     hid_t out=imsCreate(outPath); if(out<0){ fprintf(stderr,"cannot create %s\n",outPath.c_str()); return 1; }
-    hid_t lcpl=H5Pcreate(H5P_LINK_CREATE); H5Pset_create_intermediate_group(lcpl,1);
+    int made=0,failed=0;
+    try{
+    const H5Handle lcpl(H5Pcreate(H5P_LINK_CREATE),H5Pclose); H5Pset_create_intermediate_group(lcpl,1);
     std::vector<ChannelDisplay> display;
     s=writeImsMeta(out,m,cd,lcpl,iota0(nC),iota0(nT),&display);
     if(s.ok()){ float ext[3]; imsExtentMax(m.X,m.Y,m.Z,m.vox,ext); s=writePartsThumbnail(out,partDir,want,ext,display); }
-    int made=0,failed=0;
     for(int r=0;r<nR&&s.ok();r++)for(int t=0;t<nT;t++)for(int c=0;c<nC;c++){
         std::string linkPath="/DataSet/ResolutionLevel "+std::to_string(r)+"/TimePoint "+std::to_string(t)+"/Channel "+std::to_string(c);
         std::string target="/DataSet/ResolutionLevel "+std::to_string(r)+"/TimePoint 0/Channel 0";
         std::string pf=(partRel.empty()?std::string():partRel+"/")+partName(t,c);
         if(H5Lcreate_external(pf.c_str(),target.c_str(),out,linkPath.c_str(),lcpl,H5P_DEFAULT)<0) failed++; else made++;
     }
-    H5Pclose(lcpl);
     if(s.ok()&&failed) s=Status::fail(std::to_string(failed)+" external links could not be created (HDF5 error above)");
+    }catch(...){ s=caught(); }
     if(finishOutput(out,outPath,s)) return 1;
     printf("link -> %s: %d external links (%d failed) into %s/part_t{t}_c{c}.ims\n",outPath.c_str(),made,failed,partRel.empty()?".":partRel.c_str());
     return 0;
@@ -697,9 +697,9 @@ static int buildLink(const std::string& wd,const std::string& outPath,const std:
 // The link master then sources its level count + DataSetInfo from the parts themselves. ----
 static bool setStrAttrOW(hid_t o,const char* n,const std::string& v){ if(H5Aexists(o,n)>0&&H5Adelete(o,n)<0) return false; return setStrAttr(o,n,v); }
 static std::string partColorRange(const std::string& partDir,int c){          // channel c's ColorRange from part_t0_c{c}
-    std::string p=partDir+"/"+partName(0,c); hid_t f=H5Fopen(p.c_str(),H5F_ACC_RDONLY,H5P_DEFAULT); if(f<0) return std::string();
-    std::string cr; if(h5PathExists(f,"/DataSetInfo/Channel 0")){ hid_t g=H5Gopen2(f,"DataSetInfo/Channel 0",H5P_DEFAULT); cr=readStrAttr(g,"ColorRange"); H5Gclose(g); }
-    H5Fclose(f); return cr; }
+    std::string p=partDir+"/"+partName(0,c); const H5Handle f(H5Fopen(p.c_str(),H5F_ACC_RDONLY,H5P_DEFAULT),H5Fclose); if(f<0) return std::string();
+    std::string cr; if(h5PathExists(f,"/DataSetInfo/Channel 0")){ const H5Handle g(H5Gopen2(f,"DataSetInfo/Channel 0",H5P_DEFAULT),H5Gclose); cr=readStrAttr(g,"ColorRange"); }
+    return cr; }
 
 static int linkParts(const std::string& wd,const std::string& outPath,const std::string& partRel){
     Manifest m; Status s=readManifest(wd,m); if(!s.ok()) return fail(s);
@@ -707,55 +707,53 @@ static int linkParts(const std::string& wd,const std::string& outPath,const std:
     std::string outDir=dirOf(outPath);
     std::string partDir=partRel.empty()?outDir:outDir+"/"+partRel;
     std::string p00=partDir+"/"+partName(0,0);
-    hid_t ref; { H5Quiet q; ref=H5Fopen(p00.c_str(),H5F_ACC_RDONLY,H5P_DEFAULT); }
+    H5Handle ref(openQuiet(p00),H5Fclose);
     if(ref<0){ fprintf(stderr,"cannot open part %s (run the per-(tp,channel) convert jobs first)\n",p00.c_str()); return 1; }
     std::vector<Vec3> sizes; s=partLevels(ref,p00,sizes);
-    if(!s.ok()){ H5Fclose(ref); return fail(s); }
+    if(!s.ok()) return fail(s);
     int nR=(int)sizes.size();
-    s=checkParts(partDir,nT,nC,sizes); if(!s.ok()){ H5Fclose(ref); return fail(s.message+" (every part must come from the same converter settings)"); }
-    hid_t out=imsCreate(outPath); if(out<0){ fprintf(stderr,"cannot create %s\n",outPath.c_str()); H5Fclose(ref); return 1; }
-    hid_t lcpl=H5Pcreate(H5P_LINK_CREATE); H5Pset_create_intermediate_group(lcpl,1);
+    s=checkParts(partDir,nT,nC,sizes); if(!s.ok()) return fail(s.message+" (every part must come from the same converter settings)");
+    hid_t out=imsCreate(outPath); if(out<0){ fprintf(stderr,"cannot create %s\n",outPath.c_str()); return 1; }
+    int failed=0,made=0;
+    try{
+    const H5Handle lcpl(H5Pcreate(H5P_LINK_CREATE),H5Pclose); H5Pset_create_intermediate_group(lcpl,1);
     bool ok=true;
     for(const char* a : {"ImarisDataSet","ImarisVersion","DataSetInfoDirectoryName","ThumbnailDirectoryName","DataSetDirectoryName"}){
-        if(H5Aexists(ref,a)>0){ hid_t sa=H5Aopen(ref,a,H5P_DEFAULT),t=H5Aget_type(sa),sp=H5Aget_space(sa);
+        if(H5Aexists(ref,a)>0){ const H5Handle sa(H5Aopen(ref,a,H5P_DEFAULT),H5Aclose),t(H5Aget_type(sa),H5Tclose),sp(H5Aget_space(sa),H5Sclose);
             hssize_t n=H5Sget_simple_extent_npoints(sp); std::vector<char> b((size_t)(n>0?n:1)+1,0); ok&=H5Aread(sa,t,b.data())>=0;
-            hid_t da=H5Acreate2(out,a,t,sp,H5P_DEFAULT,H5P_DEFAULT); ok&=da>=0&&H5Awrite(da,t,b.data())>=0; if(da>=0)H5Aclose(da); H5Tclose(t);H5Sclose(sp);H5Aclose(sa); } }
+            const H5Handle da(H5Acreate2(out,a,t,sp,H5P_DEFAULT,H5P_DEFAULT),H5Aclose); ok&=da>=0&&H5Awrite(da,t,b.data())>=0; } }
     { uint32_t one=1; hsize_t d=1; hid_t sp=H5Screate_simple(1,&d,NULL); hid_t a=H5Acreate2(out,"NumberOfDataSets",H5T_STD_U32LE,sp,H5P_DEFAULT,H5P_DEFAULT); ok&=a>=0&&H5Awrite(a,H5T_NATIVE_UINT32,&one)>=0; if(a>=0)H5Aclose(a); H5Sclose(sp); }
     ok&=H5Ocopy(ref,"DataSetInfo",out,"DataSetInfo",H5P_DEFAULT,lcpl)>=0;           // Image, Channel 0, TimeInfo, ... verbatim from part_t0_c0
-    H5Fclose(ref);
-    int failed=0;
+    ref.close();
     for(int c=1;ok&&c<nC;c++){ std::string dst="DataSetInfo/Channel "+std::to_string(c);   // duplicate the Channel-0 template for the other channels
         if(H5Lexists(out,dst.c_str(),H5P_DEFAULT)>0) H5Ldelete(out,dst.c_str(),H5P_DEFAULT);
         if(H5Ocopy(out,"DataSetInfo/Channel 0",out,dst.c_str(),H5P_DEFAULT,lcpl)<0){ fprintf(stderr,"channel %d template copy failed\n",c); failed++; } }
     std::vector<ChannelDisplay> display;   // for the thumbnail: each channel's color and its part's ColorRange
     for(int c=0;ok&&c<nC;c++){ display.push_back(imsChannelDisplay(m.meta,c));
         std::string gp="DataSetInfo/Channel "+std::to_string(c); if(H5Lexists(out,gp.c_str(),H5P_DEFAULT)<=0) continue;
-        hid_t g=H5Gopen2(out,gp.c_str(),H5P_DEFAULT);                        // per-channel name/wavelengths/color/range
+        const H5Handle g(H5Gopen2(out,gp.c_str(),H5P_DEFAULT),H5Gclose);     // per-channel name/wavelengths/color/range
         ok&=setChannelMeta(g,m.meta,c);
         std::string cr=partColorRange(partDir,c); if(!cr.empty()) ok&=setStrAttrOW(g,"ColorRange",cr);
-        if(!cr.empty()) sscanf(cr.c_str(),"%f %f",&display.back().rangeMin,&display.back().rangeMax);
-        H5Gclose(g); }
+        if(!cr.empty()) sscanf(cr.c_str(),"%f %f",&display.back().rangeMin,&display.back().rangeMax); }
     if(ok&&H5Lexists(out,"DataSetInfo/TimeInfo",H5P_DEFAULT)>0) ok&=H5Ldelete(out,"DataSetInfo/TimeInfo",H5P_DEFAULT)>=0;  // rebuild TimeInfo for nT (part had 1)
     if(ok) ok&=writeTimeInfo(out,m.meta,lcpl,iota0(nT));                   // the manifest's time stamps, as the converter writes them
-    if(ok&&h5PathExists(out,"/DataSetInfo/Image")){ hid_t g=H5Gopen2(out,"DataSetInfo/Image",H5P_DEFAULT);
-        ok&=g>=0&&setStrAttrOW(g,"RecordingDate",imsmeta::timeString(m.meta.times[0])); if(g>=0) H5Gclose(g); }
+    if(ok&&h5PathExists(out,"/DataSetInfo/Image")){ const H5Handle g(H5Gopen2(out,"DataSetInfo/Image",H5P_DEFAULT),H5Gclose);
+        ok&=g>=0&&setStrAttrOW(g,"RecordingDate",imsmeta::timeString(m.meta.times[0])); }
     if(ok){ hid_t g=H5Gcreate2(out,"DataSet",lcpl,H5P_DEFAULT,H5P_DEFAULT); ok&=g>=0; if(g>=0) H5Gclose(g); }
-    int made=0;
     for(int r=0;ok&&r<nR;r++)for(int t=0;t<nT;t++)for(int c=0;c<nC;c++){
         std::string linkPath="/DataSet/ResolutionLevel "+std::to_string(r)+"/TimePoint "+std::to_string(t)+"/Channel "+std::to_string(c);
         std::string target="/DataSet/ResolutionLevel "+std::to_string(r)+"/TimePoint 0/Channel 0";
         std::string pf=(partRel.empty()?std::string():partRel+"/")+partName(t,c);
         if(H5Lcreate_external(pf.c_str(),target.c_str(),out,linkPath.c_str(),lcpl,H5P_DEFAULT)<0) failed++; else made++; }
     if(ok&&!failed){   // the thumbnail, from the parts' voxels; the extent from the copied /DataSetInfo/Image
-        float ext[3]={0,0,0}; hid_t ig=H5Lexists(out,"DataSetInfo/Image",H5P_DEFAULT)>0?H5Gopen2(out,"DataSetInfo/Image",H5P_DEFAULT):-1;
+        float ext[3]={0,0,0}; const H5Handle ig(H5Lexists(out,"DataSetInfo/Image",H5P_DEFAULT)>0?H5Gopen2(out,"DataSetInfo/Image",H5P_DEFAULT):-1,H5Gclose);
         if(ig>=0){ for(int a=0;a<3;a++){ const std::string k=std::to_string(a);
-                ext[a]=strtof(readStrAttr(ig,("ExtMax"+k).c_str()).c_str(),NULL)-strtof(readStrAttr(ig,("ExtMin"+k).c_str()).c_str(),NULL); }
-            H5Gclose(ig); }
+                ext[a]=strtof(readStrAttr(ig,("ExtMax"+k).c_str()).c_str(),NULL)-strtof(readStrAttr(ig,("ExtMin"+k).c_str()).c_str(),NULL); } }
         s=writePartsThumbnail(out,partDir,sizes,ext,display);
     }
-    H5Pclose(lcpl);
     if(!ok) s=Status::fail("cannot write the link file's metadata (HDF5 error above)");
     else if(failed) s=Status::fail(std::to_string(failed)+" channel copies or external links failed (HDF5 error above)");
+    }catch(...){ s=caught(); }
     if(finishOutput(out,outPath,s)) return 1;
     printf("linkparts -> %s: %d levels x %d tp x %d ch = %d external links (%d failed); DataSetInfo assembled from parts\n",
            outPath.c_str(),nR,nT,nC,made,failed);

@@ -1,10 +1,13 @@
 // A call that runs out of memory: readIms, writeVolumes (with ImarisWriter), clusterPlan, clusterTask, monoPlace,
-// clusterStatus and clusterFinish with one memory allocation after the other failing (the first, the second, ... of
-// the call, on whichever thread it is, until the call gets by without it), and then with every large one failing from
-// the first, the second, ... of them on, as when the memory stays short. Each time the call must
-//   - return, with an error (or without one, where the library can do without that memory), and not end the program or
-//     hang;
-//   - leave no file descriptor, no HDF5 object, no thread and no staged part behind;
+// clusterStatus, monoStatus, clusterFinish, the commands combineone, link and linkparts, the single file's claims and
+// writer, and ImarisWriter's memory manager and thread pool, with one memory allocation after the other failing (the
+// first, the second, ... of the call, on whichever thread it is, until the call gets by without it), and then with every
+// large one failing from the first, the second, ... of them on, as when the memory stays short. Each time the call must
+//   - return, with an error that doesn't blame a file, or without one, where the library can do without that memory (a
+//     thread that cannot start leaves its work to the others): then with the result and the file of a run in which
+//     nothing failed; and not end the program or hang;
+//   - leave no file descriptor, no HDF5 object, no thread, no large piece of memory, no staged part and no incomplete
+//     file behind;
 //   - do its work when it is called again, in the same work folder, and write the same file as a run in which nothing
 //     failed.
 // The cluster steps go through a uint16 and a float32 series and through tiles in both stores.
@@ -36,10 +39,17 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+#ifdef __linux__
+#include <malloc.h>
+#endif
 
 #include <omp.h>
 
 #include "mono.h"
+#include "monoclaim.h"
+#include "monovfd.h"
+#include "bpMemoryManager.h"        // ImarisWriter's
+#include "bpThreadPool.h"
 #include "parallel.h"
 #include "parallelimariswriter.h"
 #include "zarr.h"                // cpp-zarr
@@ -58,8 +68,10 @@ static void check(bool ok, const std::string& what){
 // ---------------- allocations that fail ----------------
 // These replace the C++ library's in this program (the core and HDF5 are linked into it).
 static std::atomic<long> gFailAllocation{0};   // n: the nth from now throws bad_alloc; 0 or less: none
-static bool gLasting = false;                  // the nth large one from now and every large one after it
-static std::atomic<long> gLargeOnes{0};        // those there were (gLasting)
+enum Fail { ONE, NODES, LASTING };             // the nth; the nth of 400 to 1023 bytes (the nodes of the lists of a
+static Fail gFail = ONE;                       // thread pool or a memory manager); the nth large one and every one after it
+static std::atomic<long> gLargeOnes{0};        // those there were (LASTING)
+static std::atomic<long> gLargeHeld{0};        // large ones that aren't freed (Linux)
 static const std::size_t LARGE = 1024;         // bytes
 static long gFailing = 0;                      // the n of the run, and its call (for the message of one that ends the
 static std::string gCall;                      // program)
@@ -82,10 +94,20 @@ static bool counted(const void*){ return true; }
 #endif
 static void* allocate(std::size_t n, const void* caller){
     if(gFailAllocation.load(std::memory_order_relaxed) > 0 && counted(caller)){
-        if(gLasting){ if(n >= LARGE && ++gLargeOnes >= gFailAllocation) return NULL; }
-        else if(gFailAllocation.fetch_sub(1) == 1) return NULL;
+        if(gFail == LASTING){ if(n >= LARGE && ++gLargeOnes >= gFailAllocation) return NULL; }
+        else if((gFail == ONE || (n >= 400 && n < LARGE)) && gFailAllocation.fetch_sub(1) == 1) return NULL;
     }
-    return std::malloc(n ? n : 1);
+    void* p = std::malloc(n ? n : 1);
+#ifdef __linux__
+    if(p && malloc_usable_size(p) >= LARGE) gLargeHeld.fetch_add(1, std::memory_order_relaxed);
+#endif
+    return p;
+}
+static void release(void* p){
+#ifdef __linux__
+    if(p && malloc_usable_size(p) >= LARGE) gLargeHeld.fetch_sub(1, std::memory_order_relaxed);
+#endif
+    std::free(p);
 }
 static void* allocateOrThrow(std::size_t n, const void* caller){
     void* p = allocate(n, caller);
@@ -96,10 +118,10 @@ REPLACED void* operator new(std::size_t n){ return allocateOrThrow(n, CALLER); }
 REPLACED void* operator new[](std::size_t n){ return allocateOrThrow(n, CALLER); }
 REPLACED void* operator new(std::size_t n, const std::nothrow_t&) noexcept { return allocate(n, CALLER); }
 REPLACED void* operator new[](std::size_t n, const std::nothrow_t&) noexcept { return allocate(n, CALLER); }
-REPLACED void operator delete(void* p) noexcept { std::free(p); }
-REPLACED void operator delete[](void* p) noexcept { std::free(p); }
-REPLACED void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-REPLACED void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+REPLACED void operator delete(void* p) noexcept { release(p); }
+REPLACED void operator delete[](void* p) noexcept { release(p); }
+REPLACED void operator delete(void* p, std::size_t) noexcept { release(p); }
+REPLACED void operator delete[](void* p, std::size_t) noexcept { release(p); }
 
 static void terminated(){
     gFailAllocation = 0;
@@ -147,41 +169,66 @@ struct Sweep {
     long every = EACH;                               // n steps by 1 + n/every
     int least = 1;                                   // failed calls there must be
     int leastLarge = 1;                              // and with the large ones failing
+    int leastGotBy = 0;                              // calls that must do without the memory, when one allocation fails
+    bool nodes = false;                              // also with the nodes of lists failing
 };
+static bool gGotBy = false;   // the call of this run did its work though an allocation failed
 // A first run in which nothing fails has begun and ended before (threads that stay, such as OpenMP's, are there then).
-static void sweep(const Sweep& s, bool lasting){
+static void sweep(const Sweep& s, Fail kind){
     const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
-    int failed = 0, runs = 0, calm = 0;
-    gCall = s.name + (lasting ? ", every large one from there on" : "");
+    int failed = 0, runs = 0, calm = 0, gotBy = 0;
+    gCall = s.name + (kind == LASTING ? ", every large one from there on" : kind == NODES ? ", nodes of lists" : "");
     for(long n = 1; calm < 2; n += 1 + n/s.every){   // the number of allocations can differ by some from run to run
         s.begin();
         const int descriptors = openDescriptors(), before = threads();
         const ssize_t handles = openHandles();
-        gFailing = n; gLasting = lasting; gLargeOnes = 0; gFailAllocation = n;
+        const long held = gLargeHeld;
+        gFailing = n; gFail = kind; gLargeOnes = 0; gFailAllocation = n;
         const piw::Status r = s.call();
-        const bool threw = lasting ? gLargeOnes >= n : gFailAllocation <= 0;
+        const bool threw = kind == LASTING ? gLargeOnes >= n : gFailAllocation <= 0;
         gFailAllocation = 0;
-        ++runs; failed += !r.ok(); calm = threw ? 0 : calm + 1;
+        ++runs; failed += !r.ok(); calm = threw ? 0 : calm + 1; gGotBy = threw && r.ok(); gotBy += gGotBy;
         const std::string what = gCall + ", allocation " + std::to_string(n) + ": ";
         check(r.ok() || threw, what + "an error though none failed: " + r.message);
         check(r.ok() || !r.message.empty(), what + "an error without a message");
+        check(r.message.find("invalid ") == std::string::npos, what + "the error blames a file: " + r.message);
         const int left = openDescriptors() - descriptors;
         check(left == 0, what + std::to_string(left) + " descriptors left open (" + r.message + ")");
         check(openHandles() == handles, what + "HDF5 objects left open (" + r.message + ")");
         check(threadsGone(before), what + "threads left (" + r.message + ")");
+        check(gLargeHeld <= held, what + std::to_string(gLargeHeld - held) + " large pieces of memory left (" + r.message + ")");
         const std::string wrong = s.after();
         check(wrong.empty(), what + wrong + " (" + r.message + ")");
         if(gFailures > 20){ std::printf("  %s: stopped at allocation %ld\n", gCall.c_str(), n); break; }
     }
-    std::printf("  %s: %d of %d calls ended by a failed allocation, %.1f s\n", gCall.c_str(), failed, runs,
+    std::printf("  %s: %d of %d calls ended by a failed allocation, %d got by one, %.1f s\n", gCall.c_str(), failed, runs, gotBy,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     std::fflush(stdout);
-    check(failed >= (lasting ? s.leastLarge : s.least), gCall + ": too few failed allocations");
+    if(kind == NODES) return;   // where the C++ library's nodes have another size there are none
+    check(failed >= (kind == LASTING ? s.leastLarge : s.least), gCall + ": too few failed allocations");
+    check(kind == LASTING || gotBy >= s.leastGotBy, gCall + ": only " + std::to_string(gotBy) + " calls did without the memory");
 }
 static void sweep(const Sweep& s){
     if(s.name.compare(0, gOnly.size(), gOnly) != 0) return;
-    sweep(s, false);
-    sweep(s, true);
+    sweep(s, ONE);
+    if(s.nodes) sweep(s, NODES);
+    sweep(s, LASTING);
+}
+
+// Whether out is the reference ("" = yes). For float32, ImarisWriter's histograms of the levels above 0 depend on the
+// order in which its threads finish: they, and nothing else, may differ.
+static std::string otherFile(const fs::path& reference, const fs::path& out, bool isFloat){
+    ImsCompareReport report;
+    ImsCompareOptions compare;
+    compare.threads = 2;
+    if(imsCompare(reference, out, report, compare)) return "";
+    if(!report.error.empty() || report.datasets == 0) return "not compared with the reference: " + report.error;
+    for(const std::string& d : report.differences){
+        const size_t level = d.find("ResolutionLevel ");
+        const bool allowed = isFloat && d.find("Histogram") != std::string::npos && level != std::string::npos && std::atoi(d.c_str() + level + 16) >= 1;
+        if(!allowed) return "not the file of a run without failures: " + d;
+    }
+    return report.thumbnail.empty() ? "" : "not the file of a run without failures: " + report.thumbnail[0];
 }
 
 // ---------------- data ----------------
@@ -234,29 +281,77 @@ static void readPart(const fs::path& work){
     check(out == v, "readIms after the failures: other voxels than the file's");
 }
 
-// A small float32 image, which ImarisWriter writes: one chunk a level, so that every allocation is soon through.
-static void writePart(const fs::path& work){
-    std::vector<float> v = volume<float>(0);
-    const fs::path out = work/"write.ims";
+// A function of the library that throws or gives an error text.
+static piw::Status asStatus(const std::function<bool(std::string*)>& f){
+    std::string e;
+    try{ return f(&e) ? piw::Status() : piw::Status(piw::Code::Internal, e); }
+    catch(const std::exception& x){ return piw::Status(piw::Code::Internal, x.what()); }
+}
+// ImarisWriter's memory manager: 100 blocks are taken, and returned to its list by their destructors, which must do
+// without memory for the list. And its thread pool: 100 tasks, whose callbacks are called when all have finished, and
+// one of which throws; a thread that finished a task has nobody to give an exception to.
+static void partsOfImarisWriter(){
+    Sweep s;
+    s.name = "memory manager"; s.least = 50; s.leastGotBy = 2;
+    s.call = [&]{ return asStatus([&](std::string*){
+        bpMemoryManager<bpUInt8> manager;
+        std::vector<bpMemoryBlock<bpUInt8> > blocks;
+        blocks.reserve(100);
+        for(int i = 0; i < 100; ++i) blocks.push_back(manager.GetMemory(2000));
+        return true; }); };
+    sweep(s);
+
+    std::atomic<int> tasks{0};
+    int callbacks = 0;
+    bool ok = false;
+    s = Sweep();
+    s.name = "thread pool"; s.least = 50; s.leastLarge = 0;
+    s.begin = [&]{ tasks = callbacks = 0; };
+    s.call = [&]{
+        const piw::Status r = asStatus([&](std::string* e){
+            bpThreadPool pool(2);
+            for(int i = 0; i < 100; ++i) pool.Run([&tasks]{ if(++tasks == 50) throw bpError("50"); }, [&callbacks]{ ++callbacks; });
+            pool.WaitAll();
+            try{ pool.CallFinishedCallbacks(); }
+            catch(const bpError& x){ return std::strcmp(x.what(), "50") == 0; }
+            *e = "no error";
+            return false; });
+        ok = r.ok();
+        return r; };
+    s.after = [&]{ return ok && (tasks != 100 || callbacks != 100) ? std::string("tasks or callbacks left out") : std::string(); };
+    sweep(s);
+}
+
+// float32 images, which ImarisWriter writes. small: one chunk a level, so that every allocation is soon through; else
+// some chunks a level, handed over in many pieces: many tasks for the thread pools.
+static void writePart(const fs::path& work, bool small){
+    const uint64_t size[3] = {small ? 40u : 128u, small ? 36u : 128u, small ? 20u : 36u};
+    const std::vector<float> v = volume<float>(0);
+    const fs::path out = work/"write.ims", reference = work/"reference.ims";
     piw::WriteOptions o;
     o.outputFile = out.string(); o.dataType = piw::DataType::Float32; o.numThreads = 2;
-    o.size[0] = 40; o.size[1] = 36; o.size[2] = 20;
+    o.startTime = "2026-01-01 00:00:00";   // else the clock's
     piw::Volume x;
-    x.data = v.data(); x.stride[0] = 1; x.stride[1] = 40; x.stride[2] = 40*36;
+    x.data = v.data(); x.stride[0] = 1; x.stride[1] = X; x.stride[2] = X*Y;
+    for(int a = 0; a < 3; ++a) o.size[a] = size[a];
+    if(!small){ o.hasBlockSize = true; for(int a = 0; a < 3; ++a) o.blockSize[a] = 16; }
     const std::vector<piw::Volume> volumes(1, x);
     mustBeOk(piw::writeVolumes(o, volumes), "writeVolumes");
-    fs::remove(out);
+    fs::rename(out, reference);
     bool ok = false;
     Sweep s;
-    s.name = "writeVolumes"; s.least = 50;
+    s.name = "writeVolumes"; s.least = 50; s.nodes = !small;
+    if(!small && !gLong) s.every = 100;
     s.call = [&]{ const piw::Status r = piw::writeVolumes(o, volumes); ok = r.ok(); return r; };
     s.after = [&]{
-        if(!ok) return std::string(fs::is_empty(work) ? "" : "a file left");
-        const piw::Status r = piw::verifyIms(out.string());
+        if(!ok){ for(const fs::directory_entry& e : fs::directory_iterator(work)) if(e.path() != reference) return "left " + e.path().filename().string(); return std::string(); }
+        const std::string wrong = gGotBy ? otherFile(reference, out, true) : "";
         fs::remove(out);
-        return r.ok() ? std::string() : "a file that is not whole: " + r.message; };
+        return wrong; };
     sweep(s);
     mustBeOk(piw::writeVolumes(o, volumes), "writeVolumes after the failures");
+    const std::string wrong = otherFile(reference, out, true);
+    check(wrong.empty(), "writeVolumes after the failures: " + wrong);
 }
 
 #ifndef _WIN32
@@ -280,19 +375,95 @@ static void copyFolder(const fs::path& from, const fs::path& to){
     }
 }
 
+// A command of the program, in this process, without what it prints; its output.
+static piw::Status command(const std::vector<std::string>& args){
+    std::fflush(stdout);
+    const int null = open("/dev/null", O_WRONLY), out = dup(1), err = dup(2);
+    dup2(null, 1); dup2(null, 2);
+    char* argv[8];   // no vector: only the command's own allocations are to fail
+    int argc = 0;
+    for(const std::string& a : args) argv[argc++] = const_cast<char*>(a.c_str());
+    const int rc = piw::runCli(argc, argv);
+    std::fflush(stdout);
+    dup2(out, 1); dup2(err, 2);
+    close(null); close(out); close(err);
+    return rc ? piw::Status(piw::Code::Internal, "exit status") : piw::Status();
+}
+// The packs store's other outputs: a file a part (combineone), and the links to them.
+static void linksPart(const fs::path& work, const std::string& folder){
+    const fs::path parts = work/"parts", out = work/"links.ims", reference = work/"links_reference.ims";
+    fs::create_directories(parts);
+    for(int c = 0; c < 2; ++c)
+        mustBeOk(command({"parallelimariswriter", "combineone", folder, "0", std::to_string(c), (parts/("part_t0_c" + std::to_string(c) + ".ims")).string()}), "combineone");
+    const std::vector<std::vector<std::string> > commands = {
+        {"parallelimariswriter", "combineone", folder, "0", "1", out.string()},
+        {"parallelimariswriter", "link", folder, out.string(), "parts"},
+        {"parallelimariswriter", "linkparts", folder, out.string(), "parts"}};
+    for(const std::vector<std::string>& args : commands){
+        mustBeOk(command(args), args[1].c_str());
+        fs::rename(out, reference);
+        bool ok = false;
+        Sweep s;
+        s.name = args[1]; s.least = 50;
+        s.begin = [&]{ fs::remove(out); };
+        s.call = [&]{ const piw::Status r = command(args); ok = r.ok(); return r; };
+        s.after = [&]{ return !ok ? std::string(fs::exists(out) ? "a file left" : "") : gGotBy ? otherFile(reference, out, false) : std::string(); };
+        sweep(s);
+        fs::remove(out);
+        mustBeOk(command(args), (args[1] + " after the failures").c_str());
+        const std::string wrong = otherFile(reference, out, false);
+        check(wrong.empty(), args[1] + " after the failures: " + wrong);
+    }
+}
+// The list of the single file's claims, and a blob written by 4 threads: a thread that cannot start leaves its writes
+// to the others.
+static void claimsPart(const std::string& claims, const fs::path& blob){
+    std::vector<MonoClaim> list, list0;
+    const auto read = [&](std::vector<MonoClaim>& v){
+        return asStatus([&](std::string* e){ MonoClaims c; bool sealed; return c.open(claims, "", e) && c.list(v, &sealed, e); }); };
+    mustBeOk(read(list0), "the claims");
+    Sweep s;
+    s.name = "claims"; s.least = 5; s.leastLarge = 0;
+    s.begin = [&]{ list.clear(); };
+    bool blamed = false;
+    s.call = [&]{ const piw::Status r = read(list); blamed = !r.ok() && r.message.find("bad_alloc") == std::string::npos; return r; };
+    s.after = [&]{
+        if(blamed) return std::string("the error blames the claims");
+        bool same = list.size() == list0.size();
+        for(size_t i = 0; same && i < list.size(); ++i) same = list[i].owner == list0[i].owner && list[i].offset == list0[i].offset && list[i].size == list0[i].size;
+        return gGotBy && !same ? std::string("other claims") : std::string(); };
+    sweep(s);
+
+    std::vector<uint8_t> data(200000);
+    for(size_t i = 0; i < data.size(); ++i) data[i] = (uint8_t)(i*7 + i/251);
+    s = Sweep();
+    s.name = "blob"; s.least = 5; s.leastLarge = 0; s.leastGotBy = 3;
+    s.begin = [&]{ fs::remove(blob); };
+    s.call = [&]{ return asStatus([&](std::string* e){ MonoBlobWriter w;
+        return w.open(blob.string(), MONO_RAW_BEGIN, mono_round_up(data.size()), 4, e, 16384) && w.append(data.data(), data.size(), e) && w.finish(e); }); };
+    s.after = [&]{
+        if(!gGotBy) return std::string();
+        std::vector<uint8_t> got(data.size());
+        FILE* f = std::fopen(blob.string().c_str(), "rb");
+        const bool same = f && std::fseek(f, (long)MONO_RAW_BEGIN, SEEK_SET) == 0 && std::fread(got.data(), 1, got.size(), f) == got.size() && got == data;
+        if(f) std::fclose(f);
+        return std::string(same ? "" : "other bytes than were written"); };
+    sweep(s);
+}
+
 // kind: series or tiles; store: the tiles' store
 static void clusterPart(const fs::path& work, const std::string& kind, const std::string& store, bool isFloat){
     const bool tiles = kind == "tiles";
-    const int nT = tiles || isFloat ? 1 : 2;
+    const int nT = tiles || isFloat ? 1 : 2, nC = store == "packs" ? 2 : 1;
     piw::ClusterPlanOptions o;
     const fs::path wd = work/"wd", saved = work/"saved", stage = work/"stage", in = work/"in", reference = work/"reference.ims", out = wd/"output.ims";
     const std::string folder = wd.string();   // made here: in the calls whose allocations fail it would be one of them
     fs::create_directories(in);
-    o.workdir = folder; o.kind = kind; o.convert.reader = "zarr"; o.convert.numThreads = 2; o.convert.files.resize(1);
-    for(int t = 0; t < nT; ++t){
-        const fs::path z = in/("t" + std::to_string(t) + ".zarr");
-        if(isFloat) writeZarr(z, volume<float>(t), "<f4"); else writeZarr(z, volume<uint16_t>(t), "<u2");
-        o.convert.files[0].push_back(z.string());
+    o.workdir = folder; o.kind = kind; o.convert.reader = "zarr"; o.convert.numThreads = 2; o.convert.files.resize((size_t)nC);
+    for(int c = 0; c < nC; ++c) for(int t = 0; t < nT; ++t){
+        const fs::path z = in/("c" + std::to_string(c) + "t" + std::to_string(t) + ".zarr");
+        if(isFloat) writeZarr(z, volume<float>(t), "<f4"); else writeZarr(z, volume<uint16_t>(nT*c + t), "<u2");
+        o.convert.files[(size_t)c].push_back(z.string());
     }
     for(int a = 0; a < 3; ++a){ o.convert.voxelSize[a] = 1; o.convert.blockSize[a] = 32; o.tileSize[a] = 64; }
     if(tiles){ o.store = store; o.chunkBytes = 32768; o.tilesPerTask = 2; }
@@ -335,7 +506,17 @@ static void clusterPart(const fs::path& work, const std::string& kind, const std
         s.every = gLong ? EACH : tiles ? 100 : isFloat ? 12 : 25;
         s.begin = [&]{ const std::vector<long> m = missing(g.name); if(std::find(m.begin(), m.end(), 0L) == m.end()) copyFolder(saved, wd); };
         s.call = [&]{ return piw::clusterTask(folder, g.name, 0, to); };
-        s.after = staged;
+        s.after = [&, g]{   // a task that got by: the file made with it is the reference
+            const std::string left = staged();
+            if(!left.empty() || !gGotBy) return left;
+            bool from = false;
+            for(const piw::ClusterStage& h : plan.stages){
+                const bool same = h.name == g.name;
+                from = from || same;
+                if(from) for(long i = same ? 1 : 0; i < h.tasks; ++i) mustBeOk(piw::clusterTask(folder, h.name, i, to), "the other tasks");
+            }
+            const piw::Status f = finish();
+            return f.ok() ? otherFile(reference, out, isFloat) : "a finish that fails: " + f.message; };
         sweep(s);
         if(!tiles){   // the placing alone, every allocation
             piw::ConvertOptions c = o.convert;
@@ -352,27 +533,49 @@ static void clusterPart(const fs::path& work, const std::string& kind, const std
         check(missing(g.name).empty(), g.name + ": tasks missing after the failures");
     }
 
-    s = Sweep();
-    piw::ClusterStatus st;
-    s.name = "clusterStatus"; s.least = 50; s.leastLarge = 0;   // a float32 series: it has no large ones
-    s.call = [&]{ st = piw::ClusterStatus(); return piw::clusterStatus(folder, st); };
-    sweep(s);
-
     copyFolder(wd, saved);
+    if(!tiles || store == "mono") claimsPart(folder + "/mono", work/"blob");
+    const auto counts = [](const piw::ClusterStatus& st){
+        std::string k;
+        for(const piw::ClusterStageStatus& g : st.stages){ k += g.name + ":"; for(long i : g.missing) k += std::to_string(i) + ","; }
+        return k; };
+    for(int gone = 0; gone < 2; ++gone){   // every task done, and all but one
+        if(gone) for(const fs::directory_entry& e : fs::recursive_directory_iterator(wd))
+            if(e.path().extension() == ".idx" || e.path().extension() == ".pack"){ fs::remove(e.path()); break; }
+        piw::ClusterStatus st, st0;
+        mustBeOk(piw::clusterStatus(folder, st0), "clusterStatus");
+        s = Sweep();
+        s.name = "clusterStatus"; s.least = 50; s.leastLarge = 0;   // a float32 series: it has no large ones
+        s.call = [&]{ st = piw::ClusterStatus(); return piw::clusterStatus(folder, st); };
+        s.after = [&]{ return gGotBy && counts(st) != counts(st0) ? "another status: " + counts(st) : std::string(); };
+        sweep(s);
+        if(store == "packs") continue;
+        piw::MonoProgress p, p0;
+        mustBeOk(piw::monoStatus(folder, p0), "monoStatus");
+        check(p0.missing.size() == (size_t)gone, "monoStatus: other tasks done than there are");
+        s = Sweep();
+        s.name = "monoStatus"; s.least = 5; s.leastLarge = 0;
+        // the tiles: 15 threads whose start fails, more or less, since the threads that run allocate between the starts
+        s.leastGotBy = tiles ? 5 : 0;
+        s.call = [&]{ p = piw::MonoProgress(); return piw::monoStatus(folder, p); };
+        s.after = [&]{ return !gGotBy || (p.placed == p0.placed && p.missing == p0.missing && p.sealed == p0.sealed && p.finished == p0.finished
+                              && p.claimedBytes == p0.claimedBytes) ? std::string() : std::string("another progress"); };
+        sweep(s);
+    }
+    copyFolder(saved, wd);
+    if(store == "packs") linksPart(work, folder);
+
     s = Sweep();
     s.name = "clusterFinish"; s.least = 50;
     if(tiles && !gLong) s.every = 100;
     s.begin = [&]{ if(fs::exists(out)) copyFolder(saved, wd); };
     s.call = finish;
+    s.after = [&]{ return gGotBy ? otherFile(reference, out, isFloat) : std::string(); };
     sweep(s);
     if(fs::exists(out)) copyFolder(saved, wd);
     mustBeOk(finish(), "clusterFinish after the failures");
-    ImsCompareReport report;
-    ImsCompareOptions compare;
-    compare.threads = 2;
-    const bool same = imsCompare(reference, out, report, compare);
-    check(same, "after the failures: not the file of a run without them");
-    if(!same) imsPrintReport(report, stdout, 10);
+    const std::string wrong = otherFile(reference, out, isFloat);
+    check(wrong.empty(), "after the failures: " + wrong);
 }
 #endif
 
@@ -385,7 +588,8 @@ int main(int argc, char** argv){
     if(const char* e = std::getenv("PIW_MEMORYTEST_LONG")) gLong = std::strcmp(e, "1") == 0;
     const std::vector<Part> parts = {
         {"read", readPart},
-        {"write", writePart},
+        {"write", [](const fs::path& w){ writePart(w, true); }},
+        {"write many", [](const fs::path& w){ writePart(w, false); partsOfImarisWriter(); }},
 #ifndef _WIN32
         {"series uint16", [](const fs::path& w){ clusterPart(w, "series", "", false); }},
         {"series float32", [](const fs::path& w){ clusterPart(w, "series", "", true); }},

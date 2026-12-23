@@ -78,7 +78,8 @@ Status readMonoManifest(const std::string& wd,MonoManifest& m){
         m.store=j.value("store",std::string()); m.kind=j.value("kind",std::string());
         if((hasMeta=j.contains("metadata"))){ imscore::Status ms=imscore::readMetadataJson(j["metadata"],m.nC,m.nT,m.meta);
             if(!ms.ok()) return Status(Code::InvalidArgument,p+": "+ms.message); }
-    }catch(const std::exception& e){ return Status(Code::InvalidArgument,"invalid "+p+": "+e.what()); }
+    }catch(const std::bad_alloc&){ throw; }   // not the file's fault: the caller reports it
+    catch(const std::exception& e){ return Status(Code::InvalidArgument,"invalid "+p+": "+e.what()); }
     if(m.nT<1||m.nC<1) return Status(Code::InvalidArgument,p+" needs timepoints >= 1 and channels >= 1");
     for(int a=0;a<3;a++) if(!(m.vox[a]>0)||!std::isfinite(m.vox[a])) return Status(Code::InvalidArgument,p+" has a voxel size that is not > 0");
     if(!hasMeta){ std::string e=resolveMonoMetadata(piw::MonoInitOptions(),m.nT,m.nC,m.meta); if(!e.empty()) return Status(Code::InvalidArgument,p+": "+e); }
@@ -103,8 +104,8 @@ int preadAll(int fd,void* buf,size_t n,uint64_t off){   // 0, or an errno (EIO f
 }
 bool exists(const std::string& p){ struct stat st; return stat(p.c_str(),&st)==0; }
 struct FdGuard { int fd; explicit FdGuard(int f):fd(f){} ~FdGuard(){ if(fd>=0) close(fd); } FdGuard(const FdGuard&)=delete; FdGuard& operator=(const FdGuard&)=delete; };
-// Runs fn(worker) on n threads (the caller's thread is worker 0); exceptions, and a thread that cannot start, become a
-// message.
+// Runs fn(worker) on n threads (the caller's thread is worker 0); fn's exceptions become a message. The workers share
+// their work through a counter, so a thread that cannot start leaves its part to the others, and is no error.
 template<class Fn> std::string runThreads(int n,Fn fn){
     std::mutex mu; std::string err;
     auto failed=[&](const char* what){   // the short text needs no memory
@@ -112,8 +113,7 @@ template<class Fn> std::string runThreads(int n,Fn fn){
     auto body=[&](int w){ try{ fn(w); }catch(const std::exception& e){ failed(e.what()); }catch(...){ failed("unknown error"); } };
     std::vector<std::thread> th;
     // reserved first: a push_back that throws would destroy a running thread, which ends the program
-    try{ th.reserve((size_t)std::max(n,1)); for(int w=1;w<n;w++) th.push_back(std::thread(body,w)); }
-    catch(const std::exception& e){ failed(e.what()); }
+    try{ th.reserve((size_t)std::max(n,1)); for(int w=1;w<n;w++) th.push_back(std::thread(body,w)); }catch(...){}
     body(0);
     for(size_t i=0;i<th.size();i++) th[i].join();
     return err;
@@ -155,7 +155,8 @@ bool parseLayout(const std::vector<uint8_t>& b,std::vector<MonoIdxLevel>& lv,std
             for(int a=0;a<3;a++){ l.size[a]=e["size"][a].get<uint64_t>(); l.chunk[a]=e["chunk"][a].get<uint32_t>(); l.grid[a]=e["grid"][a].get<uint32_t>(); }
             l.nChunks=(uint64_t)l.grid[0]*l.grid[1]*l.grid[2];
             lv.push_back(l); }
-    }catch(const std::exception& e){ *err=e.what(); return false; }
+    }catch(const std::bad_alloc&){ throw; }   // not the file's fault: the caller reports it
+    catch(const std::exception& e){ *err=e.what(); return false; }
     if(lv.empty()){ *err="no levels"; return false; }
     return true;
 }
@@ -489,7 +490,8 @@ Status readFloatHist(const std::string& p,const std::vector<MonoIdxLevel>& geo,s
             v.min=x.at("min").get<std::string>(); v.max=x.at("max").get<std::string>(); v.bins=x.at("bins").get<std::vector<uint64_t> >();
             if((v.has1024=x.contains("bins1024"))){ v.min1024=x.at("min1024").get<std::string>(); v.max1024=x.at("max1024").get<std::string>(); v.bins1024=x.at("bins1024").get<std::vector<uint64_t> >(); }
             h.push_back(v); }
-    }catch(const std::exception& x){ return Status(Code::ReadFailed,"invalid "+p+": "+x.what()); }
+    }catch(const std::bad_alloc&){ throw; }   // not the file's fault: the caller reports it
+    catch(const std::exception& x){ return Status(Code::ReadFailed,"invalid "+p+": "+x.what()); }
     if(h.size()!=geo.size()) return Status(Code::ReadFailed,p+" has "+u64s(h.size())+" levels, the layout "+u64s(geo.size()));
     for(size_t r=0;r<h.size();r++) if(!countsLevel(h[r].bins,geo[r])||(h[r].has1024&&!countsLevel(h[r].bins1024,geo[r])))
         return Status(Code::ReadFailed,p+": the histograms of level "+u64s(r)+" do not count its "+u64s(voxelsOf(geo[r]))+" voxels");
@@ -660,11 +662,15 @@ Status monoPlace(const MonoPlaceOptions& o,MonoPlaceResult* result) noexcept{
         if(err.empty()&&!batches.empty()){ double a=seconds(); err=decodeBatch(batches[0],buf[0].data()); tDecode+=seconds()-a; }
         for(size_t b=1;err.empty()&&b<=batches.size();b++){
             bool appended=true; std::string appendErr; const uint8_t* src=buf[(b-1)%2].data(); size_t n=(size_t)batches[b-1].bytes;
-            std::thread app([&writer,&appended,&appendErr,src,n](){
-                try{ appended=writer.append(src,n,&appendErr); }catch(...){ appended=false; appendErr="out of memory"; } });   // a text short enough to need none
+            const auto append=[&writer,&appended,&appendErr,src,n](){   // the texts here are short enough to need no memory
+                try{ appended=writer.append(src,n,&appendErr); }
+                catch(const std::exception& x){ appended=false; try{ appendErr=x.what(); }catch(...){ appendErr="out of memory"; } }
+                catch(...){ appended=false; appendErr="unknown error"; } };
+            std::thread app;
             struct Join { std::thread& t; ~Join(){ if(t.joinable()) t.join(); } } joined={app}; (void)joined;   // also when decodeBatch throws
+            try{ app=std::thread(append); }catch(...){ append(); }   // no thread: here
             if(b<batches.size()){ double a=seconds(); err=decodeBatch(batches[b],buf[b%2].data()); tDecode+=seconds()-a; }
-            app.join();
+            if(app.joinable()) app.join();
             if(!appended&&err.empty()) err=appendErr;
         }
         if(err.empty()&&!writer.finish(&e)) err=e;
@@ -740,7 +746,7 @@ Status monoStatus(const std::string& workdir,MonoProgress& p) noexcept{
             const std::vector<TileId> all=allTiles(im); std::vector<char> have(all.size(),0); std::atomic<size_t> next(0);
             const std::string x=runThreads(16,[&](int){ for(;;){ size_t i=next.fetch_add(1); if(i>=all.size()) break; const TileId& x=all[i];
                 have[i]=exists(imscore::tileIdxName(wd+"/chunks",x.r,x.c,x.t,x.tile)); } });
-            if(!x.empty()) return Status(Code::Internal,x);   // else a tile nobody looked for would count as missing
+            if(!x.empty()) return Status(Code::Internal,x);   // a tile nobody looked for: it would count as missing
             for(size_t i=0;i<all.size();i++) (have[i]?p.placed:p.missing).push_back(imscore::tileOwner(all[i].r,all[i].c,all[i].t,all[i].tile));
         }
         else for(int t=0;t<m.nT;t++) for(int c=0;c<m.nC;c++) (exists(idxPath(wd,t,c))?p.placed:p.missing).push_back(ownerOf(t,c));
@@ -1009,18 +1015,18 @@ Status verifyFile(const detail::FileSpec& s,MonoFinishResult& res){
                 else if((size_t)cold<=VERIFY_COLD_MAX) res.verifySegmentsResident++;
                 else readers=true;
             }
-            if(readers) res.verifySegmentsReaders++;
             std::string x;
             const int nDec=(int)std::max<size_t>(1,std::min<size_t>((size_t)T,m));
-            if(!readers){
+            const auto direct=[&](){   // each thread reads the chunks it decodes
                 std::atomic<size_t> next(0);
                 x=runThreads(nDec,[&](int w){
                     for(;;){ size_t i=next.fetch_add(1); if(i>=m||fe.set) break; MonoChunk ch; at(b+i,ch);
                         std::vector<uint8_t>& cb=cbuf[(size_t)w]; cb.resize(ch.size);
                         int re=preadAll(fd.fd,cb.data(),ch.size,ch.offset);
                         if(re){ fe.put(where(ch)+strerror(re)); break; }
-                        if(!decode(w,ch,cb.data())) break; } });
-            } else {
+                        if(!decode(w,ch,cb.data())) break; } }); };
+            if(!readers) direct();
+            else {
                 const size_t budget=(size_t)(256u<<20), perBudget=std::max<size_t>(1,budget/std::max<size_t>(1,li.raw));
                 int nRead=(int)std::min<size_t>(std::min<size_t>((size_t)vs.readers,m),perBudget);
                 size_t nQueue=std::max<size_t>(1,std::min(vs.queue,perBudget));
@@ -1102,12 +1108,15 @@ Status verifyFile(const detail::FileSpec& s,MonoFinishResult& res){
                     try{ th.push_back(std::thread(readerEntry)); started++; }
                     catch(...){ std::lock_guard<std::mutex> g(mu); readersLeft--; break; }
                 }
-                for(int w=1;w<nDec;w++){ try{ th.push_back(std::thread(decoderEntry,w)); } catch(...){ break; } }
-                if(started==0){ try{ halt("cannot start a reader thread"); } catch(...){} }
+                if(started>0) for(int w=1;w<nDec;w++){ try{ th.push_back(std::thread(decoderEntry,w)); } catch(...){ break; } }
                 { std::lock_guard<std::mutex> g(mu); if(--readersLeft==0) queued.notify_all(); }
-                try{ decoder(0); }
-                catch(const std::exception& e){ try{ x=e.what(); } catch(...){} }
-                catch(...){}
+                if(started==0) direct();   // no reader could start: without them
+                else {
+                    res.verifySegmentsReaders++;
+                    try{ decoder(0); }
+                    catch(const std::exception& e){ try{ x=e.what(); } catch(...){} }
+                    catch(...){}
+                }
                 for(size_t i=0;i<th.size();i++) th[i].join();
                 if(stop&&fe.msg.empty()&&x.empty()) x="a reader or decoding thread stopped without a message";
             }
@@ -1264,7 +1273,7 @@ Status sumTileHists(const std::string& cd,const imscore::Lev& L,int r,int t,int 
             const uint64_t* v=(const uint64_t*)b.data(); for(size_t j=0;j<65536;j++) h[j]+=v[j]; } });
     if(!fe.msg.empty()||!x.empty()) return Status(Code::ReadFailed,!fe.msg.empty()?fe.msg:x);
     sum.assign(65536,0); uint64_t total=0;
-    for(const std::vector<uint64_t>& h:part) for(size_t j=0;j<65536;j++) sum[j]+=h[j];
+    for(const std::vector<uint64_t>& h:part) if(!h.empty()) for(size_t j=0;j<65536;j++) sum[j]+=h[j];   // empty: a thread that did not start
     for(size_t j=0;j<65536;j++) total+=sum[j];
     if(total!=L.size[0]*L.size[1]*L.size[2])
         return Status(Code::ReadFailed,"the histograms of "+cd+"/h_L"+std::to_string(r)+"_C"+std::to_string(c)+"_T"+std::to_string(t)+"_* count "+u64s(total)
