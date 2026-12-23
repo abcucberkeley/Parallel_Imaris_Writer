@@ -988,9 +988,9 @@ int chunkResident(int fd,uint64_t off,uint64_t size,std::vector<unsigned char>& 
     if(size==0) return 1;
     if(page<=0) return -1;
     const uint64_t a=off-off%(uint64_t)page, len=off+size-a;
+    const size_t np=(size_t)((len+(uint64_t)page-1)/(uint64_t)page); vec.resize(np);   // before the mapping: it may throw
     void* p=mmap(NULL,(size_t)len,PROT_READ,MAP_SHARED,fd,(off_t)a);
     if(p==MAP_FAILED) return -1;
-    const size_t np=(size_t)((len+(uint64_t)page-1)/(uint64_t)page); vec.resize(np);
     const int rc=mincore(p,(size_t)len,vec.data());
     munmap(p,(size_t)len);
     if(rc!=0) return -1;
