@@ -131,10 +131,11 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
 - Files up to 1.4.0 can hold a chunk stored at its raw size: h5py and Imaris misread it, not `read_ims`.
 - Convert again what 1.4.0 or earlier wrote from Linux to a full (or over quota) SMB mount: despite exit status 0,
   data can be missing, and `verify` can miss it.
+- Up to 1.4.0, uint32 values from 4294967168 up became 0 in the reduced levels on x86-64.
 - 3-D only; `uint8`, `uint16`, `uint32` and `float32`; no RGB TIFFs; `-C` splits a TIFF along Z only. The
   single-file cluster steps need a shared POSIX file system and are not on Windows, where paths are written with `/`.
-- Exit status: 0 done; 1 any error (one `ERROR:` line on stderr); 2 a subcommand's usage error (a `usage:`
-  line, no `ERROR:` line); 3 from `status`, `finish`, `monostatus`, `monofinish` while tasks are missing.
+- Exit status: 0 done; 1 any error (one `ERROR:` line on stderr); 2 a subcommand's usage error (`usage:`,
+  no `ERROR:`); 3 from `status`, `finish`, `monostatus`, `monofinish` while tasks are missing.
 - Python raises `TypeError` and `ValueError` (arguments, inputs), `FileNotFoundError`, `RuntimeError` (a failed
   read or write), `OSError` (the final rename) and `KeyboardInterrupt` (Ctrl-C).
 
@@ -160,7 +161,7 @@ UCRT64's gcc, libgomp, cmake and ninja on Windows. CMake 3.26+.
 
 ```sh
 cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DPIW_BUILD_TESTS=ON -DPIW_BUILD_PYTHON_LIB=ON -DCMAKE_INSTALL_LIBDIR=lib   # 1 to 1.5 min: downloads
-cmake --build build --parallel 4          # about 2.5 min (Linux); about 1.5 GB with the suite run
+cmake --build build --parallel 4          # about 2.5 min (Linux); 1.5 GB with the suite run
 cmake --build build --target release
 cmake --install build --prefix install --component python
 ```
@@ -228,7 +229,7 @@ PYTHONPATH=python python python/tests/test_python.py
   files' ImarisDataSet Version attribute and the Python package follow it, and the tests compare with it.
 - A release: a tag `vX.Y.Z`; a GitHub release with the three systems' release folders, from the maintainers'
   release builds; wheels on PyPI: Linux and Windows from a `wheels.yml` run of the release commit, which a
-  maintainer uploads, and macOS from the maintainers' release builds, built for macOS 13 (they run on 13 or newer).
+  maintainer uploads, and macOS from the maintainers' release builds, built for macOS 13 or newer.
 - Wheels from a clone: `cibuildwheel python --output-dir wheelhouse` (Linux: Docker or Podman; about 10 min for
   all Pythons on 4 cores; `CIBW_BUILD=cp312-*` for one).
 - Agents prepare a release; the rest needs a maintainer's go ("Never").

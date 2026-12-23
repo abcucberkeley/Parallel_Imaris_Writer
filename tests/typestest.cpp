@@ -18,6 +18,9 @@
 //                  Again, series whose ColorRange joins histograms with limits far apart: 2 timepoints with one 3e35
 //                  each (a bin's position in the common layout is infinite), and constant timepoints of -2e7, 1 and
 //                  0.5 (rounding takes 0.5 past the layout's last bin): the ColorRange is the reference's.
+//   uint32       : 2 timepoints with values up to 4294967295 (tests/uint32max.h) through the one cluster path that takes
+//                  uint32: setup, the converter per timepoint, linkparts. Read through the link file, every level's
+//                  voxels and histogram and the ColorRange are right.
 //   refused      : a float32 or a packs-store uint8 tile plan, a uint32 series plan, setup's packs-store worker on
 //                  uint8, a float32 part placed into a uint8 workdir.
 //   usage: typesTest <parallelimariswriter> <workdir>
@@ -41,6 +44,7 @@ int main(){ std::printf("typesTest: skipped (the single-file cluster output is n
 
 #include "zarr.h"                // cpp-zarr (also pulls in nlohmann::json)
 #include "parallelwritezarr.h"
+#include "uint32max.h"           // uint32 volumes up to 4294967295 and their pyramid
 #include "imsutil.h"             // .ims comparison (HDF5 + lz4)
 
 namespace fs = std::filesystem;
@@ -319,6 +323,24 @@ int main(int argc, char** argv){
         CHECK(ra && rb && *ra == *rb && floatPair(*ra, a, b) && std::isfinite(a) && std::isfinite(b), "limits far apart (%s): ColorRange \"%s\" and \"%s\"",
               name.c_str(), ra ? ra->c_str() : "", rb ? rb->c_str() : "");
     }
+
+    // ---------------- uint32 ----------------
+    std::printf("[uint32, values up to 4294967295] setup, the converter per timepoint, linkparts\n");
+    const fs::path zm = work / "zarr_u32max", wdu = work / "wd_u32max", outU = work / "u32max.ims";
+    fs::create_directories(zm);
+    std::vector<uint32_t> um[2];
+    made = true;
+    for(int t = 0; t < 2; t++){
+        um[t] = uint32MaxVolume(X, Y, Z, (uint64_t)t);
+        writeZarr(zm / ("U32_t000" + std::to_string(t) + ".zarr"), um[t], X, Y, Z, "<u4");
+        made = made && run(E + " -P U32_t000" + std::to_string(t) + " -F " + q(zm) + " -o " + q(work / "u32parts") + " -n part_t" + std::to_string(t) +
+                           "_c0 -r zarr -v " + VOXEL) == 0;
+    }
+    made = made && run(E + " setup " + q(zm) + " U32 " + q(wdu) + " 128,128,128 " + VOXEL) == 0;
+    made = made && run(E + " linkparts " + q(wdu) + " " + q(outU) + " u32parts") == 0 && fs::exists(outU);
+    CHECK(made, "the uint32 link flow failed");
+    for(int t = 0; made && t < 2; t++)
+        for(const std::string& b : uint32MaxProblems(outU, um[t], X, Y, Z, t)) CHECK(false, "uint32, timepoint %d: %s", t, b.c_str());
 
     // ---------------- refused ----------------
     std::printf("[refused] nothing is written\n");

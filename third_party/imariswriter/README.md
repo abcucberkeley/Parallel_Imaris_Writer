@@ -245,6 +245,16 @@ up to 1.4.0, by `read_ims`.
     `chunkSize` test compares them.
   - The capacity passed to LZ4 leaves out the 16 bytes of the header, which are in the same buffer.
 
+### The largest uint32 values in the reduced levels
+
+- `writer/bpMultiresolutionImsImage.cxx`
+  - A voxel of a reduced level is the average of its block as a float, cast to the sample type. For uint32
+    an average of 4294967168 or more rounds to 2^32, which uint32 cannot hold, and the cast is undefined:
+    x86-64 gave 0, arm64 4294967295, so a label image with 4294967295 for "no label" showed 0 there in
+    every reduced level. `AverageToVoxel` gives 4294967295 on every processor; every other value is as it
+    was. The direct engine (uint8, uint16) and the cluster steps, whose own averages (`boxDown` in
+    `src/imscore.h`, `downChunk` in `src/parallel.cpp`) take uint8 and uint16 only, need no such rule.
+
 ### The file format does not depend on the HDF5 library's defaults
 
 - `writer/bpWriterHDF5.cxx`

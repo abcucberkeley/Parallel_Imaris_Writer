@@ -76,6 +76,8 @@
 //     3e35, the no-data values -3.4e38 and 3.4e38, and only NaN, whose limits were nan or inf; and the ColorRange of
 //     constant images: a whole upper limit, on both sides of int32's limits and far beyond them; and 2 time points
 //     with a 3e35 each, whose limits are too far apart for a bin's position to be finite
+//   - uint32 values up to 4294967295, whose averages round to 2^32 (tests/uint32max.h): every level's voxels and
+//     histogram, and the ColorRange, for a Zarr converted whole and in blocks
 //   usage: apiTest <path-to-parallelimariswriter> [workdir]
 //          apiTest --tiff <file.tif> <workdir> [bx,by,bz]   (timing: writeVolumes of a TIFF from
 //          its (y, x, z) buffer and from a (z, y, x) C-contiguous copy; the files are left there)
@@ -114,6 +116,7 @@
 #include "parallel.h"             // src/: the cluster steps (imageJTests)
 #include "imsmeta.h"             // src/: the metadata helpers both conversion paths use
 #include "piwfile.h"             // src/: the Windows moves and removes that wait for other programs' handles
+#include "uint32max.h"           // uint32 volumes up to 4294967295 and their pyramid
 #include "imsutil.h"             // independent .ims decoder (imsReadVolume), imsCheckDataSetInfo, imsCompare
 #include "helperfunctions.h"     // cpp-tiff's (getTiffInfo): its folder comes first
 #include "parallelreadtiff.h"    // cpp-tiff
@@ -2245,6 +2248,27 @@ static void histogramEndTests(const fs::path& work){
     histogramEndCase(work, "uint32_max", std::vector<uint32_t>(d.n(), 4294967295u), d, "<u4", "4294967296.000 4294967296.000");
 }
 
+// The averages of the largest uint32 values: 4294967295 in the reduced levels too.
+static void uint32MaxTests(const fs::path& work){
+    std::printf("[uint32 values up to 4294967295]\n");
+    const Dims d = {171, 150, 121};   // 3 levels
+    const std::vector<uint32_t> v = uint32MaxVolume(d.x, d.y, d.z);
+    const fs::path dir = work/"u32max";
+    fs::create_directories(dir);
+    writeZarrBuffer(dir/"V_t0000.zarr", v, d.x, d.y, d.z, "<u4");
+    for(const std::string blocks : {"", "64,64,32"}){
+        const fs::path out = work/("u32max" + std::to_string(blocks.size()) + ".ims");
+        const std::string name = blocks.empty() ? "whole" : "in blocks";
+        Recorder rec;
+        const piw::Status s = piw::convert(optionsFor("zarr", findFiles(dir, {"V_"}), out, blocks), callbacksFor(rec));
+        check(s.ok(), name + ": piw::convert (" + s.message + ")");
+        if(!s.ok()) continue;
+        const std::vector<std::string> bad = uint32MaxProblems(out, v, d.x, d.y, d.z);
+        for(const std::string& b : bad) std::printf("  %s\n", b.c_str());
+        check(bad.empty(), name + ": every level's voxels and histogram, and the ColorRange");
+    }
+}
+
 int main(int argc, char** argv){
     if(argc >= 4 && std::string(argv[1]) == "--tiff") return tiffTiming(argv[2], argv[3], argc > 4 ? argv[4] : nullptr);
     if(argc < 2){ std::fprintf(stderr, "usage: %s <parallelimariswriter> [workdir]\n", argv[0]); return 2; }
@@ -2569,6 +2593,7 @@ int main(int argc, char** argv){
     testZyxInput(work, zdir, tdir);
     imageJTests(exe, work);
     histogramEndTests(work);
+    uint32MaxTests(work);
 
     if(gFailures == 0){ std::printf("apitest PASSED\n"); return 0; }
     std::printf("apitest FAILED (%d checks)\n", gFailures);

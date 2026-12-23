@@ -17,7 +17,8 @@
 // pipeline's threads ends the conversion with that error instead of being lost (which left
 // FinishWriteDataBlocks waiting forever), the file is closed by WriteMetadata, and the destructor waits
 // until no thread uses the image any more. The histograms of float32 and uint32 blocks are filled with
-// many values a call (AddValues). GetChannelHistogram leaves out a value without a bin.
+// many values a call (AddValues). GetChannelHistogram leaves out a value without a bin. An average of a uint32
+// image that rounds to 2^32 is stored as 4294967295.
 
 #include "bpMultiresolutionImsImage.h"
 #include "bpWriterFactoryHDF5.h"
@@ -664,6 +665,21 @@ std::enable_if_t<(Dim == 3)> bpMultiresolutionImsImage<TDataType>::ResampleBlock
 }
 
 
+// The average of a block of voxels as the image's type. From 4294967168 up a uint32 rounds to 2^32 as a float, which
+// uint32 cannot hold (the cast is undefined: 0 on x86-64, 4294967295 on arm64).
+template<typename TDataType>
+static inline TDataType AverageToVoxel(bpFloat aAverage)
+{
+  return static_cast<TDataType>(aAverage);
+}
+
+template<>
+inline bpUInt32 AverageToVoxel<bpUInt32>(bpFloat aAverage)
+{
+  return aAverage < 4294967296.0f ? static_cast<bpUInt32>(aAverage) : 4294967295u;
+}
+
+
 template<typename TDataType>
 template<bpSize StrideX, bpSize StrideY, bpSize StrideZ, bool ShouldAddHistogramValues>
 void bpMultiresolutionImsImage<TDataType>::ResampleBlockT(const bpVec3& aHigherResBlockIndex, bpSize aIndexR, bpSize aIndexT, bpSize aIndexC, const bpConstMemoryBlock<TDataType>& aBlockData)
@@ -787,7 +803,7 @@ void bpMultiresolutionImsImage<TDataType>::ResampleBlockT(const bpVec3& aHigherR
           }
         }
         vSumOfLarge /= StrideZ * StrideY * StrideX;
-        vResult[vSmallOffset] = static_cast<TDataType>(vSumOfLarge);
+        vResult[vSmallOffset] = AverageToVoxel<TDataType>(vSumOfLarge);
       }
     }
   }
