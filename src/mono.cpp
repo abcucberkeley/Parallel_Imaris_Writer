@@ -327,8 +327,8 @@ Status scanOpenPart(hid_t f,const std::string& path,uint64_t fileBytes,std::vect
     if(!lv.empty()&&lv[0].g.dtype==MONO_F32){   // the part's ColorRange (float32: what the finisher writes for one timepoint)
         if(imscore::h5PathExists(f,"/DataSetInfo/Channel 0")){ const H5Handle g(H5Gopen2(f,"/DataSetInfo/Channel 0",H5P_DEFAULT),H5Gclose);
             if(g>=0) colorRange=imscore::readStrAttr(g,"ColorRange"); }
-        float a=0,b=0; char tail=0;
-        if(sscanf(colorRange.c_str(),"%f %f%c",&a,&b,&tail)!=2) return Status(Code::ReadFailed,"part "+path+" has no valid /DataSetInfo/Channel 0 ColorRange");
+        float range[2]; const char* rest=NULL;
+        if(numbertext::toFloats(colorRange.c_str(),' ',range,2,&rest)!=2||*rest) return Status(Code::ReadFailed,"part "+path+" has no valid /DataSetInfo/Channel 0 ColorRange");
     }
     return Status();
 }
@@ -514,7 +514,7 @@ void adjustFloatColorRange(const std::vector<imscore::ColorHist>& hs,float& rMin
 // ColorRange's input: its range from the texts (see finishParts).
 imscore::ColorHist fullHist(const PartHist& h){
     imscore::ColorHist c; c.bins=h.has1024?h.bins1024:h.bins;
-    c.hmin=strtof((h.has1024?h.min1024:h.min).c_str(),NULL); c.hmax=strtof((h.has1024?h.max1024:h.max).c_str(),NULL);
+    c.hmin=numbertext::toFloat((h.has1024?h.min1024:h.min).c_str()); c.hmax=numbertext::toFloat((h.has1024?h.max1024:h.max).c_str());
     return c;
 }
 // Whether every histogram sidecar of part (t, c) is there and whole (levels: its sidecar's; float32: the .fhist).
@@ -1246,7 +1246,7 @@ Status finishParts(const MonoFinishOptions& o,const MonoManifest& m,const std::s
         fs.writeHist=[&](int r,int t,int c,hid_t g)->Status{
             return writeCopiedHist(g,fh[(size_t)(t*nC+c)][(size_t)r])?Status():Status(Code::WriteFailed,"cannot write the histograms (HDF5 error above)"); };
         fs.colorRange=[&](int c,const std::vector<int>& tps,imscore::ChannelDisplay& d,std::string& text)->imscore::Status{
-            if(tps.size()==1){ text=fcr[(size_t)(tps[0]*nC+c)]; sscanf(text.c_str(),"%f %f",&d.rangeMin,&d.rangeMax); return imscore::Status(); }
+            if(tps.size()==1){ text=fcr[(size_t)(tps[0]*nC+c)]; float range[2]={d.rangeMin,d.rangeMax}; numbertext::toFloats(text.c_str(),' ',range,2); d.rangeMin=range[0]; d.rangeMax=range[1]; return imscore::Status(); }
             std::vector<imscore::ColorHist> perTp; for(int t:tps) perTp.push_back(fullHist(fh[(size_t)(t*nC+c)][0]));
             adjustFloatColorRange(perTp,d.rangeMin,d.rangeMax); const int p=bpLimitDecimals(d.rangeMin,d.rangeMax);
             text=imscore::fstr(d.rangeMin,p)+" "+imscore::fstr(d.rangeMax,p); return imscore::Status(); };
@@ -1493,8 +1493,8 @@ int runMono(int argc,char** argv){
         o.channelNames=meta.channelNames; o.channelColors=meta.channelColors; o.emissionWavelengths=meta.emissionWavelengths;
         o.excitationWavelengths=meta.excitationWavelengths; o.timeInterval=meta.timeInterval; o.startTime=meta.startTime;
         if(pos.size()<4||pos.size()>5||!parseInt(pos[1].c_str(),o.timepoints)||!parseInt(pos[2].c_str(),o.channels)) return usage("monoinit");
-        char tail=0;
-        if(sscanf(pos[3].c_str(),"%g,%g,%g%c",&o.voxelSize[0],&o.voxelSize[1],&o.voxelSize[2],&tail)!=3){
+        const char* rest=NULL;
+        if(numbertext::toFloats(pos[3].c_str(),',',o.voxelSize,3,&rest)!=3||*rest){
             fprintf(stderr,"ERROR: bad voxel size '%s' (expected vx,vy,vz > 0)\n",pos[3].c_str()); return 1; }
         o.workdir=pos[0]; if(pos.size()>4) o.outputFile=pos[4];
         piw::Status s=piw::monoInit(o); if(!s.ok()) return fail(s);

@@ -109,8 +109,10 @@ def _voxel_size(voxel_size, order):
     for v in _per_axis(voxel_size, 'voxel_size', order):
         if isinstance(v, (bool, np.bool_)) or not isinstance(v, numbers.Real):
             raise TypeError(f'voxel_size values must be numbers, not {v!r}')
-        if not (np.isfinite(v) and v > 0):
-            raise ValueError(f'voxel_size values must be positive, not {v!r}')
+        with np.errstate(over='ignore', under='ignore'):
+            stored = np.float32(float(v))
+        if not (np.isfinite(stored) and stored > 0):
+            raise ValueError(f'voxel_size values must be positive (and as the 32-bit floats the file holds), not {v!r}')
         values.append(float(v))
     return values
 
@@ -192,6 +194,8 @@ def _metadata(channel_names, channel_colors, emission_wavelengths, excitation_wa
         raise TypeError(f'time_interval must be a number of seconds, not {time_interval!r}')
     else:
         interval = float(time_interval)
+        if interval == 0:       # the library's "none given"
+            raise ValueError('time_interval must be greater than 0 (None: the default)')
     return dict(channel_names=names, channel_colors=colors,
                 emission_wavelengths=_numbers(emission_wavelengths, 'emission_wavelengths'),
                 excitation_wavelengths=_numbers(excitation_wavelengths, 'excitation_wavelengths'),

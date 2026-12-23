@@ -396,6 +396,7 @@ Status planValidated(const piw::ClusterPlanOptions& o,piw::ClusterPlan* plan){
     if(o.kind!="series"&&o.kind!="tiles") return Status(Code::InvalidArgument,"unknown plan kind '"+o.kind+"' (expected series or tiles)");
     piw::ConvertOptions co=o.convert;
     if(co.reader!="tiff"&&co.reader!="zarr") return Status(Code::InvalidArgument,"Reader type \""+co.reader+"\" is not a supported reader type.");
+    for(float v:co.voxelSize) if(!(v>0)||!std::isfinite(v)) return Status(Code::InvalidArgument,"Voxel sizes must be finite and greater than 0 as 32-bit floats.");
     if(co.files.empty()){
         if(o.folders.empty()||o.patterns.empty()) return Status(Code::InvalidArgument,"plan needs input folders and channel patterns (or the files)");
         Status s=piw::findInputFiles(o.folders,o.patterns,co.reader,co.files); if(!s.ok()) return s;

@@ -10,6 +10,7 @@
 // Time stamps are local wall-clock times kept as milliseconds since 1970-01-01 00:00 of that
 // clock (no time zone); see ConvertOptions in parallelimariswriter.h for how they are chosen.
 #include "parallelimariswriter.h"
+#include "numbertext.h"
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -168,7 +169,7 @@ inline bool msecAbsStamp(const std::string& aPath, int64_t& aMs){
 
 // ===================== text forms =====================
 // LSMEmissionWavelength / LSMExcitationWavelength: "488", "488.5".
-inline std::string wavelengthString(float aNm){ char b[32]; snprintf(b, sizeof b, "%g", (double)aNm); return b; }
+inline std::string wavelengthString(float aNm){ return numbertext::format("%g", (double)aNm); }
 inline piw::Color defaultColor(size_t aChannel){
     piw::Color c = {aChannel % 3 == 0 ? 1.f : 0.f, aChannel % 3 == 1 ? 1.f : 0.f, aChannel % 3 == 2 ? 1.f : 0.f};
     return c;
@@ -285,7 +286,7 @@ inline std::vector<std::string> splitItems(const std::string& aText){
 inline bool parseNumber(const std::string& aText, double& aValue){
     if(aText.empty() || isspace((unsigned char)aText[0])) return false;
     char* vEnd = NULL;
-    aValue = strtod(aText.c_str(), &vEnd);
+    aValue = numbertext::toDouble(aText.c_str(), &vEnd);
     return *vEnd == '\0' && std::isfinite(aValue);
 }
 inline bool parseColor(std::string aText, piw::Color& aColor){

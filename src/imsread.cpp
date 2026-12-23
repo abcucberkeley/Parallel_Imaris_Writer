@@ -13,6 +13,7 @@
 // the chunk indexes (Prefetch, below).
 #include "parallelimariswriter.h"
 #include "imscore.h"     // GetOptimalImagePyramid: the levels ImarisWriter makes
+#include "numbertext.h"
 #include "hdf5.h"
 #include "H5FDdevelop.h"
 #include <lz4.h>
@@ -443,7 +444,7 @@ bool attributeText(hid_t aObject, const char* aName, std::string& aText){
         const bool vSingle = H5Tget_size(vType) <= 4;
         std::vector<double> vValues((size_t)vCount);
         if(vCount && H5Aread(vAttr, H5T_NATIVE_DOUBLE, vValues.data()) < 0) return false;
-        for(size_t i = 0; i < vValues.size(); ++i) appendNumber(aText, vSingle ? "%.9g" : "%.17g", vValues[i]);
+        for(size_t i = 0; i < vValues.size(); ++i) aText += (i ? " " : "") + numbertext::format(vSingle ? "%.9g" : "%.17g", vValues[i]);
         return true;
     }
     aText = "<attribute of HDF5 type class " + std::to_string((int)vClass) + ">";
@@ -867,8 +868,8 @@ Status infoLocked(const std::string& aFile, ImsInfo& aInfo, bool aChecksums){
     for(int i = 0; i < 3; ++i) vInfo.size[i] = vInfo.datasets[0].size[i];
 
     for(int i = 0; i < 3; ++i){
-        vInfo.extentMin[i] = strtof(objectAttribute(vFile, "/DataSetInfo/Image", ("ExtMin" + std::to_string(i)).c_str()).c_str(), NULL);
-        vInfo.extentMax[i] = strtof(objectAttribute(vFile, "/DataSetInfo/Image", ("ExtMax" + std::to_string(i)).c_str()).c_str(), NULL);
+        vInfo.extentMin[i] = numbertext::toFloat(objectAttribute(vFile, "/DataSetInfo/Image", ("ExtMin" + std::to_string(i)).c_str()).c_str());
+        vInfo.extentMax[i] = numbertext::toFloat(objectAttribute(vFile, "/DataSetInfo/Image", ("ExtMax" + std::to_string(i)).c_str()).c_str());
         vInfo.voxelSize[i] = (vInfo.extentMax[i] - vInfo.extentMin[i])/(float)vInfo.size[i];
     }
     for(unsigned vC = 0; vC < vInfo.channels; ++vC){

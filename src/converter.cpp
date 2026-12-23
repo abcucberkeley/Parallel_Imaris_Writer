@@ -50,6 +50,7 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <condition_variable>
 #include <exception>
 #include <functional>
@@ -576,6 +577,16 @@ Status checkRead(const std::string& aFile, const Shape& aSeen, DataType aSeenTyp
                   " when the inputs were checked (was it replaced or cut meanwhile?).");
 }
 
+// A float32 each: a caller's double may have become 0 or infinite.
+Status checkVoxelSize(const float aVoxelSize[3]){
+    for(int i = 0; i < 3; ++i){
+        if(!(aVoxelSize[i] > 0) || !std::isfinite(aVoxelSize[i])){
+            return Status(Code::InvalidArgument, "Voxel sizes must be finite and greater than 0 as 32-bit floats.");
+        }
+    }
+    return Status();
+}
+
 Status validate(const ConvertOptions& aOptions){
     if(aOptions.reader != "tiff" && aOptions.reader != "zarr"){
         return Status(Code::InvalidArgument, "Reader type \"" + aOptions.reader + "\" is not a supported reader type.");
@@ -607,6 +618,8 @@ Status validate(const ConvertOptions& aOptions){
         }
     }
     if(aOptions.numThreads < 0) return Status(Code::InvalidArgument, "The number of threads cannot be negative.");
+    Status vStatus = checkVoxelSize(aOptions.voxelSize);
+    if(!vStatus.ok()) return vStatus;
     return checkOutputName(aOptions.outputFile);
 }
 
@@ -1385,6 +1398,8 @@ Status validateWrite(const WriteOptions& aOptions, const std::vector<Volume>& aV
                       " time points; one per channel and time point is needed.");
     }
     if(aOptions.numThreads < 0) return Status(Code::InvalidArgument, "The number of threads cannot be negative.");
+    const Status vVoxels = checkVoxelSize(aOptions.voxelSize);
+    if(!vVoxels.ok()) return vVoxels;
     for(size_t vI = 0; vI < aVolumes.size(); ++vI){
         const Volume& vVolume = aVolumes[vI];
         if(!vVolume.data) return Status(Code::InvalidArgument, "Volume " + std::to_string(vI) + " has no data.");

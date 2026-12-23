@@ -7,13 +7,18 @@
 //   command     : runCli in 4 threads at once, each with its own options: every plan and file is its own command line's
 //   fork        : a child forked while another thread converts gets errors, in place of waiting for ever; one forked
 //                 while nothing runs converts (Linux and macOS)
+//   locale      : with a comma as the decimal point (LC_NUMERIC) the files, read_ims's numbers and the command line's
+//                 are the C locale's: a conversion with wavelengths, a float32 series plan, setup's and monoinit's
+//                 voxel sizes. Skipped when no such locale is installed
+//   voxel sizes : 0, inf and NaN are refused by convert and writeVolumes
 //   stale parts : a task removes from /dev/shm the parts of killed processes, under the names of 1.4.0 too, and
 //                 leaves those of running ones and of another container's processes (Linux, when it stages there)
 //   setup       : no thread can be started: the calling thread reads the inputs (Linux and macOS)
 //   forkomp     : setup in a child of a process that has used OpenMP (a region of its own, a conversion, setup, a worker)
 //                 ends (Linux and macOS)
-//   usage: processTest <parallelimariswriter> [workdir]
+//   usage: processTest <parallelimariswriter> [workdir [setup|forkomp|plans|stale|fork|command|locale|voxels]]
 #include <atomic>
+#include <clocale>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +26,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -324,19 +330,107 @@ static void commandTests(const fs::path& work){
           std::to_string(bad) + " refused, " + std::to_string(wrong) + " with another thread's options");
 }
 
+// ---- LC_NUMERIC with a comma ----
+static bool commaLocale(){
+    for(const char* n : {"de_DE.UTF-8", "de_DE.utf8", "de_DE", "fr_FR.UTF-8", "fr_FR.utf8", "es_ES.UTF-8", "it_IT.UTF-8", "nl_NL.UTF-8", "German_Germany.1252"}){
+        const char* set = std::setlocale(LC_NUMERIC, n);
+        if(set && !std::strcmp(localeconv()->decimal_point, ",")){ std::printf("  LC_NUMERIC %s\n", n); return true; }
+    }
+    std::setlocale(LC_NUMERIC, "C");
+    return false;
+}
+static std::string fileText(const fs::path& p){
+    std::string b; FILE* f = std::fopen(p.string().c_str(), "rb"); if(!f) return b;
+    char buf[4096]; size_t n; while((n = std::fread(buf, 1, sizeof buf, f)) > 0) b.append(buf, n);
+    std::fclose(f); return b;
+}
+static std::string firstDifference(const ImsCompareReport& r){
+    return !r.error.empty() ? r.error : !r.differences.empty() ? r.differences[0] : !r.thumbnail.empty() ? r.thumbnail[0] : "";
+}
+static bool same(const fs::path& a, const fs::path& b, const std::string& what){
+    ImsCompareReport r;
+    const bool ok = imsCompare(a, b, r);
+    return check(ok, what + " " + firstDifference(r));
+}
+static void localeTests(const fs::path& work){
+    std::printf("[a decimal comma]\n");
+    if(!commaLocale()){ std::printf("  skip: no locale with a decimal comma is installed\n"); return; }
+    std::setlocale(LC_NUMERIC, "C");
+    const fs::path dir = work/"loc"; fs::create_directories(dir);
+    writeZarr(dir/"CamA_t0000.zarr", volume(7));
+    std::vector<float> f(X*Y*Z);
+    for(size_t i = 0; i < f.size(); ++i) f[i] = (float)(i%977)*0.37f + 0.125f;
+    std::string texts[2][3];
+    for(int k = 0; k < 2; ++k){
+        if(k) commaLocale();
+        const std::string n = k ? "comma" : "point";
+        const char* what = k ? "a comma: " : "a point: ";
+        const std::vector<std::string> meta = {"--start-time", "2021-03-04 05:06:07.250", "--emission", "488.5"};
+        std::vector<std::string> a = {"-P", "CamA", "-F", native(dir), "-o", native(work/("loc_" + n)), "-n", "u16", "-r", "zarr", "-v", "0.5,0.25,1.5"};
+        a.insert(a.end(), meta.begin(), meta.end());
+        check(run(a) == 0, std::string(what) + "a conversion with -v 0.5,0.25,1.5");
+        piw::ImsInfo info;
+        const fs::path u16 = work/("loc_" + n)/"u16.ims";
+        check(piw::imsInfo(u16.string(), info).ok() && info.voxelSize[0] == 0.5f && info.voxelSize[1] == 0.25f && info.voxelSize[2] == 1.5f,
+              std::string(what) + "imsInfo's voxel size " + std::to_string(info.voxelSize[0]) + " " + std::to_string(info.voxelSize[2]));
+        check(imsReadAttribute(u16, "/DataSetInfo/Channel 0", "LSMEmissionWavelength").value_or("") == "488.5", std::string(what) + "the wavelength 488.5 in the file");
+
+        piw::WriteOptions o; piw::Volume v;
+        o.outputFile = native(work/("loc_f32_" + n + ".ims")); o.dataType = piw::DataType::Float32; o.startTime = "2021-03-04 05:06:07";
+        o.size[0] = X; o.size[1] = Y; o.size[2] = Z; o.voxelSize[0] = 0.37f; o.voxelSize[1] = o.voxelSize[2] = 1;
+        v.data = f.data(); v.stride[0] = 1; v.stride[1] = X; v.stride[2] = X*Y;
+        check(piw::writeVolumes(o, {v}).ok(), std::string(what) + "a float32 file");
+
+        std::vector<std::string> s = {"setup", native(dir), "CamA", native(work/("loc_wd_" + n)), "64,64,64", "0.5,0.25,1.5", "--store", "packs"};
+        s.insert(s.end(), meta.begin(), meta.end());
+        check(run(s) == 0, std::string(what) + "setup with the voxel size 0.5,0.25,1.5");
+        texts[k][0] = fileText(work/("loc_wd_" + n)/"manifest.json");
+#ifndef _WIN32
+        const std::string wd = (work/("loc_mono_" + n)).string(), out = (work/("loc_series_" + n + ".ims")).string();
+        check(run({"monoinit", wd, "1", "1", "0.37,1,1", "--start-time", "2021-03-04 05:06:07"}) == 0, std::string(what) + "monoinit with the voxel size 0.37,1,1");
+        texts[k][1] = fileText(fs::path(wd)/"manifest.json");
+        const bool placed = run({"monoplace", wd, "0", "0", o.outputFile}) == 0 && run({"monofinish", wd, out}) == 0;
+        check(placed, std::string(what) + "a float32 part is placed and finished");
+        if(placed) same(o.outputFile, out, std::string(what) + "... and is its own file");
+#endif
+    }
+    same(work/"loc_point"/"u16.ims", work/"loc_comma"/"u16.ims", "the conversions' files are the same");
+    same(work/"loc_f32_point.ims", work/"loc_f32_comma.ims", "the float32 files are the same");
+    check(texts[0][0] == texts[1][0] && !texts[0][0].empty(), "setup's manifests are the same");
+    check(texts[0][1] == texts[1][1], "monoinit's manifests are the same");
+    std::setlocale(LC_NUMERIC, "C");
+}
+
+static void voxelSizeTests(const fs::path& work){
+    std::printf("[voxel sizes]\n");
+    const std::vector<uint16_t> data = volume(6);
+    writeZarr(work/"vox.zarr", data);
+    for(const float bad : {0.0f, -1.0f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}){
+        piw::ConvertOptions c; c.reader = "zarr"; c.files = {{(work/"vox.zarr").string()}}; c.outputFile = native(work/"vox.ims"); c.voxelSize[1] = bad;
+        piw::WriteOptions w; w.outputFile = c.outputFile; w.dataType = piw::DataType::UInt16; w.size[0] = X; w.size[1] = Y; w.size[2] = Z; w.voxelSize[2] = bad;
+        piw::Volume v; v.data = data.data(); v.stride[0] = 1; v.stride[1] = X; v.stride[2] = X*Y;
+        const piw::Status a = piw::convert(c), b = piw::writeVolumes(w, {v});
+        check(a.code == piw::Code::InvalidArgument && b.code == piw::Code::InvalidArgument && !fs::exists(work/"vox.ims"), "a voxel size of " + std::to_string(bad) + " is refused");
+    }
+}
+
 int main(int argc, char** argv){
     if(argc < 2){ std::fprintf(stderr, "usage: %s <parallelimariswriter> [workdir]\n", argv[0]); return 2; }
     const fs::path work = argc > 2 ? fs::path(argv[2]) : fs::temp_directory_path()/"piw_processtest";
     fs::remove_all(work); fs::create_directories(work);
+    const std::string only = argc > 3 ? argv[3] : "";
+    auto wanted = [&](const char* name){ return only.empty() || only == name; };
 #ifndef _WIN32
-    twoPlansTests(work);
-    stalePartTests(work);
-    forkTests(work);
+    if(wanted("plans")) twoPlansTests(work);
+    if(wanted("stale")) stalePartTests(work);
+    if(wanted("fork")) forkTests(work);
 #endif
-    commandTests(work);
+    if(wanted("command")) commandTests(work);
+    if(wanted("locale")) localeTests(work);
+    if(wanted("voxels")) voxelSizeTests(work);
 #ifndef _WIN32
-    setupThreadTests(work);
-    forkOmpTests(work);
+    if(wanted("setup")) setupThreadTests(work);
+    if(wanted("forkomp")) forkOmpTests(work);
 #endif
     if(gFailures == 0){ std::printf("processtest PASSED\n"); fs::remove_all(work); return 0; }
     std::printf("processtest FAILED (%d checks)\n", gFailures);

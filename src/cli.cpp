@@ -175,7 +175,7 @@ bool parsePositiveFloats(const char* aText, unsigned aCount, float* aValues)
     if(!listValues(aText, vItems) || vItems.size() != aCount) return false;
     for(unsigned i = 0; i < aCount; ++i){
         char* vEnd = NULL;
-        aValues[i] = strtof(vItems[i].c_str(), &vEnd);
+        aValues[i] = numbertext::toFloat(vItems[i].c_str(), &vEnd);
         if(*vEnd != '\0' || !std::isfinite(aValues[i]) || !(aValues[i] > 0.0f)) return false;
     }
     return true;

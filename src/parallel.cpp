@@ -735,7 +735,8 @@ static int linkParts(const std::string& wd,const std::string& outPath,const std:
         const H5Handle g(H5Gopen2(out,gp.c_str(),H5P_DEFAULT),H5Gclose);     // per-channel name/wavelengths/color/range
         ok&=setChannelMeta(g,m.meta,c);
         std::string cr=partColorRange(partDir,c); if(!cr.empty()) ok&=setStrAttrOW(g,"ColorRange",cr);
-        if(!cr.empty()) sscanf(cr.c_str(),"%f %f",&display.back().rangeMin,&display.back().rangeMax); }
+        float range[2]={display.back().rangeMin,display.back().rangeMax}; numbertext::toFloats(cr.c_str(),' ',range,2);
+        display.back().rangeMin=range[0]; display.back().rangeMax=range[1]; }
     if(ok&&H5Lexists(out,"DataSetInfo/TimeInfo",H5P_DEFAULT)>0) ok&=H5Ldelete(out,"DataSetInfo/TimeInfo",H5P_DEFAULT)>=0;  // rebuild TimeInfo for nT (part had 1)
     if(ok) ok&=writeTimeInfo(out,m.meta,lcpl,iota0(nT));                   // the manifest's time stamps, as the converter writes them
     if(ok&&h5PathExists(out,"/DataSetInfo/Image")){ const H5Handle g(H5Gopen2(out,"DataSetInfo/Image",H5P_DEFAULT),H5Gclose);
@@ -749,7 +750,7 @@ static int linkParts(const std::string& wd,const std::string& outPath,const std:
     if(ok&&!failed){   // the thumbnail, from the parts' voxels; the extent from the copied /DataSetInfo/Image
         float ext[3]={0,0,0}; const H5Handle ig(H5Lexists(out,"DataSetInfo/Image",H5P_DEFAULT)>0?H5Gopen2(out,"DataSetInfo/Image",H5P_DEFAULT):-1,H5Gclose);
         if(ig>=0){ for(int a=0;a<3;a++){ const std::string k=std::to_string(a);
-                ext[a]=strtof(readStrAttr(ig,("ExtMax"+k).c_str()).c_str(),NULL)-strtof(readStrAttr(ig,("ExtMin"+k).c_str()).c_str(),NULL); } }
+                ext[a]=numbertext::toFloat(readStrAttr(ig,("ExtMax"+k).c_str()).c_str())-numbertext::toFloat(readStrAttr(ig,("ExtMin"+k).c_str()).c_str()); } }
         s=writePartsThumbnail(out,partDir,sizes,ext,display);
     }
     if(!ok) s=Status::fail("cannot write the link file's metadata (HDF5 error above)");
@@ -787,7 +788,7 @@ static int doMonitor(const std::string& wd,const std::string& out,const std::vec
     std::vector<Want> want;   // one pack or sidecar per (level,channel,timepoint,tile) = per worker
     for(int r=0;r<(int)m.lev.size();r++) for(int c=0;c<m.nC;c++) for(int t=0;t<m.nT;t++) for(long ti=0;ti<tilesPerCT(m.lev[r]);ti++) want.push_back({r,c,t,ti});
     auto doneName=[&](const Want& w){ return mono?tileIdxName(cd,w.r,w.c,w.t,w.tile):packName(cd,w.r,w.c,w.t,w.tile); };
-    double timeout=0; { const char* e=getenv("PIW_MONITOR_TIMEOUT"); if(e&&*e){ char* end=NULL; timeout=strtod(e,&end); if(end==e||*end||timeout<0) return fail(std::string("bad PIW_MONITOR_TIMEOUT '")+e+"' (seconds)"); } }
+    double timeout=0; { const char* e=getenv("PIW_MONITOR_TIMEOUT"); if(e&&*e){ char* end=NULL; timeout=numbertext::toDouble(e,&end); if(end==e||*end||timeout<0) return fail(std::string("bad PIW_MONITOR_TIMEOUT '")+e+"' (seconds)"); } }
     std::vector<char> done(want.size(),0); size_t nDone=0; time_t t0=time(NULL);
     for(;;){
         for(size_t i=0;i<want.size();i++){ const Want& w=want[i];
@@ -912,7 +913,7 @@ static int doSetup(int argc,char** argv){
     m.zarrs.resize((size_t)m.nC*m.nT); for(int c=0;c<m.nC;c++)for(int t=0;t<m.nT;t++) m.zarrs[(size_t)c*m.nT+t]=perCh[c][t];
     s=readInputs(m); if(!s.ok()) return fail(s);
     m.vox[0]=m.vox[1]=m.vox[2]=0.108f;   // the single-node converter's default
-    if(voxArg&&(sscanf(voxArg,"%g,%g,%g",&m.vox[0],&m.vox[1],&m.vox[2])!=3||!(m.vox[0]>0&&m.vox[1]>0&&m.vox[2]>0&&std::isfinite(m.vox[0])&&std::isfinite(m.vox[1])&&std::isfinite(m.vox[2]))))
+    if(voxArg&&(numbertext::toFloats(voxArg,',',m.vox,3)!=3||!(m.vox[0]>0&&m.vox[1]>0&&m.vox[2]>0&&std::isfinite(m.vox[0])&&std::isfinite(m.vox[1])&&std::isfinite(m.vox[2]))))
         return fail(std::string("bad voxel size '")+voxArg+"' (expected vx,vy,vz > 0)");
     // the metadata, resolved as the single-node converter resolves it (channel names default to the patterns)
     mo.files=perCh; if(mo.channelNames.empty()) mo.channelNames=pats;

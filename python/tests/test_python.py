@@ -38,6 +38,8 @@ Sections:
               and leaves no file; Ctrl-C (simulated) likewise; verbose prints the messages, the steps
               of the file's end (finishing, checking, renaming) last
   metadata    channel names and colors, wavelengths, start time and interval in ims_info
+  locale      LC_NUMERIC with a decimal comma (skipped if none is installed): the file, ims_info's and
+              run_cli's numbers are those of the C locale
   errors      unsupported types, empty arrays, wrong arguments, unwritable folders: exceptions, the
               process alive, nothing left behind; a final rename that fails (os.replace mocked) keeps
               the complete temporary file of write_ims and convert_to_ims and names it in the OSError;
@@ -68,6 +70,7 @@ import importlib.util
 import inspect
 import io
 import json
+import locale
 import os
 import re
 import shutil
@@ -1356,6 +1359,43 @@ def test_metadata(tmp):
     check(leftovers(tmp) == ['default.ims', 'm.ims', 'm2.ims'], 'refused metadata leaves nothing behind')
 
 
+# ---- locale
+
+def test_locale(tmp):
+    # A host program's locale with a decimal comma changes neither the files nor the numbers read
+    a = sample((9, 40, 33), np.float32, seed=4) * np.float32(0.37)
+    opts = dict(voxel_size=(0.25, 0.108, 0.5), emission_wavelengths=[488.5], start_time=START)
+    point, comma = os.path.join(tmp, 'point.ims'), os.path.join(tmp, 'comma.ims')
+    piw.write_ims(point, a, **opts)
+    want = piw.ims_info(point)
+    before = locale.setlocale(locale.LC_NUMERIC)
+    for name in ('de_DE.UTF-8', 'de_DE.utf8', 'de_DE', 'fr_FR.UTF-8', 'es_ES.UTF-8', 'it_IT.UTF-8',
+                 'German_Germany.1252'):
+        try:
+            locale.setlocale(locale.LC_NUMERIC, name)
+        except locale.Error:
+            continue
+        if locale.localeconv()['decimal_point'] == ',':
+            break
+    else:
+        locale.setlocale(locale.LC_NUMERIC, before)
+        skip('locale: none with a decimal comma is installed')
+        return
+    try:
+        info = piw.ims_info(point)
+        check(info['voxel_size'] == want['voxel_size'] and np.allclose(info['voxel_size'], opts['voxel_size']),
+              f"{name}: ims_info's voxel_size {info['voxel_size']}")
+        piw.write_ims(comma, a, **opts)
+        write_zarr(os.path.join(tmp, 'CamA.zarr'), a, chunks=(9, 20, 20))
+        rc = piw.run_cli(['-P', 'CamA', '-F', tmp, '-o', tmp, '-n', 'cli', '-r', 'zarr', '-v', '0.5,0.25,1.5'])
+        check(rc == 0, f'{name}: run_cli with -v 0.5,0.25,1.5')
+    finally:
+        locale.setlocale(locale.LC_NUMERIC, before)
+    check(attributes(point, np.float32) == attributes(comma, np.float32), f'{name}: the same file')
+    check(rc == 0 and np.allclose(piw.ims_info(os.path.join(tmp, 'cli.ims'))['voxel_size'], (1.5, 0.5, 0.25)),
+          f"{name}: run_cli's voxel sizes in the file")
+
+
 # ---- errors
 
 def test_errors(tmp):
@@ -1380,6 +1420,9 @@ def test_errors(tmp):
         raises(ValueError, lambda: piw.write_ims(f, a, num_threads=n), f'num_threads={n!r}')
     raises(ValueError, lambda: piw.write_ims(f, a, voxel_size=(1, 2)), 'two voxel sizes')
     raises(ValueError, lambda: piw.write_ims(f, a, voxel_size=(1, -2, 3)), 'a negative voxel size')
+    for v in (1e39, 1e-46):
+        raises(ValueError, lambda: piw.write_ims(f, a, voxel_size=(1, 1, v)), f'a voxel size of {v} (no 32-bit float)')
+    raises(ValueError, lambda: piw.write_ims(f, a, time_interval=0), 'time_interval=0')
     raises(ValueError, lambda: piw.write_ims(f, a, voxel_size={'x': 1, 'y': 2}), 'a voxel size mapping without z')
     raises(ValueError, lambda: piw.write_ims(f, a, block_size=(0, 64, 64)), 'a block size of 0')
     raises(TypeError, lambda: piw.write_ims(f, a, block_size=(1.5, 64, 64)), 'a block size of 1.5')
@@ -2008,8 +2051,10 @@ def test_cluster(tmp):
 
 
 SECTIONS = [('cli', test_cli), ('convert', test_convert), ('dataset', test_dataset), ('axes', test_axes),
-            ('roundtrip', test_roundtrip), ('layout', test_layout), ('golden', test_golden), ('threads', test_threads), ('progress', test_progress),
-            ('metadata', test_metadata), ('small_float32', test_small_float32), ('errors', test_errors), ('h5py', test_h5py), ('importorder', test_importorder),
+            ('roundtrip', test_roundtrip), ('layout', test_layout), ('golden', test_golden),
+            ('threads', test_threads), ('progress', test_progress),
+            ('metadata', test_metadata), ('small_float32', test_small_float32), ('locale', test_locale),
+            ('errors', test_errors), ('h5py', test_h5py), ('importorder', test_importorder),
             ('fork', test_fork), ('sigint', test_sigint), ('cluster', test_cluster)]
 
 

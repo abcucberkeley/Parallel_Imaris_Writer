@@ -31,6 +31,7 @@
 #include <stdexcept>
 #include <streambuf>
 #include <iomanip>
+#include <locale>
 #include <functional>
 #include <map>
 #include <memory>
@@ -574,7 +575,7 @@ inline std::string readStrAttr(hid_t o,const char* n){ if(H5Aexists(o,n)<=0) ret
     const H5Handle a(H5Aopen(o,n,H5P_DEFAULT),H5Aclose); if(a<0) return std::string();
     const H5Handle t(H5Aget_type(a),H5Tclose),s(H5Aget_space(a),H5Sclose); hssize_t np=H5Sget_simple_extent_npoints(s);
     std::vector<char> b((size_t)(np>0?np:1)+1,0); H5Aread(a,t,b.data()); return std::string(b.data()); }
-inline std::string fstr(float v,int p){ std::ostringstream o; o.setf(std::ios::fixed); o<<std::setprecision(p)<<v; return o.str(); }
+inline std::string fstr(float v,int p){ std::ostringstream o; o.imbue(std::locale::classic()); o.setf(std::ios::fixed); o<<std::setprecision(p)<<v; return o.str(); }
 inline bool writeU64(hid_t g,const char* n,const std::vector<uint64_t>& v){
     hsize_t d=v.size(); hid_t sp=H5Screate_simple(1,&d,NULL); if(sp<0) return false;
     hid_t ds=H5Dcreate2(g,n,H5T_STD_U64LE,sp,H5P_DEFAULT,H5P_DEFAULT,H5P_DEFAULT); bool ok=ds>=0&&H5Dwrite(ds,H5T_NATIVE_UINT64,H5S_ALL,H5S_ALL,H5P_DEFAULT,v.data())>=0;
