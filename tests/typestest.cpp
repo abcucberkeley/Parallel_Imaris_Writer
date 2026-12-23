@@ -23,6 +23,8 @@
 //   uint32       : 2 timepoints with values up to 4294967295 (tests/uint32max.h) through the one cluster path that takes
 //                  uint32: setup, the converter per timepoint, linkparts. Read through the link file, every level's
 //                  voxels and histogram and the ColorRange are right.
+//   setup        : its warning about data that the tile workers do not take names what does: linkparts, and monoplace but for
+//                  uint32; both are run.
 //   refused      : a float32 or a packs-store uint8 tile plan, a uint32 series plan, setup's packs-store worker on
 //                  uint8, a float32 part placed into a uint8 workdir.
 //   usage: typesTest <parallelimariswriter> <workdir>
@@ -378,6 +380,23 @@ int main(int argc, char** argv){
     CHECK(made, "the uint32 link flow failed");
     for(int t = 0; made && t < 2; t++)
         for(const std::string& b : uint32MaxProblems(outU, um[t], X, Y, Z, t)) CHECK(false, "uint32, timepoint %d: %s", t, b.c_str());
+
+    // ---------------- what setup says of data that the tile workers do not take ----------------
+    std::printf("[setup's warning] what it names takes the data\n");
+    struct Warned { const char* type; fs::path in; const char* pattern; const char* store; const char* says; bool places; };
+    for(const Warned& w : {Warned{"uint8", z8, "CamA_t0000", "packs", "+ monoplace or linkparts, or setup --store mono\n", true}, Warned{"uint8", z8, "CamA_t0000", "mono", nullptr, true},
+                           Warned{"float32", zf, "CamA_t0000", "mono", "+ monoplace or linkparts\n", true}, Warned{"float32", zf, "CamA_t0000", "packs", "+ monoplace or linkparts\n", true},
+                           Warned{"uint32", zm, "U32_t0000", "mono", "+ linkparts (monoplace does not take uint32)\n", false}}){
+        const std::string name = std::string(w.type) + "_" + w.store;
+        const fs::path wd = work / ("wd_warned_" + name), linked = work / ("warned_" + name + ".ims");
+        CHECK(run(E + " setup " + q(w.in) + " " + w.pattern + " " + q(wd) + " 128,128,128 " + VOXEL + " --store " + w.store, &o, log) == 0 &&
+              (w.says ? has(o, w.says) : !has(o, "WARNING")), "setup's warning, %s", name.c_str());
+        if(!w.says) continue;
+        CHECK(run(E + " -P " + w.pattern + " -F " + q(w.in) + " -o " + q(wd / "parts") + " -n part_t0_c0 -r zarr -v " + VOXEL) == 0 &&
+              run(E + " linkparts " + q(wd) + " " + q(linked) + " wd_warned_" + name + "/parts") == 0 && fs::exists(linked), "linkparts, %s", name.c_str());
+        const int rc = run(E + " monoplace " + q(wd) + " 0 0 " + q(wd / "parts" / "part_t0_c0.ims"), &o, log);
+        CHECK(w.places ? rc == 0 && run(E + " monofinish " + q(wd) + " --verify") == 0 : rc == 1 && has(o, "uint32"), "monoplace, %s", name.c_str());
+    }
 
     // ---------------- refused ----------------
     std::printf("[refused] nothing is written\n");

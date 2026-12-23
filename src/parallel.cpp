@@ -1093,7 +1093,13 @@ static int doSetup(int argc,char** argv){
     for(int r=0;r<(int)m.lev.size();++r){ long jr=jobsAtLevel(m,r); total+=jr; printf("    level %d: worker <workdir> %d <index> [count]   index 0..%ld  (%lld tiles/(ch*tp))\n",r,r,jr-1,(long long)((long long)m.lev[r].nt[0]*m.lev[r].nt[1]*m.lev[r].nt[2])); }
     printf("  total worker jobs across all levels: %ld\n",total);
     printf("  then: monitor <workdir> [out.ims]  (%s)\n",m.store=="mono"?"indexes the chunks the workers placed in the single file":"merges the packs");
-    if(tileTypeOk(m,wd).ok()==false) fprintf(stderr,"WARNING: %s; this %s input can only go through per-(timepoint,channel) converter jobs + monoplace or linkparts\n",UINT16_ONLY,m.dtype.c_str());
+    if(tileTypeOk(m,wd).ok()==false){
+#ifdef _WIN32
+        const char* const other="linkparts";   // the single-file store is not on Windows
+#else
+        const char* const other=m.dtype=="uint32"?"linkparts (monoplace does not take uint32)":m.dtype=="uint8"?"monoplace or linkparts, or setup --store mono":"monoplace or linkparts";
+#endif
+        fprintf(stderr,"WARNING: %s; this %s input can only go through per-(timepoint,channel) converter jobs + %s\n",UINT16_ONLY,m.dtype.c_str(),other); }
     return 0;
 }
 
