@@ -25,8 +25,8 @@ OpenMP threads, on one machine or split into independent tasks that many machine
 ### Install and check
 
 ```sh
-pip install parallel-imaris-writer          # wheels only: no compiler needed
-parallelimariswriter -h                     # prints the options; exit status 0
+pip install parallel-imaris-writer  # wheels only: no compiler needed
+parallelimariswriter -h  # prints the options; exit status 0
 python -c "import parallel_imaris_writer as piw; print(piw.__version__)"
 ```
 
@@ -39,11 +39,11 @@ clone: "Build" below, or wheels ("Releases"); a plain `pip install` of `python/`
 
 ```sh
 parallelimariswriter -r zarr -F /path/to/data -P CamA,CamB -o /path/to/out -n run1 -v 0.108,0.108,0.25 -C 512,512,256
-parallelimariswriter verify /path/to/out/run1.ims   # exit status 0: the file is complete
+parallelimariswriter verify /path/to/out/run1.ims  # exit status 0: the file is complete
 # the cluster steps: they call no scheduler; run each task as a job of your own job system
 parallelimariswriter plan /path/to/workdir -r zarr -F /path/to/data -P CamA,CamB -o /path/to/out -n run1 -v 0.108,0.108,0.25
-parallelimariswriter task /path/to/workdir convert <index> --threads 8   # each index the plan printed
-parallelimariswriter finish /path/to/workdir --verify --threads 16       # exit status 3 while a task is missing
+parallelimariswriter task /path/to/workdir convert <index> --threads 8  # each index the plan printed
+parallelimariswriter finish /path/to/workdir --verify --threads 16  # exit status 3 while a task is missing
 ```
 
 - Inputs: each `-P` pattern is a channel; the files of `-F` (`.tif`/`.tiff`, or `.zarr` folders; not `._*`)
@@ -132,6 +132,7 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
 - Convert again what 1.4.0 or earlier wrote from Linux or a Mac to a full (or over quota) SMB mount: despite exit
   status 0, data can be missing, and `verify` can miss it.
 - Up to 1.4.0, uint32 values from 4294967168 up became 0 in the reduced levels on x86-64.
+- Up to 1.4.0 `read_ims` gave zeros for chunks that a damaged chunk index had lost.
 - 3-D only; `uint8`, `uint16`, `uint32`, `float32`; no RGB TIFFs; `-C` splits a TIFF along Z only. The
   single-file cluster steps need a shared POSIX file system and are not on Windows, where paths are written with `/`.
 - Exit status: 0 done; 1 any error (one `ERROR:` line on stderr); 2 a subcommand's usage error (`usage:`,
@@ -160,8 +161,8 @@ GCC on Linux; Homebrew's `gcc@13` on macOS (`CC` and `CXX` set to it; Apple Clan
 UCRT64's gcc, libgomp, cmake and ninja on Windows. CMake 3.26+.
 
 ```sh
-cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DPIW_BUILD_TESTS=ON -DPIW_BUILD_PYTHON_LIB=ON -DCMAKE_INSTALL_LIBDIR=lib   # 1 to 1.5 min: downloads
-cmake --build build --parallel 4          # about 2.5 min (Linux); 1.5 GB with the suite run
+cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DPIW_BUILD_TESTS=ON -DPIW_BUILD_PYTHON_LIB=ON -DCMAKE_INSTALL_LIBDIR=lib  # 1 to 1.5 min: downloads
+cmake --build build --parallel 4  # about 2.5 min (Linux); 1.5 GB with the suite run
 cmake --build build --target release
 cmake --install build --prefix install --component python
 ```
@@ -172,10 +173,10 @@ libuuid step calls make). Without the two `PIW_` options it builds only the prog
 ### Test
 
 ```sh
-ctest --test-dir build -N                                          # lists the tests; -R <name> runs one
-ctest --test-dir build -R roundtrip --output-on-failure            # quick: seconds
-ctest --test-dir build --output-on-failure                         # the suite: about 2 min on 8 cores
-ctest --test-dir build -R runtimeIsolation -V --no-tests=error     # what each binary binds to the readers
+ctest --test-dir build -N  # lists the tests; -R <name> runs one
+ctest --test-dir build -R roundtrip --output-on-failure  # quick: seconds
+ctest --test-dir build --output-on-failure  # the suite: about 2 min on 8 cores
+ctest --test-dir build -R runtimeIsolation -V --no-tests=error  # what each binary binds to the readers
 ```
 
 - A pass: every test passes; on Windows 6 report "skipped" by design. Before a commit: the suite.

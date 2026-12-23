@@ -5,6 +5,8 @@
 //             dataset and the chunk (it was zeros without an error), a region of the chunks in front of it has the right
 //             voxels, and one of the chunks behind it is an error or has the right voxels (HDF5 looks a chunk up by
 //             walking the leaves from the first);
+//   record  : one chunk's record in the index with a stored size of 0, and one without an address (all bits set): that
+//             chunk is an error, the others have the right voxels;
 //   sparse  : every second chunk written, the others read as zeros; and an image without any chunk, all zeros.
 //   usage: readErrorTest <path-to-parallelimariswriter (not used)> [workdir]
 #include <cstdint>
@@ -154,6 +156,25 @@ int main(int argc, char** argv){
     check(s.ok() && right, "damaged: the chunks in front of that leaf have the right voxels " + s.message);
     s = read(file, chunkAt(X - CHUNK, Y - CHUNK, Z - CHUNK), All, right);
     check(!s.ok() || right, "damaged: the last chunk is an error or has the right voxels " + s.message);
+
+    // The key of entry i is at 24 + 48 i, its chunk's address (8 bytes) after the 40 bytes of the key.
+    const std::string record = (work/"record.ims").string();
+    const size_t entry = littleEndian(bytes, leaf.address + 6, 2)/2, key = leaf.address + 24 + 48*entry;
+    const Region chunk = chunkAt(littleEndian(bytes, key + 24, 8), littleEndian(bytes, key + 16, 8), littleEndian(bytes, key + 8, 8));
+    const Region next = chunkAt(littleEndian(bytes, key + 72, 8), littleEndian(bytes, key + 64, 8), littleEndian(bytes, key + 56, 8));
+    for(const bool size : {true, false}){
+        const std::string what = size ? "a record with a stored size of 0: " : "a record without an address: ";
+        FILE* f = std::fopen(record.c_str(), "wb");
+        const bool copied = f && std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+        check(f && std::fclose(f) == 0 && copied &&
+              (size ? overwrite(record, key, "\0\0\0\0", 4) : overwrite(record, key + 40, "\xff\xff\xff\xff\xff\xff\xff\xff", 8)), what + "written");
+        s = read(record, chunk, All, right);
+        check(s.code == piw::Code::ReadFailed, what + "its chunk is an error: " + (s.ok() ? std::string(right ? "no error" : "no error, and other voxels") : s.message));
+        s = read(record, all, All, right);
+        check(s.code == piw::Code::ReadFailed, what + "the whole image is an error " + s.message);
+        s = read(record, next, All, right);
+        check(s.ok() && right, what + "the next chunk has the right voxels " + s.message);
+    }
 
     const std::string sparse = (work/"sparse.ims").string(), empty = (work/"empty.ims").string();
     check(writeFile(sparse, EverySecond) && writeFile(empty, None), "the files with chunks missing are written");

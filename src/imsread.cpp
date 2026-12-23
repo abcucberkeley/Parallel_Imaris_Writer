@@ -1030,16 +1030,16 @@ Status datasetLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepo
 }
 
 // The stored size of the chunk at aOffset (z, y, x), 0 for one that was never written: HDF5 finds that without an error
-// and gives no address. A failure is a chunk index that cannot be read, which does not say whether the chunk is there.
+// and gives no address and no size. A failure is a chunk index that cannot be read, which does not say whether the chunk
+// is there, and so is a record with only one of the two.
 Status lookUpChunk(hid_t aDataset, const std::string& aPath, const hsize_t aOffset[3], hsize_t& aStored){
     unsigned vMask = 0;
     haddr_t vAddress = HADDR_UNDEF;
     aStored = 0;
-    if(H5Dget_chunk_info_by_coord(aDataset, aOffset, &vMask, &vAddress, &aStored) < 0){
+    if(H5Dget_chunk_info_by_coord(aDataset, aOffset, &vMask, &vAddress, &aStored) < 0 || (vAddress == HADDR_UNDEF) != (aStored == 0)){
         return Status(Code::ReadFailed, "could not look up a chunk of " + aPath + " at (x, y, z) " + std::to_string(aOffset[2]) + "," +
                       std::to_string(aOffset[1]) + "," + std::to_string(aOffset[0]) + ": its chunk index is damaged or cannot be read");
     }
-    if(vAddress == HADDR_UNDEF) aStored = 0;
     return Status();
 }
 
