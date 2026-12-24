@@ -283,6 +283,63 @@ static void testPlacement(const std::string& work){
 }
 
 // ---------------- driver and sidecar failures ----------------
+static MonoChunk chunkAt(uint32_t level,uint32_t cx,uint32_t cz,uint64_t offset,uint32_t size){
+    MonoChunk c; std::memset(&c,0,sizeof c); c.level=(uint16_t)level; c.cx=cx; c.cz=cz; c.offset=offset; c.size=size; return c; }
+static MonoIdxLevel levelAt(uint32_t level,uint64_t x,uint64_t z,uint32_t cz){
+    MonoIdxLevel l; l.level=level; l.dtype=MONO_U16; l.size[0]=x; l.size[1]=200; l.size[2]=z; l.chunk[0]=l.chunk[1]=256; l.chunk[2]=cz;
+    l.grid[0]=(uint32_t)((x+255)/256); l.grid[1]=1; l.grid[2]=(uint32_t)((z+cz-1)/cz); l.nChunks=(uint64_t)l.grid[0]*l.grid[2]; return l; }
+// A part without ranges is still written as version 1, byte for byte as 1.4.0 does, which can finish it: the hash is that of
+// 1.4.0's file.
+static void testOldSidecar(const std::string& dir){
+    MonoIdx x; x.owner="P_C1_T2"; x.timepoint=2; x.channel=1; x.claimOffset=MONO_RAW_BEGIN; x.claimSize=8192; x.blobBytes=5970;
+    x.levels={levelAt(0,300,7,8),levelAt(1,150,7,8)};
+    x.chunks={chunkAt(0,0,0,MONO_RAW_BEGIN,5000),chunkAt(0,1,0,MONO_RAW_BEGIN+5000,70),chunkAt(1,0,0,MONO_RAW_BEGIN+5070,900)};
+    const std::string p=dir+"/old.idx"; std::string e; std::vector<uint8_t> b;
+    CHECK(mono_idx_write(p,x,&e)&&mono_read_file(p,b,&e),"sidecar without ranges: %s",e.c_str());
+    CHECK(b.size()==304&&mono_fnv1a(b.data(),b.size())==0x9d1b1e3072b47968ull,"the version 1 sidecar has changed (%zu bytes, %016llx)",b.size(),(unsigned long long)mono_fnv1a(b.data(),b.size()));
+}
+// Version 2: two levels of chunks in n ranges, which lie in the file in another order than their numbers.
+static void testRangeSidecar(const std::string& dir,size_t n){
+    const uint32_t nz=(uint32_t)std::max<size_t>(8,2*n);
+    MonoIdx x; x.owner="P_C0_T3"; x.timepoint=3; x.channel=0; x.levels={levelAt(0,300,(uint64_t)nz*8,8),levelAt(1,150,nz*4,8)};
+    const uint64_t size=1u<<20;
+    for(size_t k=0;k<n;k++){ MonoRange r; r.offset=MONO_RAW_BEGIN+(n-1-k)*(size+MONO_ALIGN); r.size=size; r.sum=0x9E3779B97F4A7C15ull*(k+1); x.ranges.push_back(r); }
+    std::vector<uint64_t> used(n,0); size_t at=0;
+    for(const MonoIdxLevel& l:x.levels) for(uint32_t z=0;z<l.grid[2];z++) for(uint32_t cx=0;cx<l.grid[0];cx++){
+        const size_t k=at++%n; const uint32_t s=100+(uint32_t)at;
+        x.chunks.push_back(chunkAt(l.level,cx,z,x.ranges[k].offset+used[k],s)); used[k]+=s; x.sums.push_back(at*0x100000001B3ull); x.blobBytes+=s; }
+    x.claimSize=n*size;
+    const std::string p=dir+"/ranges.idx"; std::string e; MonoIdx y;
+    CHECK(mono_idx_write(p,x,&e)&&mono_idx_read(p,y,&e),"sidecar of %zu ranges: %s",n,e.c_str());
+    bool same=y.owner==x.owner&&y.timepoint==3&&y.channel==0&&y.ranges.size()==n&&y.sums==x.sums&&y.claimSize==x.claimSize&&y.blobBytes==x.blobBytes
+              &&y.chunks.size()==x.chunks.size()&&y.levels.size()==2&&!std::memcmp(y.chunks.data(),x.chunks.data(),x.chunks.size()*sizeof(MonoChunk));
+    for(size_t k=0;same&&k<n;k++) same=y.ranges[k].offset==x.ranges[k].offset&&y.ranges[k].size==x.ranges[k].size&&y.ranges[k].sum==x.ranges[k].sum;
+    CHECK(same,"a sidecar of %zu ranges was read back with other values",n);
+    CHECK(mono_idx_validate(y,true,&e),"a complete sidecar of %zu ranges flagged incomplete: %s",n,e.c_str());
+    std::vector<uint8_t> raw; mono_read_file(p,raw,&e);
+    CHECK(raw.size()>16&&raw[8]==2,"a sidecar of ranges is not version 2");
+    for(size_t i=8;i<raw.size();i+=std::max<size_t>(1,raw.size()/97)){ std::vector<uint8_t> b(raw); b[i]^=0x10; mono_write_atomic(p,b.data(),b.size(),&e);
+        CHECK(!mono_idx_read(p,y,&e),"a flipped byte at %zu of a sidecar of ranges was not detected",i); }
+    for(size_t cut:{(size_t)1,(size_t)8,raw.size()/2,raw.size()-20}){ std::vector<uint8_t> b(raw.begin(),raw.end()-(std::ptrdiff_t)cut); mono_write_atomic(p,b.data(),b.size(),&e);
+        CHECK(!mono_idx_read(p,y,&e),"a sidecar of ranges without its last %zu bytes was accepted",cut); }
+    { std::vector<uint8_t> b(raw); b[8]=3; mono_write_atomic(p,b.data(),b.size(),&e);
+      CHECK(!mono_idx_read(p,y,&e)&&e.find("version 3")!=std::string::npos&&e.find("newer")!=std::string::npos,"version 3: %s",e.c_str()); }
+    const auto refused=[&](const MonoIdx& b,const char* why,const char* what){
+        CHECK(!mono_idx_write(p,b,&e)&&e.find(why)!=std::string::npos,"%s was accepted, or: %s",what,e.c_str()); };
+    { MonoIdx b=x; b.ranges[0].offset=MONO_RAW_BEGIN-MONO_ALIGN; refused(b,"bad range","a range before the chunks' region"); }
+    { MonoIdx b=x; b.ranges[0].offset+=1; refused(b,"bad range","an unaligned range"); }
+    { MonoIdx b=x; b.ranges[0].size-=1; refused(b,"bad range","a range of an odd size"); }
+    { MonoIdx b=x; b.chunks.back().offset=MONO_RAW_BEGIN+n*(size+MONO_ALIGN); refused(b,"not inside a range","a chunk outside every range"); }
+    { MonoIdx b=x; b.chunks[0].offset=x.ranges[0].offset+size-10; refused(b,"not inside a range","a chunk that leaves its range"); }
+    { MonoIdx b=x; MonoRange r; r.offset=MONO_RAW_BEGIN+n*(size+MONO_ALIGN); r.size=4096; b.ranges.push_back(r); b.claimSize+=4096; refused(b,"no chunk","a range without a chunk"); }
+    { MonoIdx b=x; b.ranges.push_back(b.ranges[0]); refused(b,"overlap","a range listed twice"); }
+    { MonoIdx b=x; b.sums.pop_back(); refused(b,"checksums","a missing checksum"); }
+    { MonoIdx b=x; std::swap(b.chunks[0],b.chunks[1]); refused(b,"out of order","chunks out of order"); }
+    { MonoIdx b=x; b.chunks[1].mask=1; refused(b,"filter mask 1","a chunk with a filter mask"); }
+    { MonoIdx b=x; b.claimSize+=4096; refused(b,"other sizes","a wrong sum of the ranges"); }
+    { MonoIdx b=x; b.chunks[0].offset=b.chunks[n].offset+1; refused(b,"overlap","overlapping chunks"); }
+    CHECK(mono_range_owner("P_C0_T3",7,0xABCull)=="P_C0_T3.7.0000000000000abc","the name of a range: %s",mono_range_owner("P_C0_T3",7,0xABCull).c_str());
+}
 static void testNegative(const std::string& work){
     std::printf("[negative] driver rule violations and bad sidecars\n");
     std::string dir=work+"/neg"; mkdirp(dir);
@@ -379,6 +436,9 @@ static void testNegative(const std::string& work){
     { MonoIdx b=x; b.levels[0].grid[2]++; CHECK(!mono_idx_write(p,b,&e),"an inconsistent grid was accepted"); }
     { MonoIdx b=x; b.chunks[0].level=3; CHECK(!mono_idx_write(p,b,&e),"a chunk of an unknown level was accepted"); }
     { MonoIdx b=x; b.claimOffset+=1; CHECK(!mono_idx_write(p,b,&e),"an unaligned claim was accepted"); }
+    { MonoIdx b=x; b.sums.assign(b.chunks.size(),1); CHECK(!mono_idx_write(p,b,&e),"checksums without ranges were accepted"); }
+    testOldSidecar(dir);
+    for(size_t n:{1,2,200}) testRangeSidecar(dir,n);
 }
 
 // ---------------- claims ----------------

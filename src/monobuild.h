@@ -22,6 +22,7 @@ struct FileSpec {
     imscore::Manifest im;            // the metadata's source: size, voxel size, channels, timepoints
     std::function<void(int k,size_t r,size_t& n,MonoChunkAt& at)> chunks;            // dataset (k, r): its chunks, (z, y, x) order
     std::function<Status(int r,int t,int c,std::vector<uint64_t>& bins)> hist;        // level r of (t, c): exact 65536 bins
+    std::function<const uint64_t*(int k,size_t r)> sums;                              // set: XXH64 of each of these chunks' stored bytes, or NULL
     std::function<Status(int r,int t,int c,hid_t g)> writeHist;                       // set: writes level r of (t, c)'s histograms
                                                                                       // itself (float32, uint32); hist is not used
     imscore::ColorRangeFn colorRange;                                                 // set: the ColorRange (float32, uint32)
@@ -49,7 +50,7 @@ Status buildFile(const FileSpec& s,MonoVfd& vfd,const std::vector<std::vector<ui
 // Reopens the file with the stock driver: every chunk index must equal the chunks it was built from.
 Status checkFile(const FileSpec& s,const MonoVfd& vfd,MonoFinishResult& res,Library library);
 // --verify: reads and decodes every chunk of the file again and compares its voxels with the writer's histograms
-// (s: partial, nT, nC, threads, geo, chunks, hist).
+// (s: partial, nT, nC, threads, geo, chunks, hist), and its stored bytes with the writer's checksums (sums).
 Status verifyChunks(const FileSpec& s,MonoFinishResult& res);
 
 } }

@@ -11,6 +11,8 @@
 #include "monovfd.h"
 #include "processlock.h"
 #include "piwfile.h"
+#define XXH_NAMESPACE LZ4_   // as lz4_static is built
+#include "xxhash.h"
 #include "bpHistogram.h"   // bpLimitDecimals, bpIsSmallColorRange (not in imscore.h: on macOS its bpSize is another type than imscore's)
 #include <algorithm>
 #include <atomic>
@@ -23,6 +25,8 @@
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <functional>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -432,8 +436,9 @@ bool singleNodeLayout(const std::vector<MonoIdxLevel>& geo,int nT,std::vector<Mo
     return true;
 }
 // Decodes the n placed chunks at(0..n-1) of one level of one dataset (fd: the file being built) into its dense
-// X*Y*Z volume (the level's samples, as bytes).
-Status decodeLevel(int fd,const MonoIdxLevel& from,size_t n,const MonoChunkAt& at,int T,std::vector<uint8_t>& vol){
+// X*Y*Z volume (the level's samples, as bytes). sums: the checksums of their stored bytes, or NULL.
+const char* const CHANGED="its bytes are not those that its task wrote (checksum)";
+Status decodeLevel(int fd,const MonoIdxLevel& from,size_t n,const MonoChunkAt& at,const uint64_t* sums,int T,std::vector<uint8_t>& vol){
     const imscore::bpSize size[3]={from.size[0],from.size[1],from.size[2]}, b[3]={from.chunk[0],from.chunk[1],from.chunk[2]};
     const size_t eb=mono_dtype_bytes(from.dtype), sb=mono_dtype_shuffle(from.dtype);
     vol.assign((size_t)(size[0]*size[1]*size[2])*eb,0);
@@ -443,7 +448,7 @@ Status decodeLevel(int fd,const MonoIdxLevel& from,size_t n,const MonoChunkAt& a
         std::vector<uint8_t> cb,vox;
         for(;;){ size_t i=next.fetch_add(1); if(i>=n||fe.set) break; MonoChunk ch; at(i,ch);
             cb.resize(ch.size); int re=preadAll(fd,cb.data(),ch.size,ch.offset);
-            imscore::Status ds=re?imscore::Status::fail(strerror(re)):imscore::decodeChunk(cb.data(),ch.size,vox,rawFrom,sb);
+            imscore::Status ds=re?imscore::Status::fail(strerror(re)):sums&&XXH64(cb.data(),ch.size,0)!=sums[i]?imscore::Status::fail(CHANGED):imscore::decodeChunk(cb.data(),ch.size,vox,rawFrom,sb);
             if(!ds.ok()){ fe.put("level "+u64s(from.level)+" chunk ("+u64s(ch.cx)+","+u64s(ch.cy)+","+u64s(ch.cz)+") at "+u64s(ch.offset)+": "+ds.message); break; }
             imscore::chunkToVolumeBytes(vox.data(),b,ch.cx,ch.cy,ch.cz,size,eb,vol.data());
         } });
@@ -455,12 +460,12 @@ Status decodeLevel(int fd,const MonoIdxLevel& from,size_t n,const MonoChunkAt& a
 // bytes ImarisWriter writes), creates <g>/Data with to's geometry and writes them with H5Dwrite_chunk; HDF5
 // puts them after the raw region (the placement driver passes un-armed writes through). out: the chunks
 // written, with their file addresses.
-Status rechunkLevel(int fd,hid_t g,const MonoIdxLevel& from,const MonoIdxLevel& to,const MonoChunk* chunks,size_t n,int T,
+Status rechunkLevel(int fd,hid_t g,const MonoIdxLevel& from,const MonoIdxLevel& to,const MonoChunk* chunks,const uint64_t* sums,size_t n,int T,
                     std::vector<MonoChunk>& out){
     out.clear();
     const uint64_t X=from.size[0],Y=from.size[1],Z=from.size[2]; const size_t eb=mono_dtype_bytes(from.dtype), sb=mono_dtype_shuffle(from.dtype);
     std::vector<uint8_t> vol;
-    Status ls=decodeLevel(fd,from,n,[chunks](size_t k,MonoChunk& ch){ ch=chunks[k]; },T,vol); if(!ls.ok()) return ls;
+    Status ls=decodeLevel(fd,from,n,[chunks](size_t k,MonoChunk& ch){ ch=chunks[k]; },sums,T,vol); if(!ls.ok()) return ls;
     std::string x;
     const uint64_t bx=to.chunk[0],by=to.chunk[1],bz=to.chunk[2],gx=to.grid[0],gy=to.grid[1];
     const size_t nn=(size_t)to.nChunks;
@@ -802,7 +807,7 @@ namespace {
 // The thumbnail's voxels (imsthumb.h): level thumbnailLevel of timepoint 0, every channel, decoded from the placed
 // chunks (chunks(c, r, n, at): those of channel c at that level; a re-chunked level's placed chunks stay valid in the
 // raw region). Read before the HDF5 work, without the library mutex.
-typedef std::function<void(int c,size_t r,size_t& n,MonoChunkAt& at)> PlacedFn;
+typedef std::function<const uint64_t*(int c,size_t r,size_t& n,MonoChunkAt& at)> PlacedFn;   // returns their checksums, or NULL
 Status readThumbnailVolumes(const std::string& partial,const std::vector<MonoIdxLevel>& geo,const PlacedFn& chunks,
                             int nC,int T,std::vector<std::vector<uint8_t> >& vol){
     std::vector<imscore::Vec3> sizes;
@@ -811,8 +816,8 @@ Status readThumbnailVolumes(const std::string& partial,const std::vector<MonoIdx
     FdGuard fd(open(partial.c_str(),O_RDONLY));
     if(fd.fd<0) return Status(Code::ReadFailed,"cannot open "+partial+": "+strerror(errno));
     vol.assign((size_t)nC,std::vector<uint8_t>());
-    for(int c=0;c<nC;c++){ size_t n=0; MonoChunkAt at; chunks(c,r,n,at);
-        Status s=decodeLevel(fd.fd,geo[r],n,at,T,vol[(size_t)c]);
+    for(int c=0;c<nC;c++){ size_t n=0; MonoChunkAt at; const uint64_t* sums=chunks(c,r,n,at);
+        Status s=decodeLevel(fd.fd,geo[r],n,at,sums,T,vol[(size_t)c]);
         if(!s.ok()) return Status(s.code,"thumbnail of timepoint 0, channel "+std::to_string(c)+": "+s.message); }
     return Status();
 }
@@ -1051,7 +1056,11 @@ Status verifyFile(const detail::FileSpec& s,MonoFinishResult& res){
         for(int w=0;w<T;w++) hist[(size_t)w].assign(65536,0);
         FirstError fe;
         auto where=[&](const MonoChunk& ch){ return "t="+std::to_string(t)+" c="+std::to_string(c)+" level "+u64s(r)+" chunk ("+u64s(ch.cx)+","+u64s(ch.cy)+","+u64s(ch.cz)+") at "+u64s(ch.offset)+": "; };
-        auto decode=[&](int w,const MonoChunk& ch,const uint8_t* cb){
+        const uint64_t* sums=s.sums?s.sums(k,r):NULL;
+        auto decode=[&](int w,size_t i,const uint8_t* cb){   // chunk i, whose stored bytes are cb
+            MonoChunk ch; at(i,ch);
+            // The histogram does not tell voxels that changed places, nor does LZ4 a changed byte of a chunk it could not compress.
+            if(sums&&XXH64(cb,ch.size,0)!=sums[i]){ fe.put(where(ch)+CHANGED); return false; }
             if(sh[(size_t)w].size()<li.raw) sh[(size_t)w].resize(li.raw);
             imscore::Status ds=countChunk(cb,ch.size,ch.cx,ch.cy,ch.cz,li,sh[(size_t)w].data(),hist[(size_t)w].data());
             if(!ds.ok()){ fe.put(where(ch)+ds.message); return false; }
@@ -1077,7 +1086,7 @@ Status verifyFile(const detail::FileSpec& s,MonoFinishResult& res){
                         std::vector<uint8_t>& cb=cbuf[(size_t)w]; cb.resize(ch.size);
                         int re=preadAll(fd.fd,cb.data(),ch.size,ch.offset);
                         if(re){ fe.put(where(ch)+strerror(re)); break; }
-                        if(!decode(w,ch,cb.data())) break; } }); };
+                        if(!decode(w,b+i,cb.data())) break; } }); };
             if(!readers) direct();
             else {
                 const size_t budget=(size_t)(256u<<20), perBudget=std::max<size_t>(1,budget/std::max<size_t>(1,li.raw));
@@ -1088,7 +1097,7 @@ Status verifyFile(const detail::FileSpec& s,MonoFinishResult& res){
                 if(slots.size()<nSlots) slots.resize(nSlots);
                 for(size_t i=0;i<nSlots;i++) if(slots[i].size()<slotBytes) slots[i].resize(slotBytes);
                 std::mutex mu; std::condition_variable freed, queued;
-                std::vector<size_t> freeList; std::deque<std::pair<size_t,MonoChunk> > ready;
+                std::vector<size_t> freeList; std::deque<std::pair<size_t,size_t> > ready;   // slot, chunk
                 for(size_t i=0;i<nSlots;i++) freeList.push_back(i);
                 // readersLeft counts the readers that run, plus one held while the threads are started: decoders stop
                 // once it is 0 and the queue is empty. stop is set only on a failure (or a thread's unexpected exit).
@@ -1126,7 +1135,7 @@ Status verifyFile(const detail::FileSpec& s,MonoFinishResult& res){
                             int re=preadAll(fd.fd,cb.data(),ch.size,ch.offset);
                             if(!re&&vs.failRead>=0&&b+i==(size_t)vs.failRead) re=EIO;
                             if(re){ halt(where(ch)+strerror(re)); break; }
-                            std::lock_guard<std::mutex> g(mu); ready.push_back(std::make_pair(slot,ch)); queued.notify_one();
+                            std::lock_guard<std::mutex> g(mu); ready.push_back(std::make_pair(slot,b+i)); queued.notify_one();
                         }
                     }
                     catch(const std::exception& e){ halt(e.what()); }
@@ -1135,7 +1144,7 @@ Status verifyFile(const detail::FileSpec& s,MonoFinishResult& res){
                     Exit ex(mu,freed,queued,stop,NULL);
                     try{
                         for(;;){
-                            std::pair<size_t,MonoChunk> it;
+                            std::pair<size_t,size_t> it;
                             {
                                 std::unique_lock<std::mutex> g(mu); queued.wait(g,[&]{ return stop||!ready.empty()||readersLeft==0; });
                                 if(stop) break;
@@ -1299,27 +1308,37 @@ Status finishParts(const MonoFinishOptions& o,const MonoManifest& m,const std::s
         return Status(Code::NotFound,u64s(res.missing.size())+" of "+u64s(nP)+" parts are not placed yet: "+listOf(res.missing)+" (run monoplace for them)");
 
     detail::OwnFile own; s=holdPartial(own,wd,partial); if(!s.ok()){ res.alreadyFinished=s.code==Code::NotFound||!exists(partial); return s; }
-    // 2. each sidecar's range must be a claim of its owner in the journal, and its blob there; then seal: the raw region ends there
+    // 2. each sidecar's range (or ranges) must be a claim of its owner in the journal, and its blob there; then seal: the raw region ends there
     MonoClaims claims;
     if(!claims.open(monoDir(wd),"",&e)) return Status(Code::ReadFailed,e);
     std::vector<MonoClaim> recs, want; bool sealed=false;
     if(!claims.list(recs,&sealed,&e)) return Status(Code::ReadFailed,e);
-    for(int k=0;k<nP;k++){ MonoClaim w; w.owner=idx[(size_t)k].owner; w.offset=idx[(size_t)k].claimOffset; w.size=idx[(size_t)k].claimSize; want.push_back(w); }
+    for(int k=0;k<nP;k++){ MonoClaim w; w.owner=idx[(size_t)k].owner; w.offset=idx[(size_t)k].claimOffset; w.size=idx[(size_t)k].claimSize;
+        const std::vector<MonoRange>& ranges=idx[(size_t)k].ranges; if(ranges.empty()) want.push_back(w);
+        for(size_t i=0;i<ranges.size();i++){ w.owner=mono_range_owner(idx[(size_t)k].owner,i,ranges[i].sum); w.offset=ranges[i].offset; w.size=ranges[i].size; want.push_back(w); } }
     s=checkClaimed(recs,want); if(!s.ok()) return s;
     for(int k=0;k<nP;k++) res.chunks+=idx[(size_t)k].chunks.size();
     std::vector<std::vector<size_t> > first((size_t)nP);
     for(int k=0;k<nP;k++) first[(size_t)k]=levelRanges(idx[(size_t)k]);
     std::vector<BlobEnds> ends;
-    for(int k=0;k<nP;k++){ const MonoIdx& ix=idx[(size_t)k]; BlobEnds b; b.owner=ix.owner; b.sidecar=idxPath(wd,k/nC,k%nC); b.a=ix.chunks.front(); b.b=ix.chunks.back();
-        b.rawA=levelInfo(geo[b.a.level]).raw; b.rawB=levelInfo(geo[b.b.level]).raw; ends.push_back(b); }
+    for(int k=0;k<nP;k++){ const MonoIdx& ix=idx[(size_t)k]; BlobEnds b; b.owner=ix.owner; b.sidecar=idxPath(wd,k/nC,k%nC);
+        const auto add=[&](const MonoChunk& a,const MonoChunk& z){ b.a=a; b.b=z; b.rawA=levelInfo(geo[a.level]).raw; b.rawB=levelInfo(geo[z.level]).raw; ends.push_back(b); };
+        if(ix.ranges.empty()){ add(ix.chunks.front(),ix.chunks.back()); continue; }
+        std::map<uint64_t,std::pair<const MonoChunk*,const MonoChunk*> > at;   // each range: its first and last chunk (it has one: mono_idx_validate)
+        for(const MonoRange& r:ix.ranges) at[r.offset]=std::make_pair((const MonoChunk*)NULL,(const MonoChunk*)NULL);
+        for(const MonoChunk& ch:ix.chunks){ auto& r=std::prev(at.upper_bound(ch.offset))->second;
+            if(!r.first||ch.offset<r.first->offset) r.first=&ch;
+            if(!r.second||ch.offset>r.second->offset) r.second=&ch; }
+        for(const auto& r:at) add(*r.second.first,*r.second.second); }
     s=checkBlobEnds(partial,ends,T); if(!s.ok()) return s;   // before the seal: a missing blob can still be written
     MonoClaim seal;
     if(!claims.seal(seal,&e)) return Status(Code::WriteFailed,e);
     const uint64_t rawEnd=seal.offset; res.rawEnd=rawEnd;
     auto placed=[&](int k,size_t r,size_t& n,MonoChunkAt& at){ const MonoChunk* base=idx[(size_t)k].chunks.data()+first[(size_t)k][r];
         n=first[(size_t)k][r+1]-first[(size_t)k][r]; at=[base](size_t i,MonoChunk& ch){ ch=base[i]; }; };
+    const auto sumsOf=[&](int k,size_t r)->const uint64_t*{ const std::vector<uint64_t>& v=idx[(size_t)k].sums; return v.empty()?NULL:v.data()+first[(size_t)k][r]; };
     std::vector<std::vector<uint8_t> > thumbVol;
-    s=readThumbnailVolumes(partial,geo,[&](int c,size_t r,size_t& n,MonoChunkAt& at){ placed(c,r,n,at); },nC,T,thumbVol); if(!s.ok()) return s;   // timepoint 0: k = c
+    s=readThumbnailVolumes(partial,geo,[&](int c,size_t r,size_t& n,MonoChunkAt& at){ placed(c,r,n,at); return sumsOf(c,r); },nC,T,thumbVol); if(!s.ok()) return s;   // timepoint 0: k = c
     res.readSeconds=seconds()-t0;
 
     // levels whose chunks a single-node conversion of all nT timepoints lays out differently: re-chunked
@@ -1336,6 +1355,7 @@ Status finishParts(const MonoFinishOptions& o,const MonoManifest& m,const std::s
     fs.chunks=[&](int k,size_t r,size_t& n,MonoChunkAt& at){   // the chunks the file's index holds
         if(rechunk[r]){ const MonoChunk* base=newChunks[(size_t)k][r].data(); n=newChunks[(size_t)k][r].size(); at=[base](size_t i,MonoChunk& ch){ ch=base[i]; }; }
         else placed(k,r,n,at); };
+    fs.sums=[&](int k,size_t r){ return rechunk[r]?NULL:sumsOf(k,r); };
     fs.hist=[&](int r,int t,int c,std::vector<uint64_t>& bins){ return readHist(histPath(wd,r,t,c),geo[(size_t)r],bins); };
     // float32: every part's stored histograms are written as they are, and the ColorRange comes from them: with one
     // timepoint it is the part's own (the same text a single-node conversion writes); with more, ImarisWriter's
@@ -1356,7 +1376,7 @@ Status finishParts(const MonoFinishOptions& o,const MonoManifest& m,const std::s
     if(!res.rechunkedLevels.empty()&&rfd.fd<0) return Status(Code::ReadFailed,"cannot open "+partial+": "+strerror(errno));
     fs.data=[&](int k,size_t r,hid_t g,MonoVfd& vfd)->Status{
         const MonoChunk* base=idx[(size_t)k].chunks.data()+first[(size_t)k][r]; const size_t n=first[(size_t)k][r+1]-first[(size_t)k][r];
-        if(rechunk[r]){ Status rs=rechunkLevel(rfd.fd,g,geo[r],fs.geo[r],base,n,T,newChunks[(size_t)k][r]);
+        if(rechunk[r]){ Status rs=rechunkLevel(rfd.fd,g,geo[r],fs.geo[r],base,sumsOf(k,r),n,T,newChunks[(size_t)k][r]);
             if(rs.ok()) res.rechunkedChunks+=newChunks[(size_t)k][r].size();
             return rs; }
         std::string ie;
@@ -1451,7 +1471,7 @@ Status finishTiles(const MonoFinishOptions& o,const std::string& wd,const std::s
         at=[O,S,gx,gy,lv](size_t i,MonoChunk& ch){ ch.offset=O[i]; ch.size=S[i]; ch.cx=(uint32_t)(i%gx); ch.cy=(uint32_t)((i/gx)%gy); ch.cz=(uint32_t)(i/((size_t)gx*gy));
             ch.mask=0; ch.level=lv; ch.reserved=0; }; };
     std::vector<std::vector<uint8_t> > thumbVol;
-    s=readThumbnailVolumes(partial,geo,[&](int c,size_t r,size_t& n,MonoChunkAt& at){ denseAt(c,r,n,at); },nC,T,thumbVol); if(!s.ok()) return s;   // timepoint 0: k = c
+    s=readThumbnailVolumes(partial,geo,[&](int c,size_t r,size_t& n,MonoChunkAt& at){ denseAt(c,r,n,at); return (const uint64_t*)NULL; },nC,T,thumbVol); if(!s.ok()) return s;   // timepoint 0: k = c
     res.readSeconds=seconds()-t0;
 
     // 3.-6. the file: every placed chunk indexed as it is (setup laid the levels out for nT timepoints)
