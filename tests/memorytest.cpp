@@ -15,9 +15,11 @@
 // The files that are written with HDF5 alone also with a disk that is full from some write on and then a failed allocation.
 // Every part runs in a process of its own (not on Windows, where only the parts that take one run, in this one): one
 // that ends or hangs is a failure of that part alone.
+// CTest runs the parts in several entries (tests/testparts.h); without an argument the program runs them all.
 // PIW_MEMORYTEST_LONG=1 fails every allocation (over a minute); otherwise of the conversions and of the tiles'
 // calls, which repeat themselves, the first ones and a selection of the others.
-//   usage: memoryTest <path-to-parallelimariswriter (not used)> [workdir] [<part> [<call>]]   (a call: the first letters of its name)
+//   usage: memoryTest <path-to-parallelimariswriter (not used)> [workdir] [<entry or part> [<call>]]
+//          (of the list in main; a call: the first letters of its name)
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -60,6 +62,7 @@
 #include "zarr.h"                // cpp-zarr
 #include "parallelwritezarr.h"
 #include "imsutil.h"
+#include "testparts.h"
 #ifdef __linux__
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -1024,40 +1027,40 @@ static void clusterPart(const fs::path& work, const std::string& kind, const std
 }
 #endif
 
-struct Part { const char* name; std::function<void(const fs::path&)> run; bool imarisWriter = false; };   // imarisWriter: it writes
-
 int main(int argc, char** argv){
     const fs::path work = fs::absolute(argc > 2 ? argv[2] : "memory_work");
     const std::string only = argc > 3 ? argv[3] : "";
     if(argc > 4) gOnly = argv[4];
     if(const char* e = std::getenv("PIW_MEMORYTEST_LONG")) gLong = std::strcmp(e, "1") == 0;
-    const std::vector<Part> parts = {
-        {"read", readPart},
-        {"write", [](const fs::path& w){ writePart<float>(w, true); }},
-        {"write many", [](const fs::path& w){ writePart<float>(w, false); }},
-        {"write uint32", [](const fs::path& w){ writePart<uint32_t>(w, true); }},
-        {"parts of ImarisWriter", [](const fs::path&){ partsOfImarisWriter(); }},
+    const std::vector<TestPart> parts = {
+        {"calls", "read", readPart},
+        {"calls", "write", [](const fs::path& w){ writePart<float>(w, true); }},
+        {"calls", "write many", [](const fs::path& w){ writePart<float>(w, false); }},
+        {"calls", "write uint32", [](const fs::path& w){ writePart<uint32_t>(w, true); }},
+        {"calls", "parts of ImarisWriter", [](const fs::path&){ partsOfImarisWriter(); }},
 #ifndef _WIN32
-        {"write, ImarisWriter", [](const fs::path& w){ writePart<float>(w, true); }, true},
-        {"write many, ImarisWriter", [](const fs::path& w){ writePart<float>(w, false); }, true},
-        {"write blocks", blocksPart},
-        {"series uint16", [](const fs::path& w){ clusterPart(w, "series", "", false); }},
-        {"series uint16, straight", [](const fs::path& w){ clusterPart(w, "series", "", false, true); }},
-        {"series float32", [](const fs::path& w){ clusterPart(w, "series", "", true); }},
-        {"tiles mono", [](const fs::path& w){ clusterPart(w, "tiles", "mono", false); }},
-        {"tiles packs", [](const fs::path& w){ clusterPart(w, "tiles", "packs", false); }},
+        {"calls", "write, ImarisWriter", [](const fs::path& w){ writePart<float>(w, true); }, true},
+        {"calls", "write many, ImarisWriter", [](const fs::path& w){ writePart<float>(w, false); }, true},
+        {"calls", "write blocks", blocksPart},
+        {"series", "series uint16", [](const fs::path& w){ clusterPart(w, "series", "", false); }},
+        {"series", "series uint16, straight", [](const fs::path& w){ clusterPart(w, "series", "", false, true); }},
+        {"series", "series float32", [](const fs::path& w){ clusterPart(w, "series", "", true); }},
+        {"tiles", "tiles mono", [](const fs::path& w){ clusterPart(w, "tiles", "mono", false); }},
+        {"packs", "tiles packs", [](const fs::path& w){ clusterPart(w, "tiles", "packs", false); }},
 #ifdef __linux__
-        {"full disk", [](const fs::path& w){ gDisk = true; clusterPart(w, "tiles", "packs", false); }},
+        {"tiles", "full disk", [](const fs::path& w){ gDisk = true; clusterPart(w, "tiles", "packs", false); }},
 #endif
 #endif
     };
+    checkTestParts(parts, only);
     int bad = 0;
     std::error_code ec;
-    for(const Part& p : parts){
-        if(!only.empty() && only != p.name) continue;
+    for(const TestPart& p : parts){
+        if(!p.asked(only)) continue;
         std::printf("[%s]\n", p.name); std::fflush(stdout);
         fs::remove_all(work, ec);
         fs::create_directories(work);
+        const auto start = std::chrono::steady_clock::now();
 #ifdef _WIN32
         std::set_terminate(terminated);
         p.run(work);
@@ -1079,6 +1082,7 @@ int main(int argc, char** argv){
         if(WIFSIGNALED(status)) std::printf("  FAIL: the part ended by signal %d%s\n", WTERMSIG(status), WTERMSIG(status) == SIGALRM ? " (it took too long: a call hangs)" : "");
         bad += status != 0;
 #endif
+        std::printf("%s, %s: %.1f s\n", p.entry, p.name, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     }
     fs::remove_all(work, ec);
     std::printf(bad ? "%d PARTS FAILED\n" : "all parts passed\n", bad);

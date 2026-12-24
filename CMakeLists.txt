@@ -764,14 +764,17 @@ if(PIW_BUILD_TESTS)
     set(ROUNDTRIP_STAGE "${CMAKE_BINARY_DIR}/roundtrip_stage")
     add_custom_target(piw_tests)   # holds the list of test binaries to stage (PIW_TEST_FILES)
 
-    # piw_add_test(<name> <source> [LIBS <lib>...])
+    # piw_add_test(<name> <source> [LIBS <lib>...] [ENTRIES <entry>...])
     # Builds <source> into <name>Test and registers the CTest test <name>, run from the
     # staging dir as `<name>Test <staged parallelimariswriter> <build>/<name>_work`.
     # Every test gets HDF5, lz4 (tests/imsutil.h), nlohmann_json and OpenMP, and the
     # cpp-tiff and cpp-zarr headers; LIBS adds the reader libraries it needs. Linked like the
     # executable (its own static C++ runtime).
+    # ENTRIES, for a long test: instead of <name> the tests <name>_<entry>, each with <entry> as a third argument and a
+    # work folder of its own. The test's list of parts must name these entries and no others (tests/testparts.h).
+    # The names of the tests are in <name>_TESTS.
     function(piw_add_test name source)
-        cmake_parse_arguments(PIW_T "" "" "LIBS" ${ARGN})
+        cmake_parse_arguments(PIW_T "" "" "LIBS;ENTRIES" ${ARGN})
         set(tgt ${name}Test)
         add_executable(${tgt} ${source})
         set_target_properties(${tgt} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
@@ -789,11 +792,27 @@ if(PIW_BUILD_TESTS)
         piw_warnings(${tgt})
         add_dependencies(release ${tgt})
         set_property(TARGET piw_tests APPEND PROPERTY PIW_TEST_FILES "$<TARGET_FILE:${tgt}>")
-        add_test(NAME ${name}
-            COMMAND "${ROUNDTRIP_STAGE}/$<TARGET_FILE_NAME:${tgt}>"
-                    "${ROUNDTRIP_STAGE}/$<TARGET_FILE_NAME:parallelimariswriter>"
-                    "${CMAKE_CURRENT_BINARY_DIR}/${name}_work")
-        set_tests_properties(${name} PROPERTIES FIXTURES_REQUIRED piw_release)
+        if(PIW_T_ENTRIES)
+            list(JOIN PIW_T_ENTRIES "," entries)
+            target_compile_definitions(${tgt} PRIVATE PIW_TEST_ENTRIES="${entries}")
+        else()
+            set(PIW_T_ENTRIES "whole")   # no third argument
+        endif()
+        set(tests)
+        foreach(entry IN LISTS PIW_T_ENTRIES)
+            set(test ${name}_${entry})
+            if(entry STREQUAL "whole")
+                set(test ${name})
+                set(entry)
+            endif()
+            add_test(NAME ${test}
+                COMMAND "${ROUNDTRIP_STAGE}/$<TARGET_FILE_NAME:${tgt}>"
+                        "${ROUNDTRIP_STAGE}/$<TARGET_FILE_NAME:parallelimariswriter>"
+                        "${CMAKE_CURRENT_BINARY_DIR}/${test}_work" ${entry})
+            list(APPEND tests ${test})
+        endforeach()
+        set_tests_properties(${tests} PROPERTIES FIXTURES_REQUIRED piw_release)
+        set(${name}_TESTS ${tests} PARENT_SCOPE)
     endfunction()
 
     # Stages the release folder and every test binary added with piw_add_test (the
@@ -830,18 +849,18 @@ if(PIW_BUILD_TESTS)
     # The direct engine (src/engine.h) writes ImarisWriter's file but for the chunks' places: its arithmetic, whole
     # files over sizes, blocks, slabs, threads and data, the ways of writing and failed writes. Links the core
     # like apiEquivalence. Reports "skipped" on Windows, where the engine is not built.
-    piw_add_test(engine tests/enginetest.cpp LIBS ${PIW_LINK_LIBRARIES})
+    piw_add_test(engine tests/enginetest.cpp LIBS ${PIW_LINK_LIBRARIES} ENTRIES files order shared)
     target_sources(engineTest PRIVATE $<TARGET_OBJECTS:piw_core>)
     target_include_directories(engineTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
-    set_tests_properties(engine PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+    set_tests_properties(${engine_TESTS} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     # Its float32 and uint32 files: the order in which the histograms are counted (every platform), and
     # random files against ImarisWriter's (skipped on Windows).
     piw_add_test(engineChains tests/enginechainstest.cpp LIBS ${PIW_LINK_LIBRARIES})
     target_include_directories(engineChainsTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
-    piw_add_test(engineFloat tests/enginefloattest.cpp LIBS ${PIW_LINK_LIBRARIES})
+    piw_add_test(engineFloat tests/enginefloattest.cpp LIBS ${PIW_LINK_LIBRARIES} ENTRIES first second third fourth)
     target_sources(engineFloatTest PRIVATE $<TARGET_OBJECTS:piw_core>)
     target_include_directories(engineFloatTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
-    set_tests_properties(engineFloat PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+    set_tests_properties(${engineFloat_TESTS} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
     # Thin, long images, whose chunks had 1 voxel along an axis that the next level halves (a crash up to 1.4.0): every
     # sample type, with ImarisWriter, the direct engine and the cluster steps (not on Windows).
@@ -872,10 +891,14 @@ if(PIW_BUILD_TESTS)
 
     # A call that runs out of memory (one allocation after the other fails) returns an error, leaves nothing open and
     # works when called again: readIms, writeVolumes and, not on Windows, the cluster steps. Links the core like apiEquivalence.
-    piw_add_test(memory tests/memorytest.cpp LIBS ${PIW_LINK_LIBRARIES})
+    set(PIW_MEMORY_ENTRIES calls)
+    if(NOT WIN32)
+        list(APPEND PIW_MEMORY_ENTRIES series tiles packs)
+    endif()
+    piw_add_test(memory tests/memorytest.cpp LIBS ${PIW_LINK_LIBRARIES} ENTRIES ${PIW_MEMORY_ENTRIES})
     target_sources(memoryTest PRIVATE $<TARGET_OBJECTS:piw_core>)
     target_include_directories(memoryTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
-    set_tests_properties(memory PROPERTIES TIMEOUT 600)
+    set_tests_properties(${memory_TESTS} PROPERTIES TIMEOUT 600)
 
     # Reads of a file with a damaged chunk index (an error, never zeros) and of one with chunks never written (zeros).
     # Links the core like apiEquivalence.

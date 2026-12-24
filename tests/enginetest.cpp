@@ -26,10 +26,11 @@
 //     or more, over all of its regions; with a claim that fails, a cancel, or no thread for the claims it ends as it should.
 //     And the blocks in which such a part is read (wideBlock).
 // The whole files are uint8 and uint16; enginefloattest.cpp has those of float32 and uint32.
+// CTest runs the parts in several entries (tests/testparts.h); without an argument the program runs them all.
 // PIW_ENGINETEST_LONG=1 runs the long matrix (several times the time): uint8 through every image too, larger Zarr
 // inputs, more thread counts, more chunks held up, more failed allocations, 10^8 averages of each kind of box.
 // Reports "skipped" (exit status 77) on Windows, where the engine is not built.
-//   usage: engineTest <path-to-parallelimariswriter (not used)> [workdir] [parts]   (parts: only the parts of a shared file)
+//   usage: engineTest <path-to-parallelimariswriter (not used)> [workdir] [<entry or part>]   (of the list in main; parts: the parts of a shared file)
 //          engineTest --write <file> <seed> [<poll to be killed at>]   (the tests' second process)
 #include <cstdio>
 #ifdef _WIN32
@@ -72,6 +73,7 @@ int main(){ std::printf("the direct engine is not built on Windows: skipped\n");
 #include "parallelwritezarr.h"
 #include "filesizelimit.h"
 #include "imsutil.h"
+#include "testparts.h"
 #define XXH_NAMESPACE LZ4_   // as lz4_static is built
 #include "xxhash.h"
 
@@ -1492,6 +1494,24 @@ static void partTests(const fs::path& work){
     }
 }
 
+static void arithmeticTests(){
+    kernelTests<uint8_t>();
+    kernelTests<uint16_t>();
+    wideKernelTests<uint32_t>("uint32");
+    wideKernelTests<float>("float32");
+    uint32MaximumTest();
+    shuffleTest();
+}
+static void allSizeTests(const fs::path& work){
+    sizeTests<uint16_t>(work);
+    sizeTests<uint8_t>(work);
+#if defined(__linux__)
+    // not every one: a small image's threads may start after its only polls
+    std::printf("  the engine's threads were seen in %d files\n", gEngineFiles);
+    check(gEngineFiles >= (gLong ? 16 : 11), "the files compared were not written by the engine");
+#endif
+}
+
 int main(int argc, char** argv){
     if(argc > 3 && !std::strcmp(argv[1], "--write")) return writeAlone(argv[2], (unsigned)std::atoi(argv[3]), argc > 4 ? std::atoi(argv[4]) : 0);
     gSelf = fs::absolute(argv[0]).string();
@@ -1500,31 +1520,30 @@ int main(int argc, char** argv){
     unsetenv("PIW_ENGINE"); unsetenv("PIW_ENGINE_IO");
     const char* const longRun = std::getenv("PIW_ENGINETEST_LONG");
     gLong = longRun && std::strcmp(longRun, "1") == 0;
-    if(argc <= 3 || std::strcmp(argv[3], "parts")){
-    kernelTests<uint8_t>();
-    kernelTests<uint16_t>();
-    wideKernelTests<uint32_t>("uint32");
-    wideKernelTests<float>("float32");
-    uint32MaximumTest();
-    shuffleTest();
-    sizeTests<uint16_t>(work);
-    sizeTests<uint8_t>(work);
-#if defined(__linux__)
-    // not every one: a small image's threads may start after its only polls
-    std::printf("  the engine's threads were seen in %d files\n", gEngineFiles);
-    check(gEngineFiles >= (gLong ? 16 : 11), "the files compared were not written by the engine");
-#endif
-    slabTests(work);
-    writeTests(work);
-    sameBytesTests<uint16_t>(work);
-    sameBytesTests<uint8_t>(work);
-    placesTest(work);
-    handOverTests(work);
-    allocationTests(work);
-    partialFileTests(work);
-    adoptTests(work);
+    const std::string asked = argc > 3 ? argv[3] : "";
+    const std::vector<TestPart> parts = {
+        {"files", "arithmetic", [](const fs::path&){ arithmeticTests(); }},
+        {"files", "sizes", allSizeTests},
+        {"files", "slabs", slabTests},
+        {"files", "ways of writing", writeTests},
+        {"order", "same bytes uint16", sameBytesTests<uint16_t>},
+        {"order", "same bytes uint8", sameBytesTests<uint8_t>},
+        {"files", "places", placesTest},
+        {"order", "hand-over", handOverTests},
+        {"shared", "allocations", allocationTests},
+        {"order", "partial file", partialFileTests},
+        {"order", "adopted file", adoptTests},
+        {"shared", "parts", partTests},   // the parts of a shared file
+    };
+    checkTestParts(parts, asked);
+    for(const TestPart& p : parts){
+        if(!p.asked(asked)) continue;
+        const int before = gChecks;
+        const auto start = std::chrono::steady_clock::now();
+        p.run(work);
+        std::printf("%s, %s: %d checks, %.1f s\n", p.entry, p.name, gChecks - before, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        std::fflush(stdout);
     }
-    partTests(work);
     if(gFailures == 0){
         std::printf("enginetest PASSED (%d checks)\n", gChecks);
         fs::remove_all(work);

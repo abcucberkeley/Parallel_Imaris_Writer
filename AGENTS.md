@@ -184,7 +184,7 @@ ctest --test-dir build --output-on-failure  # the suite: 6 to 8 min on 8 cores (
 ctest --test-dir build -R runtimeIsolation -V --no-tests=error  # what each binary binds to the readers
 ```
 
-- A pass: all pass; on Windows 8 report "skipped" by design. Before a commit: the suite.
+- A pass: all pass; on Windows 13 report "skipped" by design. Before a commit: the suite.
 - Python (Linux, after the build; macOS and Windows flags: the "Python tests" step of `tests.yml`),
   about 40 s; cases print `skip` without cpp-zarr, cpp-tiff, scipy, h5py and hdf5plugin:
 

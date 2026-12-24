@@ -10,14 +10,19 @@
 //   - A cancel at any poll (their number is ImarisWriter's) and a failed write end the call, with no file left.
 //   - Of two conversions to one output at the same time the second is refused.
 //   - Level 0's chunks are taken parent by parent.
+// CTest runs the parts in several entries (tests/testparts.h); without an argument the program runs them all. One random
+// generator goes through all parts: an entry also makes the images of the parts before its own, without writing them, so
+// that every image is the one that it is in the whole test.
 // Reports "skipped" (exit status 77) on Windows, where the engine is not built.
 //   usage: engineFloatTest <not used> [workdir] [images, default 400] [seed] [seconds: go on that long instead]
+//          engineFloatTest <not used> <workdir> <entry or part>   (of the list in main)
 //          engineFloatTest --second <file>   (the test's second process)
 #include <cstdio>
 #ifdef _WIN32
 int main(){ std::printf("the direct engine is not built on Windows: skipped\n"); return 77; }
 #else
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -36,10 +41,13 @@ int main(){ std::printf("the direct engine is not built on Windows: skipped\n");
 #include "parallelwritezarr.h"
 #include "filesizelimit.h"
 #include "imsutil.h"
+#include "testparts.h"
 namespace fs = std::filesystem;
 using namespace piw::detail;
 
 static int gFailures = 0, gChecks = 0, gFiles = 0;
+static bool gMakesOnly = false;   // a part that is not asked for: it makes its images, so that the next part's are the same, and no more
+static int gImages = 0;           // made
 static int gUpperFiles = 0, gNanDatasets = 0;   // what may differ from ImarisWriter's files, and did
 static void check(bool ok, const std::string& what){
     ++gChecks;
@@ -170,6 +178,8 @@ static void compare(const fs::path& a, const fs::path& b, const std::string& wha
 }
 
 template<class F> static void runCase(const fs::path& work, const std::string& what, const F& write){
+    ++gImages;
+    if(gMakesOnly) return;
     setenv("PIW_ENGINE", "iw", 1);
     piw::Status s = write((work/"iw.ims").string());
     unsetenv("PIW_ENGINE");
@@ -184,7 +194,7 @@ template<class F> static void runCase(const fs::path& work, const std::string& w
     ImsCompareReport whole;
     check(imsDeepCheck(work/"e1.ims", whole, 4), what + ": " + (whole.differences.empty() ? whole.error : whole.differences[0]));   // the counts' sums
     static const int some[3] = {1, 3, 24};   // one after the other: each has a third of the images
-    const int workers = some[gFiles % 3];
+    const int workers = some[gImages % 3];
     engineProbe().workers = workers;
     s = write((work/"e2.ims").string());
     engineProbe().workers = 0;
@@ -241,13 +251,12 @@ template<class T> static void slabCase(const fs::path& work, std::mt19937& rng, 
     fill(v, d, kind, rng);
     const std::vector<uint64_t> shape = {d.x, d.y, d.z}, chunks = {50, 60, 20};
     const std::string name = (work/"in.zarr").string();
-    fs::remove_all(name);
     zarr z;
     z.set_fileName(name); z.set_cname("none"); z.set_order("F"); z.set_chunks(chunks);
     z.set_dimension_separator("."); z.set_dtype(Kind<T>::zarr()); z.set_shape(shape);
-    z.write_zarray();
+    if(!gMakesOnly){ fs::remove_all(name); z.write_zarray(); }
     z.set_chunkInfo({0, 0, 0}, shape);
-    if(parallelWriteZarr(z, (void*)v.data(), {0, 0, 0}, shape, shape, 32, false, false, false)){ check(false, "writing " + name); return; }
+    if(!gMakesOnly && parallelWriteZarr(z, (void*)v.data(), {0, 0, 0}, shape, shape, 32, false, false, false)){ check(false, "writing " + name); return; }
     piw::ConvertOptions o;
     o.reader = "zarr";
     o.files = {{name}};
@@ -283,6 +292,7 @@ static void startSecond(float, unsigned long long, void* user){
     if(m.result < 0){ const int status = std::system(("\"" + gSelf + "\" --second \"" + m.file + "\"").c_str()); m.result = WIFEXITED(status) ? WEXITSTATUS(status) : 99; }
 }
 static void sameOutputTest(const fs::path& work){
+    if(gMakesOnly) return;
     Meanwhile m = {(work/"same.ims").string(), -1};
     piw::Callbacks callbacks;
     callbacks.progress = startSecond;
@@ -300,6 +310,7 @@ template<class T> static void endingTest(const fs::path& work, std::mt19937& rng
     const Size d = {500, 400, 90};
     std::vector<T> v((size_t)(d.x*d.y*d.z));
     fill(v, d, 1, rng);   // noise: not to be compressed much
+    if(gMakesOnly) return;
     piw::WriteOptions o;
     const fs::path out = work/"end.ims", partial = work/"end.ims.partial";
     o.outputFile = out.string();
@@ -355,6 +366,7 @@ template<class T> static void orderTest(const fs::path& work, std::mt19937& rng)
     const uint64_t size[3] = {1024, 768, 96};
     std::vector<T> v((size_t)(size[0]*size[1]*size[2]));
     fill(v, Size{size[0], size[1], size[2]}, 1, rng);
+    if(gMakesOnly) return;
     piw::WriteOptions o;
     o.outputFile = (work/"order.ims").string();
     o.dataType = Kind<T>::type();
@@ -396,32 +408,56 @@ int main(int argc, char** argv){
     }
     gSelf = fs::absolute(argv[0]).string();
     const fs::path work = argc > 2 ? fs::path(argv[2]) : fs::temp_directory_path()/"piw_enginefloattest";
-    const int images = argc > 3 ? std::atoi(argv[3]) : 400;
+    const bool byNumber = argc > 3 && std::isdigit((unsigned char)argv[3][0]);
+    const std::string asked = argc > 3 && !byNumber ? argv[3] : "";
+    const int images = byNumber ? std::atoi(argv[3]) : 400;
     const unsigned seed = argc > 4 ? (unsigned)std::atoi(argv[4]) : 1;
     const double seconds = argc > 5 ? std::atof(argv[5]) : 0;
     fs::remove_all(work); fs::create_directories(work);
     unsetenv("PIW_ENGINE"); unsetenv("PIW_ENGINE_IO");
-    std::mt19937 rng(seed);
+    std::mt19937 rng(seed);   // one for all parts, in their order
     const auto start = std::chrono::steady_clock::now();
     const auto elapsed = [&]{ return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
-    sameOutputTest(work);
-    endingTest<float>(work, rng);
-    endingTest<uint32_t>(work, rng);
-    orderTest<float>(work, rng);
-    orderTest<uint32_t>(work, rng);
-    arrayCase<float>(work, rng, true);
-    slabCase<float>(work, rng, true);
-    slabCase<uint32_t>(work, rng, true);
-    int done = 3;
-    for(; (seconds > 0 ? elapsed() < seconds : done < images) && gFailures < 20; ++done){
-        switch(rng() % 6){
-            case 0: case 1: case 2: arrayCase<float>(work, rng, false); break;
-            case 3: arrayCase<uint32_t>(work, rng, false); break;
-            case 4: slabCase<float>(work, rng); break;
-            default: slabCase<uint32_t>(work, rng); break;
-        }
+    const auto imagesUpTo = [&](int share, int of){   // the random images up to that share of them; the last share goes on for the seconds given
+        return [&, share, of](const fs::path& w){
+            const auto more = [&]{ return gImages < images*share/of || (seconds > 0 && share == of); };
+            while(more() && (seconds <= 0 || elapsed() < seconds) && gFailures < 20){
+                switch(rng() % 6){
+                    case 0: case 1: case 2: arrayCase<float>(w, rng, false); break;
+                    case 3: arrayCase<uint32_t>(w, rng, false); break;
+                    case 4: slabCase<float>(w, rng); break;
+                    default: slabCase<uint32_t>(w, rng); break;
+                }
+            }
+        };
+    };
+    const std::vector<TestPart> parts = {
+        {"first", "one output", sameOutputTest},
+        {"first", "ending float32", [&](const fs::path& w){ endingTest<float>(w, rng); }},
+        {"first", "ending uint32", [&](const fs::path& w){ endingTest<uint32_t>(w, rng); }},
+        {"first", "order float32", [&](const fs::path& w){ orderTest<float>(w, rng); }},
+        {"first", "order uint32", [&](const fs::path& w){ orderTest<uint32_t>(w, rng); }},
+        {"first", "large float32", [&](const fs::path& w){ arrayCase<float>(w, rng, true); }},
+        {"first", "large Zarr float32", [&](const fs::path& w){ slabCase<float>(w, rng, true); }},
+        {"first", "large Zarr uint32", [&](const fs::path& w){ slabCase<uint32_t>(w, rng, true); }},
+        {"first", "images", imagesUpTo(6, 36)},
+        {"second", "more images", imagesUpTo(16, 36)},
+        {"third", "still more images", imagesUpTo(26, 36)},
+        {"fourth", "the last images", imagesUpTo(36, 36)},
+    };
+    checkTestParts(parts, asked);
+    size_t last = 0;
+    for(size_t i = 0; i < parts.size(); ++i) if(parts[i].asked(asked)) last = i;
+    for(size_t i = 0; i <= last; ++i){   // what lies before a part makes its images
+        const TestPart& p = parts[i];
+        gMakesOnly = !p.asked(asked);
+        const int before = gChecks;
+        const double began = elapsed();
+        p.run(work);
+        std::printf("%s, %s: %d checks, %.1f s%s\n", p.entry, p.name, gChecks - before, elapsed() - began, gMakesOnly ? " (its images made only)" : "");
+        std::fflush(stdout);
     }
-    std::printf("%d images in %.0f s, %d checks, %d failures\n", done, elapsed(), gChecks, gFailures);
+    std::printf("%d images in %.0f s, %d checks, %d failures\n", gFiles, elapsed(), gChecks, gFailures);
     std::printf("  histograms above level 0 differ from ImarisWriter's in %d of %d files, only the bits of NaN in %d datasets\n", gUpperFiles, gFiles, gNanDatasets);
     fs::remove_all(work);
     return gFailures ? 1 : 0;
