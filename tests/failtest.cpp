@@ -437,6 +437,7 @@ static void clusterSteps(const std::string& exe, const std::string& shim, const 
     const fs::path wds = work/"wd_series";
     step("series: plan", plan(wds, {}), "", "", false);
     lost("series: the layout", task(wds, "convert"), "sync:1:/tmp/layout.", "10");                  // checkLayout
+    lost("series: the data", task(wds, "convert"), "sync:1:output.ims.partial", "10");              // finishPart
     step("series: task", task(wds, "convert"), "", "", false);
     step("series: finish", {"finish", wds.string(), (wds/"series.ims").string(), "--verify"}, "", "", false);
     step("verify", {"verify", out.string()}, "", "", false);

@@ -13,6 +13,9 @@
 // exact level-0 histograms of every timepoint). The result is one self-contained .ims (no links, no parts)
 // whose data, metadata and /Thumbnail (imsthumb.h) equal the single-node converter's.
 //
+// A task of a time-series plan (parallel.h) makes no part file: detail::monoConvert converts its input straight into the
+// single file and leaves the same sidecars, whose chunks then lie in several ranges.
+//
 // Workdir:
 //   manifest.json              timepoints, channels, voxel size [, output path], the metadata: monoinit (or setup)
 //   output.ims.partial         the file being built; monofinish renames it to the output (same filesystem)
@@ -51,6 +54,7 @@
 // macOS: on Windows every step returns Unsupported.
 #include "parallelimariswriter.h"
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -95,6 +99,9 @@ struct MonoPlaceResult {
     double totalSeconds = 0;
     bool direct = false;                       // O_DIRECT (or F_NOCACHE) writes
     int threads = 0;
+    uint64_t ranges = 0;                       // of a part that was converted straight into the file (detail::monoConvert):
+                                               // claimOffset is the first one's, claimSize their sum; the scan, decode
+                                               // and place times are 0. Else 0
 };
 // Checks the part (one timepoint and one channel, uint8, uint16 or float32, every chunk of every level present and
 // decodable, geometry and sample type equal to mono/layout.json), claims its range, writes its chunks there in
@@ -119,7 +126,7 @@ struct MonoFinishOptions {
     std::string workdir;
     std::string outputFile;   // empty: the manifest's, else <workdir>/output.ims
     bool verify = false;      // also read and decode every chunk from the file and check it against the
-                              // part's histograms (reads the whole file)
+                              // part's histograms, and its checksum if it has one (reads the whole file)
     int numThreads = 0;       // 0: defaultThreads()
 };
 struct MonoFinishResult {
@@ -173,6 +180,16 @@ struct MonoFinishResult {
 Status monoFinish(const MonoFinishOptions& options, MonoFinishResult* result = nullptr) noexcept;
 
 namespace detail {
+class PartPlaces;
+// A series task without a staged part: converts one input (options: of one channel and time point; its outputFile is not
+// used) straight into the single file, uint8 and uint16 only, where the direct engine takes the image. Its chunks go to
+// ranges of 256 MiB (levels above 0: 128 MiB), each claimed once its bytes are known, in the name of the part, the
+// range's number and its bytes' checksum: so the task run again finds its ranges and writes the same there, and two
+// copies of it at once share ranges only where their bytes are the same. Then the histograms and the sidecar (version
+// 2: monoidx.h), as monoPlace. A task that is killed leaves ranges that no sidecar names.
+// inputAsPlanned: asked once the input is read, before anything is committed.
+Status monoConvert(const std::string& workdir, int timepoint, int channel, const ConvertOptions& options, const Callbacks& callbacks,
+                   const std::function<Status()>& inputAsPlanned, MonoPlaceResult* result) noexcept;
 // Whether part (t, c)'s commit point is there: its sidecar (whole, of this part) and every histogram sidecar it
 // needs (parallel.h's clusterTask skips a placed part).
 bool monoPartPlaced(const std::string& workdir, int t, int c) noexcept;

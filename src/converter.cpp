@@ -1623,6 +1623,7 @@ Status convert(const ConvertOptions& options, const Callbacks& callbacks) noexce
 
 namespace detail {
 Status convertPart(const ConvertOptions& options, const Callbacks& callbacks, PartPlaces& places, PartChunks& part) noexcept{
+    takeStandardDescriptors();
     try{
         Status vStatus = validate(options);
         if(!vStatus.ok()) return vStatus;

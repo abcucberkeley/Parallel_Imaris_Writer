@@ -459,7 +459,8 @@ inline std::vector<InputStamp> readStamps(const nlohmann::json& j,int nC,int nT)
         s.size=e.at(0).get<int64_t>(); s.mtime=e.at(1).get<int64_t>(); }
     return v;
 }
-// Whether the manifest have (its text) is the one of text, but for stamps that an older version did not write: "", or why not.
+// Whether the manifest have (its text) is the one of text, but for the stamps and the sidecars' version, which an older
+// version did not write: "", or why not.
 inline std::string otherManifest(const std::string& path,const std::vector<uint8_t>& have,const std::string& text){
     if(std::string(have.begin(),have.end())==text) return std::string();
     const std::string other=path+" already exists with another plan (use a new workdir)";
@@ -473,8 +474,8 @@ inline std::string otherManifest(const std::string& path,const std::vector<uint8
             for(size_t i=0;i<x.size()&&i<y.size();i++) if(x[i].size>=0&&(x[i].size!=y[i].size||x[i].mtime!=y[i].mtime))
                 return "the input "+files.at(i/(size_t)nT).at(i%(size_t)nT).get<std::string>()+" was changed after "+path+" was written: plan in a new workdir";
         }
-        const auto within=[](const nlohmann::json& j,const nlohmann::json& k){   // every field of j but the stamps is k's too
-            for(auto it=j.begin();it!=j.end();++it) if(it.key()!="inputStamps"&&(!k.contains(it.key())||k.at(it.key())!=it.value())) return false;
+        const auto within=[](const nlohmann::json& j,const nlohmann::json& k){   // every other field of j is k's too
+            for(auto it=j.begin();it!=j.end();++it) if(it.key()!="inputStamps"&&it.key()!="sidecar"&&(!k.contains(it.key())||k.at(it.key())!=it.value())) return false;
             return true; };
         return within(a,b)&&within(b,a)?std::string():other;
     }catch(const std::bad_alloc&){ throw; }   // not another plan

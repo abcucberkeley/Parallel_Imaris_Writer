@@ -7,10 +7,18 @@
 //            order, staged in a given folder or wherever the task decides, one by the stage's number, one twice at
 //            the same time, and one whose input has a truncated chunk: that one fails alone, status/finish (and
 //            monostatus/monofinish) of the partly done workdir name it, it runs once the chunk is back, and a done
-//            task is skipped. No staged part is left. finish --verify: the file equals the single-node conversion of
+//            task is skipped. The tasks without a stage folder stage nothing. finish --verify: the file equals the single-node conversion of
 //            the same inputs with the same options and the B-4 flow (the converter per (timepoint, channel), monoinit,
 //            monoplace, monofinish): imsCompare of every chunk, histogram, attribute and /Thumbnail. Then a task fails
 //            (the file is finished) and finish again reports "already finished".
+//   direct : tasks that write straight into the single file, uint16 and uint8 (a volume of noise with them), in one
+//            range a level and, with PIW_PLACE_RANGE, in many: every sidecar is version 2, nothing is staged, and the file
+//            is the single-node conversion's; with the claims by link() and by fcntl; one task twice at once, with the
+//            same -C and with another; one that runs again without its sidecar claims nothing new and writes the same
+//            bytes; parts of --stage-dir and of monoplace beside them; a workdir planned by an older version (no
+//            "sidecar" in its manifest) gets version 1 sidecars only, also after the same plan again; a task that is run
+//            after the finish leaves the file as it is. finish --verify finds a changed bit in any chunk, and two voxels
+//            that changed places in a chunk that LZ4 could not compress.
 //   tiles  : the same inputs through a tile plan (--tiles, two tiles per task), mono store: status/finish of the empty
 //            and the partly done workdir (and monostatus/monofinish), monoplace refused, a level-1 task before level 0
 //            fails; every task in shuffled order level by level; the file equals the single-node conversion. And the
@@ -32,6 +40,7 @@ int main(){ std::printf("clusterTest: skipped (the single-file cluster output is
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -43,6 +52,9 @@ int main(){ std::printf("clusterTest: skipped (the single-file cluster output is
 #include "zarr.h"                // cpp-zarr (also pulls in nlohmann::json)
 #include "parallelwritezarr.h"
 #include "imsutil.h"             // .ims comparison (HDF5 + lz4)
+#include "monoclaim.h"
+#include "monoidx.h"
+#include "monovfd.h"
 
 namespace fs = std::filesystem;
 
@@ -142,6 +154,26 @@ static bool readStages(const fs::path& wd, std::vector<std::pair<std::string, lo
         for(auto& s : j.at("stages")) stages.push_back(std::make_pair(s.at("name").get<std::string>(), s.at("tasks").get<long>())); }
     catch(const std::exception&){ return false; }
     return !stages.empty();
+}
+
+// The version of a part's sidecar (0: none, or not a whole one); x: what it holds.
+static int sidecarVersion(const fs::path& wd, int t, int c, MonoIdx& x){
+    std::string why; const std::string p = (wd / "mono" / ("P_C" + std::to_string(c) + "_T" + std::to_string(t) + ".idx")).string();
+    if(!mono_idx_read(p, x, &why) || !mono_idx_validate(x, true, &why)){ std::printf("  %s: %s\n", p.c_str(), why.c_str()); return 0; }
+    return x.ranges.empty() ? 1 : 2;
+}
+// The journal's records.
+static size_t claimsOf(const fs::path& wd){
+    MonoClaims claims; std::vector<MonoClaim> r; bool sealed = false; std::string why;
+    if(!claims.open((wd / "mono").string(), "", &why) || !claims.list(r, &sealed, &why)){ gFail++; std::printf("  FAIL: the journal: %s\n", why.c_str()); }
+    return r.size();
+}
+// The manifest as an older version's plan writes it.
+static void asOlderPlan(const fs::path& wd){
+    std::string b; const std::string key = ",\n  \"sidecar\": 2";
+    const bool read = readBytes(wd / "manifest.json", b); const size_t at = b.find(key);
+    CHECK(read && at != std::string::npos, "no \"sidecar\" in the manifest");
+    if(at != std::string::npos){ b.erase(at, key.size()); CHECK(writeBytes(wd / "manifest.json", b), "cannot write the manifest"); }
 }
 
 int main(int argc, char** argv){
@@ -244,6 +276,129 @@ int main(int argc, char** argv){
     CHECK(run(E + " finish " + q(wd), &o, log) == 0 && has(o, "already finished"), "finishing again");
     CHECK(run(E + " status " + q(wd), &o, log) == 0 && has(o, "finished: "), "status after the finish");
 
+    // ---------------- series: straight into the single file ----------------
+    // Only the direct engine writes so: with ImarisWriter for every type (PIW_ENGINE=iw) a task stages. The rest of this part is without the variable.
+    const std::string engine = std::getenv("PIW_ENGINE") ? std::getenv("PIW_ENGINE") : "";
+    {
+        const fs::path w = work / "wd_iw"; MonoIdx x;
+        CHECK(run(E + " plan " + q(w) + " -F " + q(zdir) + " -P CamA,CamB" + conv) == 0, "plan");
+        CHECK(run("PIW_ENGINE=iw " + E + " task " + q(w) + " convert 0 --threads 2", &o, log) == 0 && has(o, "staged") && sidecarVersion(w, 0, 0, x) == 1, "a task with PIW_ENGINE=iw");
+    }
+    unsetenv("PIW_ENGINE");
+    // uint8: the last volume is noise, which LZ4 stores as it is
+    const std::string conv8 = std::string(" -r zarr -v ") + VOXEL + " -B " + BB + " --start-time \"2024-05-06 07:08:09\"";
+    const fs::path z8 = work / "zarr8", ref8Dir = work / "ref8", ref8 = ref8Dir / "output.ims", ref81 = ref8Dir / "one.ims"; fs::create_directories(z8);
+    for(int t = 0; t < 2; t++){
+        std::vector<uint8_t> v = makeVolume<uint8_t>(X, Y, Z, t, 0);
+        if(t == 1){ std::mt19937 rng(7); for(uint8_t& x : v) x = (uint8_t)(rng() >> 24); }
+        writeZarr(z8 / ("Cam8_t000" + std::to_string(t) + ".zarr"), v, X, Y, Z, "|u1");
+    }
+    CHECK(run(E + " -P Cam8 -F " + q(z8) + " -o " + q(ref8Dir) + conv8) == 0 && fs::exists(ref8), "uint8 reference conversion");
+    CHECK(run(E + " -P Cam8_t0001 -F " + q(z8) + " -o " + q(ref8Dir) + " -n one" + conv8) == 0 && fs::exists(ref81), "uint8 reference conversion of one time point");
+    // uint16, thin and tall: chunks in several layers, so in several ranges
+    const fs::path tall = work / "tall", refTall = ref8Dir / "tall.ims"; fs::create_directories(tall);
+    for(int t = 0; t < 3; t++) writeZarr(tall / ("Tall_t000" + std::to_string(t) + ".zarr"), makeVolume<uint16_t>(90, 70, 700, t, 0), 90, 70, 700, "<u2");
+    const std::string convTall = std::string(" -r zarr -v ") + VOXEL + " --start-time \"2024-05-06 07:08:09\"";
+    CHECK(run(E + " -P Tall -F " + q(tall) + " -o " + q(ref8Dir) + " -n tall" + convTall) == 0 && fs::exists(refTall), "reference conversion of the tall volumes");
+    struct Direct { const char* what; const char* env; fs::path in, ref; std::string options; int times, channels; bool many, damage; };
+    const Direct directs[] = {
+        {"uint16", "", zdir, ref, " -P CamA,CamB" + conv, nT, nC, false, false},
+        {"uint16, tall", "PIW_PLACE_RANGE=4096 ", tall, refTall, " -P Tall" + convTall, 3, 1, true, false},
+        {"uint16, tall, fcntl", "PIW_PLACE_RANGE=4096 PIW_CLAIM=fcntl ", tall, refTall, " -P Tall" + convTall, 3, 1, true, false},
+        {"uint8", "PIW_PLACE_RANGE=4096 ", z8, ref8, " -P Cam8" + conv8, 2, 1, true, true},
+        {"uint8, noise, one time point", "PIW_PLACE_RANGE=4096 ", z8, ref81, " -P Cam8_t0001" + conv8, 1, 1, true, true}};
+    for(const Direct& d : directs){
+        std::printf("[direct, %s]\n", d.what);
+        const fs::path w = work / "wd_direct", f = w / "output.ims";
+        const int times = d.times, channels = d.channels, tasks = times * channels;
+        fs::remove_all(w);
+        CHECK(run(E + " plan " + q(w) + " -F " + q(d.in) + d.options + " -C 64,64,64") == 0, "plan");
+        const auto direct = [&](int i, const std::string& extra){ return d.env + E + " task " + q(w) + " convert " + std::to_string(i) + " --threads 3" + extra; };
+        const auto twice = [&](int i, const std::string& extra){ return run(direct(i, "") + " & p=$!; " + direct(i, extra) + "; r=$?; wait $p || exit 1; exit $r"); };
+        CHECK(run(direct(0, ""), &o, log) == 0 && has(o, "straight into the single file"), "task 0");
+        // without its sidecar it runs again: the same ranges, and the same bytes in them
+        const fs::path partial = w / "output.ims.partial"; std::string before, after;
+        const size_t claims = claimsOf(w); CHECK(readBytes(partial, before), "no single file");
+        CHECK(fs::remove(w / "mono" / "P_C0_T0.idx") && run(direct(0, "")) == 0, "task 0 again");
+        CHECK(claimsOf(w) == claims && readBytes(partial, after) && before == after, "a task that ran again claimed %zu ranges more, or changed the file", claimsOf(w) - claims);
+        if(tasks > 1) CHECK(twice(1, "") == 0, "task 1 twice at once");
+        if(tasks > 2) CHECK(twice(2, " -C 100,70,40") == 0, "task 2 twice at once, with two -C");
+        for(int i = 3; i < tasks; i++) CHECK(run(direct(i, "")) == 0, "task %d", i);
+        size_t ranges = 0;
+        for(int t = 0; t < times; t++) for(int c = 0; c < channels; c++){ MonoIdx x; CHECK(sidecarVersion(w, t, c, x) == 2, "the sidecar of t=%d, c=%d is not version 2", t, c); ranges += x.ranges.size(); }
+        std::printf("  %zu ranges, %zu claims\n", ranges, claimsOf(w));
+        CHECK(d.many ? ranges > (size_t)(2 * tasks) : ranges == (size_t)(2 * tasks), "%zu ranges", ranges);
+        CHECK(!fs::exists(w / "stage") && partsLeftInMemory(pids, shmBefore) == 0, "something was staged");
+        {   // a sidecar whose range the claims journal does not have
+            const std::string idx = (w / "mono" / "P_C0_T0.idx").string(); std::string whole, why; MonoIdx x;
+            CHECK(readBytes(idx, whole) && sidecarVersion(w, 0, 0, x) == 2, "no sidecar");
+            if(!x.ranges.empty()){
+                x.ranges.back().sum ^= 1;
+                CHECK(mono_idx_write(idx, x, &why), "%s", why.c_str());
+                CHECK(run(E + " finish " + q(w) + " --threads 3", &o, log) == 1 && has(o, "that the claims journal does not give it") && !fs::exists(w / "output.ims"), "a finish took a range that nobody claimed");
+                CHECK(mono_write_atomic(idx, whole.data(), whole.size(), &why), "%s", why.c_str());
+            }
+        }
+        if(d.damage){
+            std::printf("[direct, --verify] a changed bit, and two voxels that changed places\n");
+            const std::string finish = E + " finish " + q(w) + " --verify --threads 3";
+            std::mt19937 rng(11); MonoIdx x[2]; for(int t = 0; t < times; t++) sidecarVersion(w, t, 0, x[t]);
+            FILE* g = std::fopen(partial.string().c_str(), "r+b"); CHECK(g, "cannot open the single file");
+            const auto at = [&](uint64_t offset, int c){   // the byte there; c >= 0: it becomes c
+                std::fseek(g, (long)offset, SEEK_SET); const int was = std::fgetc(g);
+                if(c >= 0){ std::fseek(g, (long)offset, SEEK_SET); std::fputc(c, g); }
+                std::fflush(g); return was; };
+            for(int i = 0; g && i < 20; i++){
+                const MonoIdx& y = x[i % times]; const MonoChunk& ch = y.chunks[rng() % y.chunks.size()];
+                const uint64_t where = ch.offset + 16 + rng() % (ch.size - 16);   // (not its header, at which every finish looks)
+                const int was = at(where, -1); at(where, was ^ (1 << rng() % 8));
+                CHECK(run(finish, &o, log) == 1 && has(o, "checksum") && has(o, ("at " + std::to_string(ch.offset)).c_str()), "a changed bit of the chunk at %llu was not found", (unsigned long long)ch.offset);
+                at(where, was);
+            }
+            if(g && x[times - 1].chunks[0].size > 100000){   // a chunk of noise: past its header and the length, the voxels as they are
+                const uint64_t a = x[times - 1].chunks[0].offset + 50000; uint64_t b = a + 1; while(at(b, -1) == at(a, -1)) b++;
+                const int va = at(a, -1), vb = at(b, -1); at(a, vb); at(b, va);
+                CHECK(run(finish, &o, log) == 1 && has(o, "checksum"), "two voxels that changed places were not found");
+                at(a, va); at(b, vb);
+            } else CHECK(false, "no chunk of noise (%u bytes)", x[times - 1].chunks[0].size);
+            if(g) std::fclose(g);
+        }
+        CHECK(run(E + " finish " + q(w) + " --verify --threads 3") == 0, "finish --verify");
+        compareFiles(d.ref, f, "direct tasks vs the single-node conversion");
+        CHECK(run(E + " verify " + q(f)) == 0, "verify");
+        CHECK(readBytes(f, before), "no file");
+        fs::remove(w / "mono" / "P_C0_T0.idx");   // else it would be skipped
+        CHECK(run(direct(0, ""), &o, log) == 1 && has(o, "finished") && readBytes(f, after) && before == after && !fs::exists(partial), "a task after the finish");
+    }
+    std::printf("[direct] beside a part that monoplace placed\n");
+    {
+        const fs::path w = work / "wd_mixed", p = work / "part.ims";
+        CHECK(run(E + " plan " + q(w) + " -F " + q(zdir) + " -P CamA,CamB" + conv) == 0, "plan");
+        CHECK(run(E + " -P CamA_t0001 -F " + q(zdir) + " -o " + q(work) + " -n part -r zarr -v " + VOXEL + " -B " + BB) == 0 && run(E + " monoplace " + q(w) + " 1 0 " + q(p)) == 0, "monoplace");
+        for(int i = 0; i < nT * nC; i++) CHECK(run(E + " task " + q(w) + " convert " + std::to_string(i) + " --threads 2" + (i == 4 ? " --stage-dir " + q(stage) : std::string())) == 0, "task %d", i);
+        int versions[3] = {0, 0, 0}; MonoIdx x;
+        for(int t = 0; t < nT; t++) for(int c = 0; c < nC; c++) versions[sidecarVersion(w, t, c, x)]++;
+        CHECK(versions[1] == 2 && versions[2] == 4, "%d sidecars of version 1 and %d of version 2", versions[1], versions[2]);
+        CHECK(run(E + " finish " + q(w) + " --verify") == 0, "finish --verify");
+        compareFiles(ref, w / "output.ims", "direct, staged and placed parts vs the single-node conversion");
+    }
+    std::printf("[direct] not in an older version's workdir\n");
+    {
+        const fs::path w = work / "wd_older";
+        const std::string planned = E + " plan " + q(w) + " -F " + q(zdir) + " -P CamA,CamB" + conv;
+        CHECK(run(planned) == 0, "plan");
+        asOlderPlan(w);
+        CHECK(run(planned, &o, log) == 0, "the same plan again");
+        for(int i = 0; i < nT * nC; i++) CHECK(run(E + " task " + q(w) + " convert " + std::to_string(i) + " --threads 2") == 0, "task %d", i);
+        MonoIdx x;
+        for(int t = 0; t < nT; t++) for(int c = 0; c < nC; c++) CHECK(sidecarVersion(w, t, c, x) == 1, "the sidecar of t=%d, c=%d is not version 1", t, c);
+        CHECK(partsLeft(w / "stage") == 0 && partsLeftInMemory(pids, shmBefore) == 0, "a staged part was left behind");
+        CHECK(run(E + " finish " + q(w) + " --verify") == 0, "finish --verify");
+        compareFiles(ref, w / "output.ims", "an older version's workdir vs the single-node conversion");
+    }
+
+    if(!engine.empty()) setenv("PIW_ENGINE", engine.c_str(), 1);
+
     // ---------------- tiles: mono store ----------------
     std::printf("[tile plan] mono store, two tiles per task\n");
     const fs::path wdt = work / "wd_tiles", outT = work / "tiles.ims";
@@ -307,6 +462,7 @@ int main(int argc, char** argv){
     for(int t = 0; t < 2; t++) writeZarr(ones / ("One_t000" + std::to_string(t) + ".zarr"), one, X, Y, Z, "<f4");
     CHECK(run(E + " plan " + q(wdo) + " -F " + q(ones) + " -P One_ -r zarr -v " + VOXEL + " -o " + q(work) + " -n ones", &o, log) == 0 && has(o, "stage convert: 2 tasks"), "plan of the float32 series");
     for(int t = 0; t < 2; t++) CHECK(run(E + " task " + q(wdo) + " convert " + std::to_string(t) + " --threads 2") == 0, "float32 task %d", t);
+    { MonoIdx x; CHECK(sidecarVersion(wdo, 0, 0, x) == 1 && sidecarVersion(wdo, 1, 0, x) == 1, "a float32 part's sidecar is not version 1"); }
     CHECK(partsLeft(wdo / "stage") == 0, "the float32 tasks left a staged part behind");   // (finish removes the folder)
     CHECK(run(E + " finish " + q(wdo) + " --verify") == 0 && fs::exists(outO), "finish --verify of the float32 series");
     CHECK(partsLeftInMemory(pids, shmBefore) == 0, "the float32 series left a staged part behind");

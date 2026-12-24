@@ -1111,22 +1111,24 @@ def cluster_task(workdir, stage, index, num_threads=None, stage_dir=None, proces
     any node, for example one array job per stage with the job's index as index.
 
     A task that is done is skipped (nothing changes); one that failed or was stopped is simply run
-    again (also at the same time in two processes: the same bytes go to the same place). A task of
+    again (also at the same time in two processes). A task of
     a stage fails while the stage it comes after is not done; any task fails once the file was
     finished. A failure raises (RuntimeError for an input that cannot be read, such as a truncated
     chunk) and leaves every other task runnable.
 
     num_threads: the threads of this task (by default OMP_NUM_THREADS, or every CPU). Time series
-    only: stage_dir, the folder where the volume is converted before it is placed (by default
-    memory, /dev/shm, when it fits the job's memory, else <workdir>/stage); process_block_size, in
-    the order's axis order, instead of the plan's. Ctrl-C (KeyboardInterrupt) or an exception from
-    progress(fraction, bytes_written) stops a time-series task between blocks and removes what it
-    staged; a tile task ends its tiles first. verbose prints the conversion's lines (tiles: one
-    timing line per tile).
+    only: stage_dir, a folder where the volume is converted before it is placed (by default uint8
+    and uint16 are written straight into the single file; float32, and every type in a workdir of
+    version 1.5.0 or older, is staged in memory, /dev/shm, when it fits the job's memory, else in
+    <workdir>/stage); process_block_size, in the order's axis order, instead of the plan's. Ctrl-C
+    (KeyboardInterrupt) or an exception from progress(fraction, bytes_written) stops a time-series
+    task between blocks and removes what it staged; a tile task ends its tiles first. verbose
+    prints the conversion's lines (tiles: one timing line per tile).
 
     Returns a dict: stage (its name), index, skipped, owners (what it placed: P_C<c>_T<t>, or its
-    tiles L<r>_C<c>_T<t>_<tile>), timepoint and channel (None for a tile task), memory_stage,
-    chunks and bytes placed, convert_seconds, place_seconds, total_seconds.
+    tiles L<r>_C<c>_T<t>_<tile>), timepoint and channel (None for a tile task), memory_stage
+    (staged in /dev/shm), chunks and bytes placed, convert_seconds, place_seconds (0 when nothing
+    was staged), total_seconds.
     """
     workdir = _workdir(workdir)
     stage = _stage(stage)

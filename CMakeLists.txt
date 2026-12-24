@@ -958,6 +958,8 @@ if(PIW_BUILD_TESTS)
     # separate process: a time series and a tiled plan (both stores) equal to a single-node conversion,
     # failure and restart cases. Reports "skipped" on Windows.
     piw_add_test(cluster tests/clustertest.cpp LIBS cppZarr_shared)
+    target_sources(clusterTest PRIVATE ${MONO_SRCS} ${SRC_DIR}/piwfile.cpp)   # reads the sidecars and the journal
+    target_include_directories(clusterTest PRIVATE ${SRC_DIR})
     set_tests_properties(cluster PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1200)
 
     # uint8 and float32 through the single-file cluster output: uint8 parts, series plan and tiles identical to a

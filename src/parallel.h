@@ -69,8 +69,9 @@ namespace piw {
 // the shared library like parallelimariswriter.h's) ----
 //
 // Time series ("series"): stage "convert", task i = timepoint i / channels, channel i % channels: converts that one
-// (timepoint, channel) with piw::convert into a staging folder, places it into the single file (monoPlace) and
-// removes the staged part. clusterFinish = monoFinish. The output equals a single-node conversion of all inputs with
+// (timepoint, channel) straight into the single file (monoConvert in src/mono.h; uint8 and uint16), or (float32, a
+// stageDir, a workdir planned by version 1.5.0 or older) with piw::convert into a staging folder, from which it is placed
+// into the single file (monoPlace) and removed. clusterFinish = monoFinish. The output equals a single-node conversion of all inputs with
 // the same options (data, metadata, /Thumbnail; float32: see monoFinish in src/mono.h). Linux and macOS; uint8,
 // uint16 and float32 (uint32: refused, use linkparts).
 // Tiled ("tiles"): stage "level<r>" (after "level<r-1>"), task i = tiles i*tilesPerTask .. of that level (setup's
@@ -119,7 +120,8 @@ PIW_API Status clusterReadPlan(const std::string& workdir, ClusterPlan& plan) no
 
 struct ClusterTaskOptions {
     int numThreads = 0;                      // 0: defaultThreads()
-    // series: where the part is written before it is placed. Empty: memory (/dev/shm) when the part fits (raw bytes
+    // series: where the part is written before it is placed. Empty: nowhere, uint8 and uint16 go straight into the single
+    // file; float32 (and every type in a workdir of 1.5.0 or older): memory (/dev/shm) when the part fits (raw bytes
     // x 1.15 + 8 GB within 90% of the job's memory, SLURM_MEM_PER_NODE or SLURM_MEM_PER_CPU x SLURM_CPUS_PER_TASK,
     // else the machine's, and within the free space of /dev/shm; Linux), else <workdir>/stage.
     std::string stageDir;
@@ -132,9 +134,9 @@ struct ClusterTaskResult {
     std::vector<std::string> owners;         // what it placed: P_C<c>_T<t>, or its tiles L<r>_C<c>_T<t>_<tile>
     // series
     int timepoint = -1, channel = -1;
-    std::string part;                        // the staged part (removed)
+    std::string part;                        // the staged part (removed); empty: there was none
     bool memoryStage = false;                // staged in /dev/shm
-    double convertSeconds = 0, placeSeconds = 0;
+    double convertSeconds = 0, placeSeconds = 0;   // without a staged part: all of it, and 0
     MonoPlaceResult place;
     // tiles: one timing line per tile
     std::vector<std::string> lines;
@@ -142,7 +144,7 @@ struct ClusterTaskResult {
 };
 // Runs task index of the stage (its name, or its number in the plan). Stages run in order: a task of level r fails
 // while the level r-1 tiles it reads are not done. A task that is done is skipped; one that failed or was killed
-// is simply run again (also at the same time in two processes: same bytes, same place).
+// is simply run again (also at the same time in two processes).
 PIW_API Status clusterTask(const std::string& workdir, const std::string& stage, long index,
                            const ClusterTaskOptions& options = ClusterTaskOptions(), ClusterTaskResult* result = nullptr) noexcept;
 

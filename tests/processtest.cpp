@@ -1,7 +1,7 @@
 // Calls of the library that share one process: what one does must not reach into another. Links the core objects like
 // apitest, and makes its own data.
-//   two plans   : tasks of two series plans of the same shape run at the same time in two threads, staged in memory
-//                 (/dev/shm, where the machine has room) and in one shared folder, many times: each finished file holds
+//   two plans   : tasks of two series plans of the same shape run at the same time in two threads, straight into their
+//                 files, staged in memory (/dev/shm, where the machine has room) and in one shared folder, many times: each finished file holds
 //                 its own dataset's voxels; and the same tile of a packs plan twice at once: both calls succeed (Linux
 //                 and macOS)
 //   command     : runCli in 4 threads at once, each with its own options: every plan and file is its own command line's
@@ -23,7 +23,7 @@
 //   setup       : no thread can be started: the calling thread reads the inputs; an allocation fails, one after the
 //                 other: an error, or it goes on (Linux and macOS)
 //   forkomp     : in a child of a process that has used OpenMP (a region of its own, a conversion, setup, a worker) setup,
-//                 a conversion, worker, monitor and the tasks and the finish of a tile plan end, with the right file and
+//                 a conversion, worker, monitor and the tasks and the finish of a tile plan and of a time series end, with the right file and
 //                 the caller's number of threads, or an error that names the thread that cannot be started (Linux and macOS)
 //   forkread    : so do readIms and imsInfo, also after readIms
 //   closed      : standard output, standard error, or all three standard descriptors are closed, and something is printed
@@ -41,6 +41,7 @@
 #include <fstream>
 #include <limits>
 #include <new>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -219,7 +220,7 @@ static piw::ClusterPlanOptions planOptions(const fs::path& wd, const fs::path& z
 // libgomp keeps a thread's team for its next parallel region, and a child has the team's memory without its threads: a
 // region that the forking thread starts there waits for them without end.
 static void forkOmpTests(const fs::path& work){
-    std::printf("[the tile steps in a child of a process that used OpenMP]\n");
+    std::printf("[the cluster steps in a child of a process that used OpenMP]\n");
     const fs::path in = work/"forkomp";
     fs::create_directories(in);
     for(int t = 0; t < 2; ++t) writeZarr(in/("CamA_t" + std::to_string(t) + ".zarr"), volume(t));
@@ -264,6 +265,13 @@ static void forkOmpTests(const fs::path& work){
         if(!lines) return 11;
         omp_set_num_threads(4);
         if(!piw::clusterFinish(o.workdir, "").ok() || !holds(fs::path(o.workdir)/"output.ims", volume(0))) return 7;
+        // a time series: its task writes straight into the single file (not with PIW_ENGINE=iw)
+        unsetenv("PIW_ENGINE");
+        const piw::ClusterPlanOptions series = planOptions(wd + "_series", in/"CamA_t0.zarr");
+        piw::ClusterTaskResult straight; piw::ClusterFinishOptions verified; verified.verify = true;
+        if(!piw::clusterPlan(series).ok()) return 13;
+        if(!piw::clusterTask(series.workdir, "convert", 0, piw::ClusterTaskOptions(), &straight).ok() || !straight.place.ranges || !straight.part.empty()) return 14;
+        if(!piw::clusterFinish(series.workdir, "", verified).ok() || !holds(fs::path(series.workdir)/"output.ims", volume(0))) return 15;
         return omp_get_max_threads() == 4 ? 0 : 8;
     };
     const char* const before[] = {"a parallel region of its own", "a conversion", "setup", "a worker"};
@@ -343,13 +351,22 @@ static void forkReadTests(const fs::path& work){
     }
 }
 
+// The manifest as an older version's plan writes it: its tasks stage their parts.
+static void asOlderPlan(const fs::path& wd){
+    std::stringstream text; text << std::ifstream(wd/"manifest.json").rdbuf();
+    std::string b = text.str(); const std::string key = ",\n  \"sidecar\": 2"; const size_t at = b.find(key);
+    if(at == std::string::npos){ check(false, "no \"sidecar\" in the manifest"); return; }
+    b.erase(at, key.size()); std::ofstream(wd/"manifest.json") << b;
+}
 static void twoPlansTests(const fs::path& work){
     std::printf("[tasks of two plans in two threads]\n");
     const std::vector<uint16_t> data[2] = {volume(0), volume(1)};
     fs::path in[2];
     for(int s = 0; s < 2; ++s){ in[s] = work/("set" + std::to_string(s) + ".zarr"); writeZarr(in[s], data[s]); }
     const int rounds = 40;
-    for(const std::string& stage : {std::string(), (work/"stage").string()}){
+    for(const std::string& way : {std::string("straight into the file"), std::string("staged where the task decides"), std::string("staged in one folder")}){
+        const bool older = way == "staged where the task decides";
+        const std::string stage = way == "staged in one folder" ? (work/"stage").string() : std::string();
         int right = 0, failed = 0, memory = 0, sameName = 0;
         for(int r = 0; r < rounds; ++r){
             fs::path wd[2]; piw::Status s[2]; piw::ClusterTaskResult res[2];
@@ -357,6 +374,7 @@ static void twoPlansTests(const fs::path& work){
                 wd[i] = work/("plan" + std::to_string(i));
                 fs::remove_all(wd[i]);
                 s[i] = piw::clusterPlan(planOptions(wd[i], in[i]));
+                if(older && s[i].ok()) asOlderPlan(wd[i]);
             }
             auto task = [&](int i){
                 piw::ClusterTaskOptions o; o.numThreads = 1; o.stageDir = stage;
@@ -364,14 +382,13 @@ static void twoPlansTests(const fs::path& work){
             together([&]{ task(0); }, [&]{ task(1); });
             for(int i = 0; i < 2; ++i){
                 memory += res[i].memoryStage;
-                if(i && s[0].ok() && s[1].ok()) sameName += res[0].part == res[1].part;
+                if(i && s[0].ok() && s[1].ok() && !res[0].part.empty()) sameName += res[0].part == res[1].part;
                 if(s[i].ok()) s[i] = piw::clusterFinish(wd[i].string(), "");
                 if(!s[i].ok()){ if(!failed++) std::printf("  %s\n", s[i].message.c_str()); continue; }
                 right += holds(wd[i]/"output.ims", data[i]);
             }
         }
-        check(right == 2*rounds, (stage.empty() ? "staged where the task decides (" + std::to_string(memory) + " in memory): "
-                                                : std::string("staged in one folder: ")) + std::to_string(right) + " of " + std::to_string(2*rounds) +
+        check(right == 2*rounds, way + (older ? " (" + std::to_string(memory) + " in memory): " : ": ") + std::to_string(right) + " of " + std::to_string(2*rounds) +
               " files hold their own dataset, " + std::to_string(failed) + " failed");
         check(!sameName, "the two tasks' parts have names of their own (" + std::to_string(sameName) + " times the same)");
     }
@@ -487,6 +504,7 @@ static void stalePartTests(const fs::path& work){
     }
     writeZarr(work/"stale.zarr", volume(3));
     piw::Status s = piw::clusterPlan(planOptions(work/"stale", work/"stale.zarr"));
+    if(s.ok()) asOlderPlan(work/"stale");
     piw::ClusterTaskResult res;
     if(s.ok()) s = piw::clusterTask((work/"stale").string(), "convert", 0, piw::ClusterTaskOptions(), &res);
     check(s.ok(), "a task (" + s.message + ")");
@@ -931,6 +949,18 @@ static void closedTests(const fs::path& work, const std::string& program){
             s = withClosed(w.mask, [&]{ return piw::clusterPlan(p, &plan); });
             for(const piw::ClusterStage& stage : plan.stages) for(long i = 0; s.ok() && i < stage.tasks; ++i)
                 s = withClosed(w.mask, [&]{ return piw::clusterTask(p.workdir, stage.name, i); });
+            // the tasks of the series write straight into the single file (not with PIW_ENGINE=iw): their sidecars are of version 2
+            const char* const engine = std::getenv("PIW_ENGINE");
+            if(s.ok() && std::string(kind) == "series" && !(engine && !std::strcmp(engine, "iw"))){
+                int straight = 0;
+                for(const auto& e : fs::recursive_directory_iterator(wd)) if(e.path().extension() == ".idx"){
+                    std::ifstream f(e.path(), std::ios::binary);
+                    char head[12] = {}; uint32_t version = 0;
+                    f.read(head, sizeof(head)); std::memcpy(&version, head + 8, 4);
+                    straight += version == 2;
+                }
+                check(straight == NC*NT, is + std::to_string(straight) + " of the series' tasks wrote straight into the single file");
+            }
             if(s.ok()) s = withClosed(w.mask, [&]{ return piw::clusterFinish(p.workdir, out.string()); });
             same(ref, is + "the tasks and the finish of a plan, " + kind, s.ok(), s.message);
         }

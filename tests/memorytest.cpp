@@ -10,7 +10,8 @@
 //     file behind;
 //   - do its work when it is called again, in the same work folder, and write the same file as a run in which nothing
 //     failed. (ImarisWriter's histograms of float32 above level 0 may differ; the direct engine's may not.)
-// The cluster steps go through a uint16 and a float32 series and through tiles in both stores.
+// The cluster steps go through a uint16 series whose tasks write straight into the single file and one whose tasks
+// stage their parts, a float32 series, and tiles in both stores.
 // The files that are written with HDF5 alone also with a disk that is full from some write on and then a failed allocation.
 // Every part runs in a process of its own (not on Windows, where only the parts that take one run, in this one): one
 // that ends or hangs is a failure of that part alone.
@@ -863,8 +864,8 @@ static void claimsPart(const std::string& claims, const fs::path& blob){
     sweep(s);
 }
 
-// kind: series or tiles; store: the tiles' store
-static void clusterPart(const fs::path& work, const std::string& kind, const std::string& store, bool isFloat){
+// kind: series or tiles; store: the tiles' store; straight: the tasks have no stage folder, so that uint16 goes straight into the single file
+static void clusterPart(const fs::path& work, const std::string& kind, const std::string& store, bool isFloat, bool straight = false){
     const bool tiles = kind == "tiles";
     const int nT = tiles || isFloat ? 1 : 2, nC = store == "packs" ? 2 : 1;
     piw::ClusterPlanOptions o;
@@ -881,7 +882,7 @@ static void clusterPart(const fs::path& work, const std::string& kind, const std
     if(tiles){ o.store = store; o.chunkBytes = 32768; o.tilesPerTask = 2; }
     else o.convert.hasBlockSize = true;
     piw::ClusterTaskOptions to;
-    to.numThreads = 2; to.stageDir = stage.string();
+    to.numThreads = 2; if(!straight) to.stageDir = stage.string();
     piw::ClusterFinishOptions fo;
     fo.verify = true; fo.numThreads = 2;
     piw::ClusterPlan plan;
@@ -931,7 +932,7 @@ static void clusterPart(const fs::path& work, const std::string& kind, const std
             const piw::Status f = finish();
             return f.ok() ? otherFile(reference, out, isFloat) : "a finish that fails: " + f.message; };
         sweep(s);
-        if(!tiles){   // the placing alone, every allocation
+        if(!tiles && !straight){   // the placing alone, every allocation
             piw::ConvertOptions c = o.convert;
             const std::string part = (work/"part.ims").string();
             c.files[0].resize(1); c.outputFile = part;
@@ -1041,6 +1042,7 @@ int main(int argc, char** argv){
         {"write many, ImarisWriter", [](const fs::path& w){ writePart<float>(w, false); }, true},
         {"write blocks", blocksPart},
         {"series uint16", [](const fs::path& w){ clusterPart(w, "series", "", false); }},
+        {"series uint16, straight", [](const fs::path& w){ clusterPart(w, "series", "", false, true); }},
         {"series float32", [](const fs::path& w){ clusterPart(w, "series", "", true); }},
         {"tiles mono", [](const fs::path& w){ clusterPart(w, "tiles", "mono", false); }},
         {"tiles packs", [](const fs::path& w){ clusterPart(w, "tiles", "packs", false); }},

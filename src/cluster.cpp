@@ -1,13 +1,16 @@
 // The cluster steps as a plan of independent tasks (parallel.h): clusterPlan, clusterTask, clusterStatus,
 // clusterFinish, and the task/status/finish subcommands (plan's command line is in src/cli.cpp, with the converter's
-// options). The steps themselves are the existing ones: piw::convert + monoPlace + monoFinish (src/mono.h) for a
-// time series, setup's tile workers + monoFinish or the packs merge (src/parallel.cpp) for a tiled volume.
+// options). The steps themselves are the existing ones: monoConvert, or piw::convert + monoPlace, and monoFinish
+// (src/mono.h) for a time series, setup's tile workers + monoFinish or the packs merge (src/parallel.cpp) for a tiled volume.
 //
 // The plan is <workdir>/manifest.json. A time-series plan holds what monoPlace and monoFinish read (timepoints,
 // channels, voxel size, output, metadata: as monoinit writes it) plus the stages and each task's conversion
 // ("convert": reader, files[channel][timepoint], voxel size, bounding box, block and process block); a tile plan is
 // setup's manifest plus the stages. "kind" (series or tiles) tells the single-file steps which writers the file takes.
+// "sidecar": 2 (uint8 and uint16 series; not in the plans of 1.5.0 and older) lets the tasks write straight into the single file,
+// with sidecars that those do not read.
 #include "parallel.h"
+#include "engine.h"
 #include "imscore.h"
 #include "imsmeta.h"
 #include "monoclaim.h"
@@ -113,6 +116,7 @@ struct PlanFile {
     long tilesPerTask=1;
     piw::ConvertOptions convert;             // series: the conversion of every task (files[c][t]; no metadata)
     std::vector<imscore::InputStamp> stamps; // series: every input's when it was planned (none: a plan of 1.4.0)
+    int sidecar=1;                           // series: the newest version of the parts' sidecars (monoidx.h) that the tasks may write
     imscore::Manifest tiles;                 // tiles: setup's manifest
 };
 std::vector<piw::ClusterStage> tileStages(const imscore::Manifest& m,long perTask){
@@ -165,6 +169,7 @@ Status readPlanFile(const std::string& workdir,PlanFile& pf){
         if((int)o.files.size()!=pf.nC) return Status(Code::InvalidArgument,p+": convert.files does not list "+std::to_string(pf.nC)+" channels");
         for(const std::vector<std::string>& v:o.files) if((int)v.size()!=pf.nT) return Status(Code::InvalidArgument,p+": convert.files does not list "+std::to_string(pf.nT)+" timepoints per channel");
         pf.stamps=imscore::readStamps(j,pf.nC,pf.nT);
+        pf.sidecar=j.value("sidecar",1);
         for(int a=0;a<3;a++) o.voxelSize[a]=c.at("voxelSize").at(a).get<float>();
         o.hasBoundingBox=getU64s(c,"boundingBox",6,o.boundingBox);
         o.hasBlockSize=getU64s(c,"blockSize",3,o.blockSize);
@@ -307,6 +312,13 @@ void removeStaleShm(){
 #endif
 
 // ---------------- the tasks ----------------
+#ifndef _WIN32
+bool engineTakesPart(const PlanFile& pf){
+    piw::detail::EngineImage image; image.type=pf.type;
+    for(int a=0;a<3;a++) image.size[a]=pf.size[a];
+    return piw::detail::engineTakes(image);
+}
+#endif
 Status seriesTask(const PlanFile& pf,long index,const piw::ClusterTaskOptions& o,piw::ClusterTaskResult& res){
 #ifdef _WIN32
     (void)pf; (void)index; (void)o; (void)res; return Status(Code::Unsupported,NOSUP);
@@ -328,6 +340,14 @@ Status seriesTask(const PlanFile& pf,long index,const piw::ClusterTaskOptions& o
     co.numThreads=T;
     if(o.hasProcessBlock){ co.hasProcessBlock=true; for(int a=0;a<3;a++) co.processBlock[a]=o.processBlock[a]; }
     std::string dir=o.stageDir;
+    // Straight into the single file, unless the caller names a folder to stage in, or the workdir is one of an older
+    // version, which then can finish it. (float32: its histograms depend on the order of the chunks, which is another one there.)
+    if(dir.empty()&&pf.sidecar>=2&&(pf.type==piw::DataType::UInt8||pf.type==piw::DataType::UInt16)&&engineTakesPart(pf)){
+        const double t0=seconds();
+        s=piw::detail::monoConvert(pf.wd,t,c,co,o.callbacks,inputAsPlanned,&res.place);
+        res.convertSeconds=seconds()-t0;
+        return s.ok()?s:Status(s.code,"converting (t="+std::to_string(t)+", c="+std::to_string(c)+"): "+s.message);
+    }
     if(dir.empty()){
         const double eb=pf.type==piw::DataType::UInt8?1.0:pf.type==piw::DataType::UInt16?2.0:4.0;
         const double raw=(double)pf.size[0]*(double)pf.size[1]*(double)pf.size[2]*eb, need=raw*STAGE_FACTOR+STAGE_EXTRA;
@@ -415,6 +435,7 @@ std::string seriesManifest(const piw::ConvertOptions& co,const uint64_t size[3],
     c["files"]=std::move(fs);
     j["convert"]=std::move(c);
     j["inputStamps"]=imscore::stampsJson(stamps,nC,nT);
+    if(type==piw::DataType::UInt8||type==piw::DataType::UInt16) j["sidecar"]=2;   // an older version cannot finish it then, and says so
     j["metadata"]=imscore::metadataJson(md);
     return j.dump(2)+"\n";
 }
@@ -685,7 +706,7 @@ int runCluster(int argc,char** argv){
         if(pos.size()!=3||!parseLong(pos[2].c_str(),index)) return usage("task");
         to.numThreads=(int)threads;
         // a time series: the conversion's lines as the converter prints them; SIGTERM/SIGINT (a cancelled job) stop
-        // it between blocks, so the staged part is removed (tile tasks keep the default: they stage nothing)
+        // it between blocks, so a staged part is removed (tile tasks keep the default: they stage nothing)
         piw::ClusterPlan p; const bool series=piw::clusterReadPlan(pos[0],p).ok()&&p.kind=="series";
         to.callbacks.message=printMessage;
         piw::ClusterTaskResult r; piw::Status s;
@@ -699,7 +720,8 @@ int runCluster(int argc,char** argv){
             printf("%s: already done (%s)\n",what.c_str(),o.c_str()); return 0; }
         if(r.timepoint>=0){
             printf("%s\n",monoPlaceLine(r.place).c_str());
-            printf("%s: convert %s s (staged in %s), place %s s, total %s s\n",what.c_str(),seconds1(r.convertSeconds).c_str(),
+            if(r.place.ranges) printf("%s: converted straight into the single file, total %s s\n",what.c_str(),seconds1(r.totalSeconds).c_str());
+            else printf("%s: convert %s s (staged in %s), place %s s, total %s s\n",what.c_str(),seconds1(r.convertSeconds).c_str(),
                    r.memoryStage?"memory, /dev/shm":r.part.substr(0,r.part.find_last_of('/')).c_str(),seconds1(r.placeSeconds).c_str(),seconds1(r.totalSeconds).c_str());
         }
         else printf("%s: %zu tile%s, total %s s\n",what.c_str(),r.owners.size(),r.owners.size()==1?"":"s",seconds1(r.totalSeconds).c_str());

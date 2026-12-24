@@ -742,6 +742,83 @@ Status monoPlace(const MonoPlaceOptions& o,MonoPlaceResult* result) noexcept{
 
 #ifndef _WIN32
 namespace {
+const uint64_t RANGE_BYTES=(uint64_t)256<<20;   // small enough to wait for in memory, and few enough claims for the journal
+// Where the engine puts part (t, c) of the single file (engine.h).
+class PartInFile : public detail::PartPlaces {
+public:
+    PartInFile(const std::string& wd,const std::string& owner):wd_(wd),owner_(owner),fd_(-1),bytes_(RANGE_BYTES){
+        const char* b=getenv("PIW_PLACE_RANGE"); if(b&&atol(b)>0) bytes_=(uint64_t)atol(b); }   // tests only
+    ~PartInFile(){ if(fd_>=0) close(fd_); }
+    // The journal and the file, unless the file is finished. As before every first write to it: another program may be
+    // writing a file of that name.
+    Status open(){
+        std::string e=detail::othersPartial(wd_); if(!e.empty()) return Status(Code::WriteFailed,e);
+        MonoClaims& claims=claims_[0];
+        if(!claims.open(monoDir(wd_),"",&e)) return Status(Code::WriteFailed,e);
+        const std::string finished="the single file in "+wd_+" was already finished (claims journal sealed): no more parts can be placed";
+        uint64_t end=0; bool sealed=false;
+        if(!claims.end(&end,&sealed,&e)) return Status(Code::ReadFailed,e);
+        if(sealed) return Status(Code::InvalidArgument,finished);
+        if(exists(monoDir(wd_)+"/tiles"))
+            return Status(Code::InvalidArgument,"the tile workers of "+wd_+" write its single file: it cannot also take parts (use a new workdir)");
+        const std::string file=partialPath(wd_);
+        fd_=::open(file.c_str(),O_RDWR|O_CREAT|O_CLOEXEC,0666);
+        struct stat st;
+        if(fd_<0||fstat(fd_,&st)!=0) return Status(Code::WriteFailed,"cannot open "+file+": "+strerror(errno));
+        if(st.st_size==0){   // new: did a finish rename the file after the look above?
+            if(!claims.end(&end,&sealed,&e)) return Status(Code::ReadFailed,e);
+            if(sealed){ unlink(file.c_str()); return Status(Code::InvalidArgument,finished); } }
+        detail::dropOldErrors(fd_);
+        return Status(); }
+    int descriptor() const override { return fd_; }
+    uint64_t rangeBytes() const override { return bytes_; }
+    Status begin(const std::vector<MonoIdxLevel>& levels) override { return checkLayout(wd_,levels,owner_); }
+    int claimers() const override { return claims_[0].mode()=="link"?CLAIMERS:1; }   // an fcntl lock is the whole process's
+    Status claim(int claimer,size_t range,uint64_t bytes,uint64_t sum,uint64_t& offset) override {
+        MonoClaims& mine=claims_[claimer]; std::string e; MonoClaim r;
+        if(mine.mode().empty()&&!mine.open(monoDir(wd_),"",&e)) return Status(Code::WriteFailed,e);
+        if(!mine.claim(mono_range_owner(owner_,range,sum),bytes,r,&e)) return Status(Code::WriteFailed,e);
+        offset=r.offset; return Status(); }
+private:
+    static const int CLAIMERS=3;   // a claim takes about as long as half a range's writes
+    std::string wd_, owner_; int fd_; uint64_t bytes_; MonoClaims claims_[CLAIMERS];
+};
+}  // namespace
+
+Status detail::monoConvert(const std::string& workdir,int t,int c,const ConvertOptions& o,const Callbacks& callbacks,
+                           const std::function<Status()>& inputAsPlanned,MonoPlaceResult* result) noexcept{
+    piw::detail::takeStandardDescriptors();
+    try{
+        const double t0=seconds(); MonoPlaceResult res; std::string e;
+        const std::string wd=trimSlash(workdir);
+        res.owner=ownerOf(t,c); res.threads=threadsOf(o.numThreads);
+        PartInFile places(wd,res.owner);
+        Status s=places.open(); if(!s.ok()) return s;
+        ConvertOptions co=o; co.outputFile=partialPath(wd);   // for messages
+        detail::PartChunks part;
+        s=detail::convertPart(co,callbacks,places,part); if(!s.ok()) return s;
+        s=inputAsPlanned(); if(!s.ok()) return s;
+        for(size_t r=0;r<part.levels.size();r++){
+            uint64_t n=0; for(uint64_t v:part.counts[r]) n+=v;
+            if(n!=voxelsOf(part.levels[r])) return Status(Code::Internal,"level "+u64s(r)+": counted "+u64s(n)+" voxels, the level has "+u64s(voxelsOf(part.levels[r])));
+            if(!mono_write_atomic(histPath(wd,(int)r,t,c),part.counts[r].data(),imscore::HIST_BYTES,&e)) return Status(Code::WriteFailed,e);
+        }
+        MonoIdx x; x.owner=res.owner; x.timepoint=t; x.channel=c;
+        x.levels.swap(part.levels); x.chunks.swap(part.chunks); x.sums.swap(part.sums); x.ranges.swap(part.ranges);
+        for(const MonoChunk& ch:x.chunks) x.blobBytes+=ch.size;
+        res.claimOffset=UINT64_MAX;
+        for(const MonoRange& r:x.ranges){ x.claimSize+=r.size; res.claimOffset=std::min(res.claimOffset,r.offset); }
+        if(!mono_idx_write(idxPath(wd,t,c),x,&e)) return Status(Code::WriteFailed,e);   // the commit point
+        res.levels=(int)x.levels.size(); res.chunks=x.chunks.size(); res.bytes=x.blobBytes; res.claimSize=x.claimSize; res.ranges=x.ranges.size(); res.direct=part.direct;
+        res.totalSeconds=seconds()-t0;
+        if(result) *result=res;
+        return Status();
+    }
+    catch(const std::exception& e){ return internalError(e); }
+    catch(...){ return internalError("unknown exception"); }
+}
+
+namespace {
 // ---------------- tile workdirs (setup + worker, mono store: parallel.h) ----------------
 // A workdir whose single file the tile workers write: a tile plan's (src/cluster.cpp: the manifest's kind decides),
 // else setup's mono store once a tile worker has marked it (mono/tiles). A setup workdir without the mark takes parts
@@ -1631,7 +1708,10 @@ double gbps(uint64_t b,double s){ return s>0?(double)b/1e9/s:0.0; }
 
 std::string monoPlaceLine(const piw::MonoPlaceResult& r){
     char b[512];
-    snprintf(b,sizeof b,"monoplace %s: %llu chunks, %d levels, %.2f GB at %llu: scan %.1f s, decode %.1f s, place %.1f s (%.2f GB/s, %s, %d threads), total %.1f s",
+    if(r.ranges) snprintf(b,sizeof b,"part %s: %llu chunks, %d levels, %.2f GB in %llu range%s from %llu (%s, %d threads)",
+             r.owner.c_str(),(unsigned long long)r.chunks,r.levels,(double)r.bytes/1e9,(unsigned long long)r.ranges,r.ranges==1?"":"s",(unsigned long long)r.claimOffset,
+             r.direct?"direct I/O":"buffered + sync",r.threads);
+    else snprintf(b,sizeof b,"monoplace %s: %llu chunks, %d levels, %.2f GB at %llu: scan %.1f s, decode %.1f s, place %.1f s (%.2f GB/s, %s, %d threads), total %.1f s",
              r.owner.c_str(),(unsigned long long)r.chunks,r.levels,(double)r.bytes/1e9,(unsigned long long)r.claimOffset,r.scanSeconds,r.decodeSeconds,
              r.placeSeconds,gbps(r.bytes,r.placeSeconds),r.direct?"direct I/O":"buffered + sync",r.threads,r.totalSeconds);
     return b;

@@ -657,7 +657,7 @@ pybind11::dict pybind11_cluster_read_plan(const std::string& aWorkdir)
 }
 
 // piw::clusterTask: task aIndex of the stage (its name or number). Ctrl-C (or an exception from
-// progress) stops a time-series task between blocks (its staged part removed); a tile task ends
+// progress) stops a time-series task between blocks (a staged part removed); a tile task ends
 // its tiles first. aProcessBlock along the input's axes (time series), or None for the plan's.
 pybind11::dict pybind11_cluster_task(const std::string& aWorkdir, const std::string& aStage, long aIndex,
                                      int aNumThreads, const std::string& aStageDir,

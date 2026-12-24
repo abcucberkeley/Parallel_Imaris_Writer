@@ -5,6 +5,8 @@
 //            with --verify, is held up: with file locks, and without them (as on a file system that has none). Whatever
 //            each of them returns, one that returns 0 left a right file, a finish afterwards ends with a right file, and
 //            a second finish that is refused says so. A merge that is killed leaves nothing under the file's name.
+//   late   : a second copy of a series task that is held at its first write until the finish is through: it does not change
+//            the finished file's data. A task that is killed at its writes leaves no sidecar and runs again.
 //   inputs : an input that is written again after the plan: plan, its task (also when it is done already) and worker
 //            refuse it, naming it; the other tasks run. Plans without the inputs' stamps (1.4.0's) work, also with plan
 //            again. setup keeps a workdir's tiles from another setup's; the same setup again goes on.
@@ -245,9 +247,14 @@ static void changeManifest(const fs::path& wd, const std::function<void(nlohmann
 static void dropStamps(const fs::path& wd){ changeManifest(wd, [](nlohmann::ordered_json& j){ j.erase("inputStamps"); }); }
 // A workdir of each kind with every task done, and its file. (float32: a series; there are no tiles of it, and no uint32.)
 struct Kind { std::string name; fs::path done, ref; };
+static std::vector<fs::path> sidecars(const fs::path& wd){ std::vector<fs::path> v; for(const auto& e : fs::recursive_directory_iterator(wd)) if(e.path().extension() == ".idx") v.push_back(e.path()); return v; }
+static uint32_t sidecarVersion(const fs::path& idx){ std::string b; uint32_t v = 0; readBytes(idx, b); if(b.size() >= 12) std::memcpy(&v, b.data() + 8, 4); return v; }
+static bool straight(){ const char* const e = std::getenv("PIW_ENGINE"); return !(e && !std::strcmp(e, "iw")); }   // with ImarisWriter for every type every task stages its part
 static Kind makeKind(const std::string& name){
     Kind k{name, gWork / ("done_" + name), gWork / ("ref_" + name + ".ims")};
     must(planArgs(name, k.done, name == "float32" ? gFloat : gIn)); for(const Task& t : tasksOf(k.done)) must(taskArgs(k.done, t));
+    // the tasks of a uint16 series write straight into the single file, those of the others do not
+    if(name != "packs") for(const fs::path& idx : sidecars(k.done)) check(sidecarVersion(idx) == (name == "series" && straight() ? 2u : 1u), name + ": " + idx.filename().string() + " has version " + std::to_string(sidecarVersion(idx)));
     const fs::path wd = gWork / "wd"; copyTree(k.done, wd); must(finishArgs(wd)); fs::rename(wd / "output.ims", k.ref);
     std::string why; piw::Status s = piw::verifyIms(k.ref.string()); if(!s.ok()){ std::printf("the reference is not right: %s\n", s.message.c_str()); std::exit(1); }
     return k;
@@ -348,6 +355,32 @@ static void races(){
             check(step(finishArgs(wd)) == 0 && same(k.ref, wd / "output.ims", &why), name + ": killed at write " + std::to_string(w) + ", then again: " + why); }
     }
 }
+// A second copy of a series task (with the same blocks, and with others) that began before the first was done and is held at its first
+// write into the single file, until the first copy, the other tasks and the finish are through: it then writes only where it had claimed
+// before the finish, and changes nothing in the finished file's data.
+static void late(){
+    const Kind k = makeKind("series"); const fs::path wd = gWork / "wd", out = wd / "output.ims"; std::string o, why;
+    for(const bool others : {false, true}){
+        const std::string label = std::string("a second copy of a task") + (others ? ", with other blocks," : "") + " that writes after the finish";
+        fs::remove_all(wd); must(planArgs("series", wd, gIn)); reset(); const std::vector<Task> all = tasksOf(wd);
+        Args copy = taskArgs(wd, all[0]); if(others) copy.insert(copy.end(), {"-C", "64,64,64"});
+        Step a; a.start(copy, "pwrite:output.ims.partial:1:pause"); check(a.held(), label + ": it is not held at its first write: " + a.out);
+        for(const Task& t : all) must(taskArgs(wd, t));
+        int rc = step(finishArgs(wd, true), &o); check(rc == 0 && same(k.ref, out, &why), label + ": finish returns " + std::to_string(rc) + ": " + o + why);
+        release(); a.end(); check(a.rc == 0 || (a.rc == 1 && has(a.out, "finished")), label + " returns " + std::to_string(a.rc) + ": " + a.out);
+        check(same(k.ref, out, &why) && piw::verifyIms(out.string()).ok(), label + ": the finished file is wrong afterwards: " + why);
+        rc = step(finishArgs(wd), &o); check(rc == 0 && has(o, "already finished"), label + ": finish again returns " + std::to_string(rc) + ": " + o);
+    }
+    // killed with ranges claimed and some of them written: no sidecar, and the task runs again
+    fs::remove_all(wd); must(planArgs("series", wd, gIn)); const std::vector<Task> all = tasksOf(wd);
+    for(const Task& t : all){
+        for(const char* how : {"1:kill", "1:killafter", "2:killafter"}){
+            if(!straight() && how[0] == '2') continue;   // a staged part is placed with one write
+            check(step(taskArgs(wd, t), &o, std::string("pwrite:output.ims.partial:") + how) == 128 + SIGKILL && sidecars(wd).size() == (size_t)(&t - &all[0]), std::string("a task that is killed at its write ") + how + ": " + o + std::to_string(sidecars(wd).size()) + " sidecars"); }
+        must(taskArgs(wd, t));
+    }
+    const int rc = step(finishArgs(wd, true), &o); check(rc == 0 && same(k.ref, out, &why), "after killed tasks: finish returns " + std::to_string(rc) + ": " + o + why);
+}
 static void probe(){
     const Kind k = makeKind("tiles"); std::string o, why; const fs::path wd = gWork / "wd";
     // a duplicate that began before the task was done: it does not see the task's sidecar, which is put aside meanwhile
@@ -370,7 +403,10 @@ static void probe(){
 }
 #endif
 static std::string firstBlob(const fs::path& idx, uint64_t& offset, uint64_t& size){
-    std::string b; readBytes(idx, b); std::memcpy(&offset, b.data() + 24, 8); std::memcpy(&size, b.data() + 32, 8); return b; }
+    std::string b; readBytes(idx, b); uint32_t version = 0, owner = 0; if(b.size() < 64) return b;
+    std::memcpy(&version, b.data() + 8, 4); std::memcpy(&owner, b.data() + 56, 4);
+    const size_t at = version == 2 ? 64 + (owner + 7)/8*8 : 24;   // the first of its ranges, or its one (src/monoidx.h)
+    std::memcpy(&offset, b.data() + at, 8); std::memcpy(&size, b.data() + at + 8, 8); return b; }
 static void missing(){
     for(const std::string& name : {std::string("series"), std::string("float32"), std::string("tiles")}){
         const Kind k = makeKind(name); const fs::path wd = gWork / "wd"; std::string o, why; copyTree(k.done, wd);
@@ -401,7 +437,8 @@ static void inputs(){
         // changed while its task reads it: the last look at its metadata file is after that (a tile task has two before)
         { const fs::path in3 = gWork / "in3", w = gWork / "wd_read"; fs::remove_all(in3); writeInputs(in3); fs::remove_all(w); must(planArgs(name, w, in3)); reset();
           Step a; a.start(taskArgs(w, all[0]), std::string("open:A_t0.zarr/.zarray:") + (name == "series" ? "2" : "3") + ":pause"); check(a.held(), name + ": the task is held after it has read its input");
-          rewrite(in3 / "A_t0.zarr", 8); release(); a.end(); check(a.rc == 1 && has(a.out, "A_t0.zarr") && has(a.out, "changed"), name + ": a task whose input was changed while it read returns " + std::to_string(a.rc) + ": " + a.out); }
+          rewrite(in3 / "A_t0.zarr", 8); release(); a.end(); check(a.rc == 1 && has(a.out, "A_t0.zarr") && has(a.out, "changed"), name + ": a task whose input was changed while it read returns " + std::to_string(a.rc) + ": " + a.out);
+          if(name == "series") check(sidecars(w).empty(), "series: a task whose input was changed while it read left a sidecar"); }
 #endif
         // changed after its task: the task that is done says so too
         rewrite(in / "A_t0.zarr", 6); rc = step(taskArgs(wd, all[0]), &o); check(rc == 1 && has(o, "A_t0.zarr"), name + ": a done task whose input was changed returns " + std::to_string(rc) + ": " + o);
@@ -658,7 +695,7 @@ int main(int argc, char** argv){
     fs::remove_all(gWork); writeInputs(gIn); writeInputs<float>(gFloat, "<f4"); writeInputs<uint32_t>(gUint32, "<u4");
     const std::vector<std::pair<std::string, void (*)()>> parts = {
 #ifdef __linux__
-        {"races", races}, {"probe", probe},
+        {"races", races}, {"late", late}, {"probe", probe},
 #endif
         {"missing", missing}, {"inputs", inputs}, {"types", types}, {"packs", packs}, {"ended", ended}, {"outputs", outputs}, {"planned", planned}};
     for(const auto& p : parts){

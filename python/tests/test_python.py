@@ -2051,6 +2051,18 @@ def test_cluster(tmp):
         skip(f'Ctrl-C: the cancel came after the conversion ({seconds:.2f} s); the task is done')
     else:
         skip(f'Ctrl-C: the task finished first ({seconds:.2f} s)')
+    # and without a stage folder, where the task writes straight into the single file: it runs again and the file is whole
+    wdb = os.path.join(tmp, 'wd_big_straight')
+    piw.cluster_plan(wdb, files=os.path.join(big, 'CamA.zarr'))
+    interrupted, seconds = interrupt(lambda: piw.cluster_task(wdb, 'convert', 0, num_threads=1), 0.05)
+    if interrupted and piw.cluster_status(wdb)['missing']:
+        r = piw.cluster_task(wdb, 'convert', 0)
+        whole_file = piw.cluster_finish(wdb, verify=True)['file_name']
+        check(not r['skipped'] and not r['memory_stage'] and not os.path.exists(os.path.join(wdb, 'stage')) and
+              np.array_equal(piw.read_ims(whole_file, order='F'), zvolume(2, (400, 400, 800))),
+              f'Ctrl-C after {seconds:.2f} s in a task that writes straight into the file; it runs again: {r}')
+    else:
+        skip(f'Ctrl-C: the task without a stage folder finished first ({seconds:.2f} s)')
 
     # ---- tile plans, two tiles per task: the single file and the packs store
     tile_opts = dict(opts, tile_size=(64, 96, 96), tiles_per_task=2)
