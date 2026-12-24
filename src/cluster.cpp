@@ -546,6 +546,7 @@ void printMessage(const char* text,void*){ fputs(text,stdout); fflush(stdout); }
 namespace piw {
 
 Status clusterPlan(const ClusterPlanOptions& options,ClusterPlan* plan) noexcept{
+    piw::detail::takeStandardDescriptors();
     try{
         if(options.workdir.empty()) return Status(Code::InvalidArgument,"plan needs a workdir");
         return planValidated(options,plan);
@@ -564,6 +565,7 @@ Status clusterReadPlan(const std::string& workdir,ClusterPlan& plan) noexcept{
 }
 
 Status clusterTask(const std::string& workdir,const std::string& stage,long index,const ClusterTaskOptions& options,ClusterTaskResult* result) noexcept{
+    piw::detail::takeStandardDescriptors();
     try{
         const double t0=seconds();
         ClusterTaskResult res; res.index=index;
@@ -587,6 +589,7 @@ Status clusterTask(const std::string& workdir,const std::string& stage,long inde
 }
 
 Status clusterStatus(const std::string& workdir,ClusterStatus& status) noexcept{
+    piw::detail::takeStandardDescriptors();
     try{
         status=ClusterStatus();
         PlanFile pf; Status s=readPlanFile(workdir,pf); if(!s.ok()) return s;
@@ -600,6 +603,7 @@ Status clusterStatus(const std::string& workdir,ClusterStatus& status) noexcept{
 }
 
 Status clusterFinish(const std::string& workdir,const std::string& outputFile,const ClusterFinishOptions& options,MonoFinishResult* result) noexcept{
+    piw::detail::takeStandardDescriptors();
     try{
         const double t0=seconds();
         MonoFinishResult res;

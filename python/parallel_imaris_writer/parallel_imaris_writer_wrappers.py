@@ -431,7 +431,7 @@ def write_ims(file_name, data, voxel_size=None, block_size=None, order='C', num_
         raise IsADirectoryError(f'{file_name} is a folder')
     if verbose:
         # (what Python printed before comes first)
-        sys.stdout.flush()
+        print(end='', flush=True)
     temporary, written = None, False
     try:
         temporary = _temporary(file_name)
@@ -747,7 +747,7 @@ def convert_to_ims(file_name, folders=None, channel_patterns=None, files=None, r
     if os.path.isdir(file_name):
         raise IsADirectoryError(f'{file_name} is a folder')
     if verbose:
-        sys.stdout.flush()
+        print(end='', flush=True)
     temporary, written = None, False
     try:
         temporary = _temporary(file_name)
@@ -1012,9 +1012,9 @@ def run_cli(args):
     if isinstance(args, (str, bytes)):
         raise TypeError('args must be a list of arguments, not one string')
     args = [_path(a, 'every argument') for a in args]
-    # (what Python printed before comes first)
-    sys.stdout.flush()
-    sys.stderr.flush()
+    # (what Python printed before comes first; sys.stdout is None when the process has none, and print takes that)
+    print(end='', flush=True)
+    print(end='', file=sys.stderr, flush=True)
     return pybind11_run_cli(args)
 
 
@@ -1141,14 +1141,13 @@ def cluster_task(workdir, stage, index, num_threads=None, stage_dir=None, proces
             raise ValueError('process_block_size is for the tasks of a time-series plan')
         process = _input_values(process, plan['input_axes'])
     if verbose:
-        sys.stdout.flush()
+        print(end='', flush=True)
     r = pybind11_cluster_task(_native(workdir), stage, index, threads,
                               '' if stage_dir is None else _native(_path(stage_dir, 'stage_dir')), process,
                               verbose=bool(verbose), progress=progress)
     lines = r.pop('lines')
     if verbose and lines:
-        sys.stdout.write(''.join(line + '\n' for line in lines))
-        sys.stdout.flush()
+        print(*lines, sep='\n', flush=True)
     return r
 
 

@@ -77,6 +77,13 @@ std::string windowsErrorText(unsigned long aError);
 int errnoOf(unsigned long aError);
 #endif
 
+// Opens the null device under each of the descriptors 0, 1 and 2 that is closed, and leaves it open. A process can be
+// started without them (">&-", a daemon) or close them, and then the next file it opens gets the number: what the program,
+// or the program that calls the library, prints would be written into the output. Every call of the library that opens a file
+// for writing makes this one first, so that no file of ours, of HDF5 or of ImarisWriter can get one of the three. Never closed
+// again: another thread may have put a file of its own there meanwhile.
+void takeStandardDescriptors() noexcept;
+
 // Writes that were lost after they had reported success. Data goes to the page cache first, and fsync or the close of
 // the writer's descriptor tells what the file system answered to it. On SMB mounts of Linux (through kernel 6.8 at
 // least) both can miss the last answer: cifs ends the pages' writeback before it records their error, and the call

@@ -689,6 +689,7 @@ namespace piw {
 
 int runCli(int argc, char** argv) noexcept
 {
+    piw::detail::takeStandardDescriptors();
     int vExitCode = 1;
     try{
         // Cluster subcommands (setup/worker/monitor/..., monoinit/monoplace/...), verify; otherwise the single-node conversion.

@@ -4,7 +4,7 @@
 
 Sections:
   cli         the command line in this process (run_cli twice, -C, python -m parallel_imaris_writer,
-              an output it cannot write) and the file conversion call (pybind11_convert with its input
+              an output it cannot write, a process without standard output or error) and the file conversion call (pybind11_convert with its input
               selection, messages, progress, the opt-in x-on-Imaris-X mapping, errors, Ctrl-C), on
               small Zarr v2 volumes written here with NumPy alone; the version against CMakeLists.txt
   convert     convert_to_ims and find_input_files on Zarr ((y, x, z) in F order, (z, y, x) in C
@@ -323,6 +323,25 @@ def test_cli(tmp):
                         '-r', 'zarr'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
     check(r.returncode == 0 and 'Current File: ' in r.stdout and is_hdf5(os.path.join(out3, 'output.ims')),
           f'python -m parallel_imaris_writer: exit code {r.returncode}')
+    # In a process without standard output, error or all three (sys.stdout or sys.stderr is None): the same files, with none
+    # of what is printed in them (tests/processtest.cpp, "closed")
+    if os.name != 'nt':
+        code = ('import sys, numpy as np, parallel_imaris_writer as piw\n'
+                'i, o = sys.argv[1:]\n'
+                "kw = dict(folders=i, channel_patterns=['CamA', 'CamB'], reader='zarr', verbose=True)\n"
+                "piw.convert_to_ims(o + '/convert.ims', **kw)\n"
+                "piw.write_ims(o + '/write.ims', np.arange(60000, dtype=np.uint16).reshape(30, 40, 50), verbose=True,\n"
+                "              start_time='2021-03-04 05:06:07')\n"
+                "sys.exit(piw.run_cli(['-P', 'CamA,CamB', '-F', i, '-o', o, '-r', 'zarr']))\n")
+        folders = []
+        for how in ('>/dev/null 2>&1', '>&-', '2>&-', '<&- >&- 2>&-'):
+            folders.append(os.path.join(tmp, 'closed' + str(len(folders))))
+            os.makedirs(folders[-1])
+            rc = subprocess.call(['sh', '-c', '"$@" ' + how, 'sh', sys.executable, '-c', code, inputs, folders[-1]],
+                                 env=dict(os.environ, PIW_TIMING='1'))
+            check(rc == 0 and all(same_file(os.path.join(folders[0], n), os.path.join(folders[-1], n))
+                                  for n in ('convert.ims', 'write.ims', 'output.ims')),
+                  f'convert_to_ims, write_ims and run_cli in a process with {how}: the files of a normal one (exit code {rc})')
     # An output it cannot write (output.ims is a folder): exit code 1 and "ERROR: ..." on stderr
     out_dir = os.path.join(tmp, 'out_isdir')
     os.makedirs(os.path.join(out_dir, 'output.ims'))

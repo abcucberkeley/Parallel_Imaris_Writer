@@ -1586,6 +1586,7 @@ Status findInputFiles(const std::vector<std::string>& folders, const std::vector
 }
 
 Status convert(const ConvertOptions& options, const Callbacks& callbacks) noexcept{
+    piw::detail::takeStandardDescriptors();
     try{
         Status vStatus = validate(options);
         if(!vStatus.ok()) return vStatus;
@@ -1598,6 +1599,7 @@ Status convert(const ConvertOptions& options, const Callbacks& callbacks) noexce
 }
 
 Status writeVolumes(const WriteOptions& options, const std::vector<Volume>& volumes, const Callbacks& callbacks) noexcept{
+    piw::detail::takeStandardDescriptors();
     try{
         Status vStatus = validateWrite(options, volumes);
         if(!vStatus.ok()) return vStatus;

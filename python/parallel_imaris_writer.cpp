@@ -93,6 +93,7 @@ void printQueued(CallState& aState)
     }
     if(vText.empty()) return;
     pybind11::object vStdout = pybind11::module_::import("sys").attr("stdout");
+    if(vStdout.is_none()) return;   // a process without standard output
     vStdout.attr("write")(vText);
     vStdout.attr("flush")();
 }

@@ -18,8 +18,28 @@
 #include <unistd.h>
 #endif
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
 namespace piw {
 namespace detail {
+
+void takeStandardDescriptors() noexcept {
+    for(;;){                         // an open takes the lowest free number
+#ifdef _WIN32
+        const int vFd = _open("NUL", _O_RDWR | _O_BINARY | _O_NOINHERIT);
+        if(vFd > 2) _close(vFd);
+#else
+        int vFd = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+        if(vFd < 0) vFd = ::open("/", O_RDONLY | O_CLOEXEC);   // no /dev here: a write fails, as to a closed one
+        if(vFd > 2) ::close(vFd);
+        else if(vFd >= 0) fcntl(vFd, F_SETFD, 0);              // for the programs that this one starts, as usual
+#endif
+        if(vFd < 0 || vFd > 2) return;
+    }
+}
 
 #if defined(__linux__)
 namespace {

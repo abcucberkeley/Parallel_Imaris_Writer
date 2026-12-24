@@ -26,7 +26,9 @@
 //                 a conversion, worker, monitor and the tasks and the finish of a tile plan end, with the right file and
 //                 the caller's number of threads, or an error that names the thread that cannot be started (Linux and macOS)
 //   forkread    : so do readIms and imsInfo, also after readIms
-//   usage: processTest <parallelimariswriter> [workdir [setup|forkomp|forkread|plans|stale|fork|command|signals|locale|voxels]]
+//   closed      : standard output, standard error, or all three standard descriptors are closed, and something is printed
+//                 all the time: the program (not on Windows) and the library's calls write the file of a normal run
+//   usage: processTest <parallelimariswriter> [workdir [setup|forkomp|forkread|closed|plans|stale|fork|command|signals|locale|voxels]]
 #include <atomic>
 #include <clocale>
 #include <cmath>
@@ -35,13 +37,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <limits>
 #include <new>
 #include <string>
 #include <thread>
 #include <vector>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <io.h>
+#else
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -823,6 +828,137 @@ static void voxelSizeTests(const fs::path& work){
     }
 }
 
+// ---- closed standard descriptors ----
+#ifdef _WIN32
+static int fdDup(int fd){ return _dup(fd); }
+static void fdDup2(int from, int to){ _dup2(from, to); }
+static void fdClose(int fd){ _close(fd); }
+static void fdWrite(int fd, const char* text, unsigned n){ if(_write(fd, text, n) < 0) return; }
+#else
+static int fdDup(int fd){ return dup(fd); }
+static void fdDup2(int from, int to){ dup2(from, to); }
+static void fdClose(int fd){ close(fd); }
+static void fdWrite(int fd, const char* text, unsigned n){ if(write(fd, text, n) < 0) return; }
+#endif
+// call in a process where the descriptors of aMask (1: 0, 2: 1, 4: 2) are closed, while a thread prints to those of 1 and 2.
+template<class F> static piw::Status withClosed(int aMask, F call){
+    std::fflush(stdout); std::fflush(stderr);
+    int saved[3];
+    for(int fd = 0; fd < 3; ++fd) saved[fd] = fdDup(fd);
+    for(int fd = 0; fd < 3; ++fd) if(aMask >> fd & 1) fdClose(fd);
+    std::atomic<bool> done(false);
+    std::thread host([&]{
+        const char text[] = "what the host program prints meanwhile\n";
+        while(!done){
+            for(int fd = 1; fd < 3; ++fd) if(aMask >> fd & 1) fdWrite(fd, text, sizeof(text) - 1);
+            std::this_thread::sleep_for(std::chrono::microseconds(20));
+        }
+    });
+    const piw::Status s = call();
+    done = true; host.join();
+    std::fflush(stdout); std::fflush(stderr);
+    for(int fd = 0; fd < 3; ++fd){ fdDup2(saved[fd], fd); fdClose(saved[fd]); }
+    return s;
+}
+static void closedTests(const fs::path& work, const std::string& program){
+    std::printf("[closed standard descriptors]\n");
+    const int NC = 2, NT = 12;
+    const uint64_t nx = 120, ny = 150, nz = 40;
+    const fs::path in = work/"closed";
+    fs::create_directories(in);
+    std::vector<std::vector<uint16_t> > data;
+    piw::ConvertOptions o;
+    o.reader = "zarr"; o.startTime = "2021-03-04 05:06:07"; o.files.resize(NC); o.channelNames = {"Cam0", "Cam1"};
+    for(int c = 0; c < NC; ++c) for(int t = 0; t < NT; ++t){
+        data.push_back(volume(c*NT + t, nx, ny, nz));
+        const fs::path p = in/("Cam" + std::to_string(c) + "_t" + std::to_string(10 + t) + ".zarr");
+        writeZarr(p, data.back(), nx, ny, nz);
+        o.files[c].push_back(p.string());
+    }
+    const fs::path ref = work/"closed_ref.ims", out = work/"closed_out.ims";
+    o.outputFile = ref.string();
+    check(piw::convert(o).ok(), "the file of a normal run");
+    o.outputFile = out.string();
+    piw::WriteOptions wo;
+    wo.outputFile = out.string(); wo.size[0] = nx; wo.size[1] = ny; wo.size[2] = nz; wo.channels = NC; wo.timepoints = NT;
+    wo.startTime = o.startTime;
+    std::vector<piw::Volume> volumes((size_t)NC*NT);
+    for(size_t i = 0; i < volumes.size(); ++i){
+        volumes[i].data = data[i].data();
+        volumes[i].stride[0] = 1; volumes[i].stride[1] = (int64_t)nx; volumes[i].stride[2] = (int64_t)(nx*ny);
+    }
+    const fs::path writeRef = work/"closed_write_ref.ims";
+    piw::WriteOptions wr = wo; wr.outputFile = writeRef.string();
+    check(piw::writeVolumes(wr, volumes).ok(), "the file of a normal write");
+    auto same = [&](const fs::path& normal, const std::string& what, bool ok, const std::string& message){
+        ImsCompareReport r, deep;
+        std::string why = ok ? "" : ": " + message;
+        if(ok && !imsCompare(normal, out, r)) why = ": " + (!r.error.empty() ? r.error : !r.differences.empty() ? r.differences[0] : "another thumbnail");
+        else if(ok && !imsDeepCheck(out, deep)) why = ": " + (deep.differences.empty() ? deep.error : deep.differences[0]);
+        check(why.empty(), what + why);
+        std::error_code ec; fs::remove(out, ec);
+    };
+#ifndef _WIN32
+    // the steps that only the command line has
+    const fs::path stepsRef = work/"closed_steps_ref.ims";
+    const std::string stepsDir = (work/"closed_steps").string();
+    auto steps = [&](const fs::path& file, const std::function<bool(const std::vector<std::string>&)>& one){
+        fs::remove_all(stepsDir);
+        piw::ClusterPlan plan;
+        bool ok = one({"setup", in.string(), "Cam0,Cam1", stepsDir, "128,128,128", "1,1,1", "--store", "packs"});
+        ok = ok && piw::clusterReadPlan(stepsDir, plan).ok();
+        for(size_t l = 0; ok && l < plan.stages.size(); ++l) ok = one({"worker", stepsDir, std::to_string(l), "0", std::to_string(plan.stages[l].tasks)});
+        return ok && one({"monitor", stepsDir, file.string()});
+    };
+    check(steps(stepsRef, [](const std::vector<std::string>& a){ return run(a) == 0; }), "the file of normal steps");
+#endif
+    const struct { int mask; const char* what; const char* shell; } ways[] = {
+        {2, "1 closed", ">&-"}, {4, "2 closed", "2>&-"}, {7, "0 to 2 closed", "<&- >&- 2>&-"}};
+    for(const auto& w : ways){
+        const std::string is = std::string(w.what) + ", ";
+        piw::Status s = withClosed(w.mask, [&]{ return piw::convert(o); });
+        same(ref, is + "convert", s.ok(), s.message);
+        s = withClosed(w.mask, [&]{ return piw::writeVolumes(wo, volumes); });
+        same(writeRef, is + "writeVolumes", s.ok(), s.message);
+#ifndef _WIN32
+        for(const char* kind : {"series", "mono", "packs"}){
+            piw::ClusterPlanOptions p;
+            const fs::path wd = work/"closed_wd";
+            fs::remove_all(wd);
+            p.workdir = wd.string(); p.convert = o;
+            if(std::string(kind) != "series"){ p.kind = "tiles"; p.store = kind; for(uint64_t& n : p.tileSize) n = 128; }
+            piw::ClusterPlan plan;
+            s = withClosed(w.mask, [&]{ return piw::clusterPlan(p, &plan); });
+            for(const piw::ClusterStage& stage : plan.stages) for(long i = 0; s.ok() && i < stage.tasks; ++i)
+                s = withClosed(w.mask, [&]{ return piw::clusterTask(p.workdir, stage.name, i); });
+            if(s.ok()) s = withClosed(w.mask, [&]{ return piw::clusterFinish(p.workdir, out.string()); });
+            same(ref, is + "the tasks and the finish of a plan, " + kind, s.ok(), s.message);
+        }
+        // the program, which prints to them itself
+        setenv("PIW_TIMING", "1", 1);
+        auto shell = [&](const std::string& args){
+            return std::system(("'" + program + "' " + args + (w.mask & 2 ? "" : " >/dev/null") + (w.mask & 4 ? "" : " 2>/dev/null") + " " + w.shell).c_str()) == 0; };
+        const std::string inputs = " -r zarr -F '" + in.string() + "' -P Cam0,Cam1 -o '" + work.string() + "' -n closed_out --start-time '" + o.startTime + "'";
+        for(int i = 0; i < 3; ++i) same(ref, is + "the program", shell(inputs), "it failed");
+        const std::string wd = "'" + (work/"closed_wd").string() + "'";
+        fs::remove_all(work/"closed_wd");
+        bool ok = shell("plan " + wd + inputs);
+        for(int i = 0; ok && i < NC*NT; ++i) ok = shell("task " + wd + " convert " + std::to_string(i));
+        same(ref, is + "the program's plan, tasks and finish", ok && shell("finish " + wd + " --verify"), "a step failed");
+        ok = steps(out, [&](const std::vector<std::string>& a){
+            std::string line;
+            for(const std::string& x : a) line += " '" + x + "'";
+            return shell(line);
+        });
+        same(stepsRef, is + "the program's setup, workers and monitor", ok, "a step failed");
+        unsetenv("PIW_TIMING");
+        ok = steps(out, [&](const std::vector<std::string>& a){
+            return withClosed(w.mask, [&]{ return run(a) == 0 ? piw::Status() : piw::Status(piw::Code::Internal, ""); }).ok(); });
+        same(stepsRef, is + "runCli's setup, workers and monitor", ok, "a step failed");
+#endif
+    }
+}
+
 int main(int argc, char** argv){
     if(argc < 2){ std::fprintf(stderr, "usage: %s <parallelimariswriter> [workdir]\n", argv[0]); return 2; }
     const fs::path work = argc > 2 ? fs::path(argv[2]) : fs::temp_directory_path()/"piw_processtest";
@@ -843,6 +979,7 @@ int main(int argc, char** argv){
     if(wanted("locale")) longPointTests(work);
 #endif
     if(wanted("voxels")) voxelSizeTests(work);
+    if(wanted("closed")) closedTests(work, argv[1]);
 #ifndef _WIN32
     if(wanted("setup")) setupThreadTests(work);
     if(wanted("forkomp")) forkOmpTests(work);

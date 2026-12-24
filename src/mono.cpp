@@ -568,6 +568,7 @@ Status readHist(const std::string& p,const MonoIdxLevel& g,std::vector<uint64_t>
 namespace piw {
 
 Status monoInit(const MonoInitOptions& o) noexcept{
+    piw::detail::takeStandardDescriptors();
     try{
 #ifdef _WIN32
         (void)o; return Status(Code::Unsupported,NOSUP);
@@ -604,6 +605,7 @@ Status monoInit(const MonoInitOptions& o) noexcept{
 }
 
 Status monoPlace(const MonoPlaceOptions& o,MonoPlaceResult* result) noexcept{
+    piw::detail::takeStandardDescriptors();
     try{
 #ifdef _WIN32
         (void)o; (void)result; return Status(Code::Unsupported,NOSUP);
@@ -761,6 +763,7 @@ Status readTileManifest(const std::string& wd,imscore::Manifest& im){
 #endif
 
 Status monoStatus(const std::string& workdir,MonoProgress& p) noexcept{
+    piw::detail::takeStandardDescriptors();
     try{
         p=MonoProgress();
 #ifdef _WIN32
@@ -1474,6 +1477,7 @@ namespace detail {
 Status verifyChunks(const FileSpec& s,MonoFinishResult& res){ return verifyFile(s,res); }
 #endif
 bool monoPartPlaced(const std::string& workdir,int t,int c) noexcept{
+    piw::detail::takeStandardDescriptors();
     try{
 #ifdef _WIN32
         (void)workdir; (void)t; (void)c; return false;
@@ -1538,6 +1542,7 @@ std::string othersPartial(const std::string& wd){
 }  // namespace detail
 
 Status monoFinish(const MonoFinishOptions& o,MonoFinishResult* result) noexcept{
+    piw::detail::takeStandardDescriptors();
     try{
 #ifdef _WIN32
         (void)o; (void)result; return Status(Code::Unsupported,NOSUP);
