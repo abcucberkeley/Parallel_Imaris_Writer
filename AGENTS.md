@@ -5,16 +5,16 @@
 > version, a build, test or release step) updates this file in the same commit, and
 > `python3 .github/scripts/check_agents_md.py` must pass. If something here is wrong, fix it; do not work around it.
 >
-> Checked against release `1.4.0`.
+> Checked against release `1.5.0`.
 
 ## What this is
 
-Converts TIFF and Zarr image stacks, and NumPy arrays, into one multi-resolution Imaris 5 (`.ims`) file, with
-OpenMP threads, on one machine or split into independent tasks for many machines.
+Converts TIFF and Zarr image stacks, and NumPy arrays, into one multi-resolution Imaris 5 (`.ims`) file, on one
+machine (OpenMP) or split into independent tasks for many.
 
 - Ships: the program `parallelimariswriter` (release folders with `libcppTiff` and `libcppZarr`); the PyPI
   package `parallel-imaris-writer` (import `parallel_imaris_writer`, the same program as its console script);
-  the C++ library `libparallelImarisWriter` (`src/parallelimariswriter.h`), built from source only.
+  the C++ library `libparallelImarisWriter`, built from source only.
 - Runs on: Linux x86-64 (glibc 2.28 or newer), macOS 13 or newer on Apple silicon, Windows 10 or newer x86-64;
   Python 3.9 to 3.15 (3.14 and 3.15 free-threaded on Linux and macOS). Needs: nothing else (Imaris only to view files).
 - Status: maintained. License: Apache-2.0; third-party: `THIRD_PARTY_NOTICES.md` and `licenses/`.
@@ -25,13 +25,13 @@ OpenMP threads, on one machine or split into independent tasks for many machines
 ### Install and check
 
 ```sh
-pip install parallel-imaris-writer  # wheels only: no compiler needed
+pip install parallel-imaris-writer  # wheels only (no compiler); needs pip 20.3.4+
 parallelimariswriter -h  # prints the options; exit status 0
 python -c "import parallel_imaris_writer as piw; print(piw.__version__)"
 ```
 
-Release folders (GitHub releases; `.tar.gz`, Windows `.zip`): unpack, run `parallelimariswriter` inside. From a
-clone: "Build" below, or wheels ("Releases"); a plain `pip install` of `python/` does not bundle the library.
+Release folders (GitHub releases): unpack, run `parallelimariswriter` inside. From a clone: "Build", then for Python
+the recipe under "Test", or wheels ("Releases"); a plain `pip install` of `python/` does not bundle the library.
 
 ### Main entry points
 
@@ -50,17 +50,17 @@ parallelimariswriter finish /path/to/workdir --verify --threads 16  # exit statu
   whose names contain it are its time points, in name order. Output: `<-o>/<-n>.ims` (default: the first input folder,
   `output`); `timepoints.txt` in the output folder is appended to on every run.
 - `plan` prints one indented line a stage (`  stage convert: 6 tasks: task <workdir> convert <0..5>`); a
-  stage's tasks may run at once, each with its share of the CPUs (`--threads`). `finish` writes `<-o>/<-n>.ims`
-  of the plan, else `<workdir>/output.ims`.
-- `-h`, `plan -h`, `verify -h`; the other steps (`status`, `setup`, `worker`, `monoplace`, ...):
+  stage's tasks may run at once, each with its share of the CPUs. An input changed after `plan` needs a new
+  workdir. `finish` writes the plan's `<-o>/<-n>.ims`, else `<workdir>/output.ims`.
+- Options: `-h`, `plan -h`, `verify -h`; other steps (`status`, `setup`, `worker`, `monoplace`, ...):
   [README, Usage](README.md#usage) and [Cluster conversion](README.md#cluster-distributed-conversion).
 
 **Axes (silent errors).** The command line, `run_cli` and the cluster steps have no axis option: they take a
-TIFF's rows, columns, pages, and a Zarr's dims 0, 1, 2 as the image's (y, x, z), whatever the Zarr's order or
-version, and `-v`, `-b`, `-C` and `-B` (`Xmin,Ymin,Zmin,Xmax,Ymax,Zmax`, 0-based, the max excluded) are along
-those dims: `-v 0.108,0.108,0.25` is (y, x, z), and Imaris X is the image's y. A Zarr of a (z, y, x) array comes
-out rotated (its x on Imaris Z). For the command line, write a NumPy (z, y, x) array as (y, x, z):
-`cppzarr.write_zarr(path, np.transpose(a, (1, 2, 0)))` (any order, Zarr v2 or v3).
+TIFF's rows, columns, pages, and any Zarr's dims 0, 1, 2 as the image's (y, x, z), and `-v`, `-b`, `-C` and `-B`
+(`Xmin,Ymin,Zmin,Xmax,Ymax,Zmax`, 0-based, the max excluded) are along those dims: `-v 0.108,0.108,0.25` is
+(y, x, z), and Imaris X is the image's y. A Zarr of a (z, y, x) array comes out rotated (its x on Imaris Z). Write
+it as (y, x, z): `cppzarr.write_zarr(path, np.transpose(a, (1, 2, 0)))`; or, for x on Imaris X, as (x, y, z):
+`np.transpose(a, (2, 1, 0))` with `-v dx,dy,dz`.
 
 #### Python
 
@@ -87,17 +87,17 @@ piw.convert_to_ims("run1.ims", folders="/path/to/data", channel_patterns=["CamA"
 
 #### C++
 
-`src/parallelimariswriter.h` (`piw::convert`, `piw::writeVolumes`, `piw::readIms`, ...), `src/parallel.h` (the
-cluster steps) and `src/mono.h`: all `noexcept`, all return a `piw::Status` but `piw::runCli`, `piw::version`,
-`piw::defaultThreads`. "Build" with `-DPIW_BUILD_PYTHON_LIB=ON` installs the library and the readers in
-`install/lib` (Windows: `install/bin`) and the headers in `install/include`. Link:
+`src/parallelimariswriter.h` (`piw::convert`, `piw::writeVolumes`, `piw::readIms`, ...) and `src/parallel.h` (the
+cluster steps; results in `src/mono.h`): every `PIW_API` function is `noexcept` and returns a `piw::Status`, but
+`piw::runCli`, `piw::version`, `piw::defaultThreads`. "Build" (below) puts the library and the readers in
+`install/lib` (Windows: `install/bin`), the headers in `install/include`. Link:
 `g++ -std=c++17 <app>.cpp -Iinstall/include -Linstall/lib -lparallelImarisWriter -Wl,-rpath,$PWD/install/lib`.
 
 ### Environment variables and settings
 
 | Name | Effect |
 |---|---|
-| `OMP_NUM_THREADS` | default thread count of every call and step (unset: every CPU it may use) |
+| `OMP_NUM_THREADS` | default threads of every call and step, and `worker`'s only setting (unset: every CPU it may use) |
 | `PIW_TIMING` | `1`: the command line's conversion and `--verify` print a timing line on stderr (not Python's) |
 | `PIW_CLAIM` | `fcntl`: cluster jobs claim with an `fcntl` lock instead of `link()` (where locks work across machines) |
 | `PIW_CHUNK_BYTES` | tile plans: output chunk size in bytes (default 1048576) |
@@ -105,43 +105,45 @@ cluster steps) and `src/mono.h`: all `noexcept`, all return a `piw::Status` but 
 | `PIW_MONITOR_TIMEOUT` | seconds until `monitor` gives up and names missing tiles (else never) |
 | `SLURM_MEM_PER_NODE`, `SLURM_MEM_PER_CPU`, `SLURM_CPUS_PER_TASK` | read by `task` to size its `/dev/shm` staging |
 | `HDF5_USE_FILE_LOCKING` | set: reads take HDF5's own locks (`FALSE`: none) |
-| `PIW_BUILD_JOBS` | jobs of `python/setup.py`'s CMake build (default: all CPUs) |
+| `PIW_BUILD_JOBS` | jobs of `python/setup.py`'s CMake build (default: the CPUs it may use) |
 
-Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`buffered`, `direct`, `einval`), `PIW_ENGINETEST_LONG`, `PIW_MEMORYTEST_LONG`, `PIW_PLACE_BATCH`, `PIW_VERIFY_READERS`, `PIW_VERIFY_QUEUE`, `PIW_VERIFY_STAGE`, `PIW_VERIFY_SEGMENT`, `PIW_VERIFY_READFAIL`, `PIW_FAILTEST_TIMEOUT`, `PIW_FAILTEST_SHIM`.
+Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`buffered`, `direct`, `einval`),
+`PIW_PLACE_BATCH`, `PIW_VERIFY_*`, `PIW_FAILTEST_*`, `PIW_ENGINETEST_LONG`, `PIW_MEMORYTEST_LONG`.
 
 ### Threads and memory
 
-- `num_threads` (Python) and `--threads N` (`task`, `finish`, `monoplace`, `monofinish`, `monitor`) set one call's
-  threads. `worker` takes `OMP_NUM_THREADS` only.
-- One conversion runs at a time in a process (other calls wait; never fork meanwhile); Python releases the GIL. For
-  several at once use processes, each with its share of the CPUs.
-- Without `-C` (`process_block_size`) a whole time point is held in memory, plus what waits to be
-  written: about 0.6 GB (Linux, macOS), else at least 2 GB. `task` stages each part in `/dev/shm`
-  when it fits in the job's memory. `--verify` reads the whole output file.
+- One call's threads: `num_threads` (Python), `--threads N` (`task`, `finish`, `monoplace`, `monofinish`, `monitor`).
+- One conversion runs at a time in a process (other calls wait; never fork meanwhile; Python releases the GIL): run
+  several in processes, each with its share of the CPUs.
+- Without `-C` (`process_block_size`) memory holds a whole time point, plus what waits to be written: 0.6 GB (Linux,
+  macOS) or 2 GB and more. `task` stages parts in `/dev/shm` if they fit the job's memory. `--verify` reads all.
 
 ### Limits and pitfalls
 
 - The command line writes `<name>.ims.partial`, then renames it; Python writes `<stem>_<8 hex>.ims` first. Do
-  not run two to one output at once: the second is refused only where file locks work, and not on Windows.
-- An input changed after `plan` needs a new workdir.
+  not run two to one output at once: only where file locks work, not on Windows, is the second refused.
 - A TIFF's Z is its pages, or an ImageJ stack's `images=` count when it is one uncompressed, untiled page, then
   its slices (through 1.3.1: only the first).
 - float32: NaN, infinities and no-data values such as -3.4e38 stay in the voxels; display limits (`HistogramMin`,
-  `HistogramMax`, `ColorRange`) are finite, with 3+ decimals. Up to 1.4.0: `nan`, `inf`, +inf hung, a
-  `ColorRange` of 0 to 0 for 0 to 1 images.
-- 1.2.0 to 1.4.0 wrote wrong voxels for TIFFs not of the first's width and height (`-B`).
-- Files up to 1.4.0 can hold a chunk stored at its raw size: h5py and Imaris misread it, not `read_ims`.
-- Convert again what 1.4.0 or earlier wrote from Linux or a Mac to a full (or over quota) SMB mount: data can be
-  missing despite exit status 0, unseen by `verify`.
-- Up to 1.4.0, on x86-64: uint32 values from 4294967168 up became 0 in the reduced levels; thin, very long images
-  crashed (SIGFPE).
-- Up to 1.4.0 `read_ims` gave zeros for chunks lost by a damaged chunk index.
+  `HistogramMax`, `ColorRange`) are finite, with 3+ decimals.
+- Files of 1.4.0 and earlier can be wrong despite exit status 0; convert again (README, "older files"):
+  - from Linux or a Mac to a full (or over quota) SMB mount: data missing, which `verify` can miss;
+  - `-B` on TIFFs not of the first's width and height (1.2.0 on), inputs changed during a run: wrong voxels;
+    Python's `files='~/...'` of a (z, y, x) Zarr (1.2.0 on): swapped axes;
+  - cluster steps: inputs changed after `plan`, two `finish` at once, a done task rerun and killed, tiled Zarrs
+    unlike the first, another command writing `output.ims`, tasks of two plans in two threads;
+  - uint32 values from 4294967168 up: 0 in the reduced levels (x86-64); chunks stored at their raw size: h5py,
+    Imaris and 1.4.0's `read_ims` misread them, 1.5.0's reads them right;
+  - wrong `ColorRange`: float32 of 0 to 1 (0 to 0), with NaN or infinities; values above 2147483647.
+- Up to 1.4.0 some float32 and uint32 images hung (+inf, masks of 1.0), thin, long ones crashed (SIGFPE, x86-64),
+  and `read_ims` gave zeros for chunks lost by a damaged chunk index.
 - 3-D only; `uint8`, `uint16`, `uint32`, `float32`; no RGB TIFFs; `-C` splits a TIFF along Z only. The
   single-file cluster steps need a shared POSIX file system and are not on Windows, where paths are written with `/`.
 - Exit status: 0 done; 1 any error (one `ERROR:` line on stderr); 2 a subcommand's usage error (`usage:`,
   no `ERROR:`); 3 from `status`, `finish`, `monostatus`, `monofinish` while tasks are missing.
-- Python raises `TypeError` and `ValueError` (arguments, inputs), `FileNotFoundError`, `RuntimeError` (a failed
-  read or write, no memory, a file changed meanwhile: not on Windows), `OSError` (the final rename) and `KeyboardInterrupt` (Ctrl-C).
+- Python raises `TypeError` and `ValueError` (arguments, inputs), `FileNotFoundError`, `RuntimeError` (a failed read
+  or write, a `files=` input that is missing, no memory, a file changed meanwhile: not on Windows), `OSError` (the
+  final rename) and `KeyboardInterrupt` (Ctrl-C).
 
 ## Work on it
 
@@ -156,16 +158,16 @@ third_party/imariswriter/  changed ImarisWriter files (see its README)
 licenses/                  third-party license files (copies in python/)
 ```
 
-The first configure downloads dependencies into `build/_deps/`; the build makes `build/Parallel_Imaris_Writer/`.
+The first configure downloads into `build/_deps/`; the build makes `build/Parallel_Imaris_Writer/`.
 
 ### Build
 
-GCC on Linux; Homebrew's `gcc@13` on macOS (`CC` and `CXX` set to it; Apple Clang has no OpenMP); MSYS2
-UCRT64's gcc, libgomp, cmake and ninja on Windows. CMake 3.26+.
+GCC on Linux; Homebrew's `gcc@13` on macOS (set `CC`, `CXX`; Apple Clang has no OpenMP); MSYS2 UCRT64's
+gcc, libgomp, cmake and ninja on Windows. CMake 3.26+.
 
 ```sh
-cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DPIW_BUILD_TESTS=ON -DPIW_BUILD_PYTHON_LIB=ON -DCMAKE_INSTALL_LIBDIR=lib  # 1 to 1.5 min: downloads
-cmake --build build --parallel 4  # about 2.5 min (Linux); 1.5 GB with the suite run
+cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DPIW_BUILD_TESTS=ON -DPIW_BUILD_PYTHON_LIB=ON -DCMAKE_INSTALL_LIBDIR=lib  # 0.5 to 1.5 min
+cmake --build build --parallel 4  # about 2.5 min (Linux); 2 GB with the suite run
 cmake --build build --target release
 cmake --install build --prefix install --component python
 ```
@@ -178,7 +180,7 @@ libuuid step calls make). Without the two `PIW_` options it builds only the prog
 ```sh
 ctest --test-dir build -N  # lists the tests; -R <name> runs one
 ctest --test-dir build -R roundtrip --output-on-failure  # seconds
-ctest --test-dir build --output-on-failure  # the suite: 6 to 7 min on 8 cores
+ctest --test-dir build --output-on-failure  # the suite: 6 to 8 min on 8 cores (17 on network storage)
 ctest --test-dir build -R runtimeIsolation -V --no-tests=error  # what each binary binds to the readers
 ```
 
@@ -198,7 +200,7 @@ PYTHONPATH=python python python/tests/test_python.py
 
 | Tests | Need | Run, after changes to |
 |---|---|---|
-| the engine's long matrix | 1 to 3 min | `PIW_ENGINETEST_LONG=1` and `ctest -R engine`: `src/engine.cpp` |
+| the long matrices | 3 to 4 min each | `PIW_ENGINETEST_LONG=1`, `ctest -R engine`: `src/engine.cpp`; `PIW_MEMORYTEST_LONG=1`, `ctest -R memory`: error paths |
 | sanitizers | a fresh build folder, `-DPIW_SANITIZE=address` or `thread`, `-DCMAKE_BUILD_TYPE=RelWithDebInfo` | the suite: threads, buffers or error paths |
 | the finisher at scale | disk for a sparse file of the raw size | `monoScaleTest` with a size (`tests/monoscaletest.cpp`): `src/mono.cpp` |
 | many machines | a shared POSIX file system, a job system | the README's cluster examples: claims, staging or the finish |
@@ -206,43 +208,43 @@ PYTHONPATH=python python python/tests/test_python.py
 
 ### CI
 
-- `.github/workflows/tests.yml`: every push, pull requests, by hand. License copies match and this file's
-  check (ubuntu-24.04); build, ctest, symbol report and Python tests on ubuntu-24.04, macos-15 and windows-2025
-  (MSYS2, Ninja); a Windows build with MinGW Makefiles. About 10 minutes. No check is required.
-- `.github/workflows/wheels.yml`: tags `v*`, by hand. cibuildwheel, CPython 3.9 to 3.15: Linux x86-64
-  (manylinux_2_28), macOS arm64 (macos-15 runner: macosx_15_0), Windows AMD64; 3.14t and 3.15t on Linux and
-  macOS. Tests and checks each wheel (`python/tools/check_wheel.py`), then tests it next to `cpp-tiff` and
-  `cpp-zarr` from PyPI (Python 3.12, 3.14, 3.15). Keeps the wheels as artifacts, uploads none. About 15 minutes.
+- `.github/workflows/tests.yml`: every push, pull requests, by hand. License copies, this file's check
+  (ubuntu-24.04); build, ctest, symbol report, Python tests on ubuntu-24.04, macos-15, windows-2025 (MSYS2,
+  Ninja); a Windows build with MinGW Makefiles. About 25 minutes.
+- `.github/workflows/wheels.yml`: tags `v*`, by hand. cibuildwheel for every supported Python: Linux
+  (manylinux_2_28), macOS (macos-15 runner: macosx_15_0), Windows. Tests and checks each wheel
+  (`python/tools/check_wheel.py`), some also next to `cpp-tiff` and `cpp-zarr` from PyPI. Keeps the wheels as
+  artifacts, uploads none. About 20 minutes.
 
 ### Conventions
 
-- With the same inputs and options the program, library, Python and cluster steps write the same file, but
-  for the chunks' places, and so do `src/engine.cpp` and ImarisWriter (uint32, float32: but for the
-  reduced levels' histograms; compare with `build/imscompare`); a file named `<name>.ims` is always complete.
+- With the same inputs and options the program, library, Python and cluster steps write the same file, but for
+  the chunks' places; so do `src/engine.cpp` and ImarisWriter (uint32, float32: but for the reduced
+  levels' histograms; compare with `build/imscompare --all`); a file named `<name>.ims` is always complete.
 - `LICENSE`, `THIRD_PARTY_NOTICES.md` and `licenses/` have copies in `python/` that must match (CI checks it):
   never change one side only.
 - A dependency bump (`GIT_TAG` or URL in `CMakeLists.txt`) also changes both notices and both `licenses/`
-  folders; a cpp-tiff or cpp-zarr bump also the floors in `wheels.yml`. The manylinux image in
-  `python/pyproject.toml` is the one cpp-tiff's and cpp-zarr's wheels use, and changes with theirs.
-- `README.md` is also the PyPI page (`python/setup.py` reads it): its links stay absolute URLs. Examples use
-  placeholder paths (`/path/to/data`). A commit message is one past-tense sentence: what changed, and why.
+  folders; of cpp-tiff or cpp-zarr also the floors in `wheels.yml`. The manylinux image in
+  `python/pyproject.toml` is that of cpp-tiff's and cpp-zarr's wheels.
+- `README.md` is also the PyPI page (`python/setup.py` reads it): its links stay absolute URLs, its
+  paths placeholders (`/path/to/data`). A commit message is one past-tense sentence: what changed, and why.
 
 ### Releases
 
 - The version is `project(... VERSION x.y.z)` in `CMakeLists.txt` alone: the program, `piw::version()`, the
   files' ImarisDataSet Version attribute and the Python package follow it, and the tests compare with it.
 - A release: a tag `vX.Y.Z`; a GitHub release with the three systems' release folders, from the maintainers'
-  release builds; wheels on PyPI: Linux and Windows from a `wheels.yml` run of the release commit, which a
-  maintainer uploads, and macOS from the maintainers' release builds, built for macOS 13 or newer.
-- Wheels from a clone: `cibuildwheel python --output-dir wheelhouse` (Linux: Docker or Podman; about 10 min for
-  all Pythons on 4 cores; `CIBW_BUILD=cp312-*` for one).
+  builds; wheels on PyPI, which a maintainer uploads: Linux and Windows from a `wheels.yml` run of the release
+  commit, macOS from the maintainers' builds (macOS 13 or newer).
+- Wheels from a clone: `cibuildwheel python --output-dir wheelhouse` (Linux: Docker or Podman; about 10 min on 4
+  cores; `CIBW_BUILD=cp312-*` for one Python).
 
 ## Never
 
-- Never commit data files, credentials, or a site's host names, paths, user names or dataset names.
-- Never loosen a test, comparison or timeout to make it pass: find the cause.
+- Never commit data files, credentials or a site's host, path, user or dataset names.
+- Never loosen a test or timeout to make it pass: find the cause.
 - Agents only prepare a release: never tag, publish or upload without a maintainer's go for it. Never force-push.
-- Never add a `.claude/CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.override.md`, or a `CLAUDE.md` other than a root
-  one whose first line is `@AGENTS.md`: tools would read it in place of this file.
+- Never add a `.claude/CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.override.md`, or a `CLAUDE.md` but a root one whose
+  first line is `@AGENTS.md`: they would hide this file.
 
 <!-- agents-md: template 1; modules: compute -->

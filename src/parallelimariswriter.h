@@ -156,7 +156,9 @@ PIW_API Status findInputFiles(const std::vector<std::string>& folders, const std
 // one output at once: a call whose .partial file another one is writing fails (WriteFailed) on
 // Linux and macOS where file locks work, but not otherwise. A folder
 // named outputFile is refused (WriteFailed) before anything is read. One conversion runs at a time
-// in a process (calls from other threads wait).
+// in a process (calls from other threads wait). Every call that writes a file (this one, writeVolumes, runCli, the
+// cluster steps) first opens the null device under those of the descriptors 0, 1 and 2 that are closed, so that
+// nothing printed meanwhile goes into the file, and leaves it open there.
 PIW_API Status convert(const ConvertOptions& options, const Callbacks& callbacks = Callbacks()) noexcept;
 
 // Writes options.outputFile from volumes in memory: volumes[channel*timepoints + timepoint] (the
