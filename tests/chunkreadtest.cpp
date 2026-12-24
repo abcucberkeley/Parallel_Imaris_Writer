@@ -4,6 +4,12 @@
 //   filters : chunks that left out the shuffle, LZ4 or both, read among all chunks and alone;
 //   foreign : big-endian samples and fill values other than 0, as other programs may write them, read whole and in part;
 //   layouts : every sample type into outputs of every axis order, with gaps, which must stay as they were;
+//   pages   : outputs above 16 MiB, whose blocks of 2 MiB one thread touches before the others may write there
+//             (Linux): every sample type and axis order, whole and in part, without gaps in memory that nobody has touched
+//             yet and with gaps, chunks not stored, 1, 3 and 8 threads, 20 times where blocks are touched: every voxel
+//             right, the gaps and the bytes round the output as they were; which blocks are touched, and that none is
+//             touched in another output; chunks looked up one by one and then once more; a call that runs again; a chunk
+//             that does not decode; and teams that get fewer threads than they asked for;
 //   grown   : a dataset that can grow along z, y or x (libver='latest': an extensible array, which HDF5's walk through the
 //             index gives wrong offsets for when it is y or x), with and without gaps, whole and in part;
 //   user    : a file with a block of 512 bytes of its own in front of the HDF5 file;
@@ -50,19 +56,24 @@
 #include "parallelimariswriter.h"
 #if defined(__linux__)
 #include <cstdarg>
+#include <dlfcn.h>
+#include <pthread.h>
 #endif
 #ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
 #endif
 #if defined(__linux__)
+#include <malloc.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #include <time.h>
 #endif
+#include "chunkread.h"
 #include "readwatch.h"
 
 namespace fs = std::filesystem;
@@ -86,10 +97,11 @@ struct Image {
     bool big = false;     // big-endian samples
     int grows = -1;       // the dimension (0: z, 1: y, 2: x) without a largest size
     unsigned user = 0;    // the bytes of a user block, in front of the HDF5 file
+    uint64_t layers = 0;  // the layers of chunks (along z) that are stored; 0: all
     size_t bytes() const { return type == piw::DataType::UInt8 ? 1 : type == piw::DataType::UInt16 ? 2 : 4; }
     bool stored(uint64_t cx, uint64_t cy, uint64_t cz) const {
         const uint64_t nx = (size[0] + chunk[0] - 1)/chunk[0], ny = (size[1] + chunk[1] - 1)/chunk[1];
-        return !gap || ((cz*ny + cy)*nx + cx)%gap != gap/2;
+        return (!layers || cz < layers) && (!gap || ((cz*ny + cy)*nx + cx)%gap != gap/2);
     }
     uint32_t written(uint64_t x, uint64_t y, uint64_t z) const {   // a different value for the neighbours along every axis
         const uint64_t v = 1 + x*3 + y*7 + z*13 + x/8*31 + y/8*57 + z/8*101;
@@ -324,6 +336,251 @@ static void layouts(const fs::path& work){
         }
         check(ok, "layouts: 90 regions in every axis order, with and without gaps, sample type " + std::to_string((int)type));
     }
+}
+
+#if defined(__linux__)
+// The threads that may still start, while gFewer is set: the others fail as where the system has no more.
+static std::atomic<bool> gFewer(false);
+static std::atomic<int> gMayStart(0), gRefused(0);
+extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attributes, void* (*start)(void*), void* argument) noexcept {
+    typedef int (*Create)(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
+    static const Create real = (Create)dlsym(RTLD_NEXT, "pthread_create");
+    if(gFewer && gMayStart.fetch_sub(1) <= 0){ ++gRefused; return EAGAIN; }
+    return real(thread, attributes, start, argument);
+}
+#endif
+
+// part(from, to) for the parts of 0 to n, each on a thread of its own.
+static void inParts(size_t n, const std::function<void(size_t, size_t)>& part){
+    std::vector<std::thread> team;
+    for(size_t i = 0; i < 8; ++i) team.push_back(std::thread(part, n*i/8, n*(i + 1)/8));
+    for(std::thread& t : team) t.join();
+}
+// An output of a region with its axes in this order (order[0] runs fastest) and a gap as long as each sample, row or plane
+// behind it (gap: 0, 1, 2; -1: none), at `at` bytes behind a multiple of 2 MiB.
+// fresh: memory that nobody has touched yet (but for its first and last page).
+struct Large {
+    static const size_t kBlock = (size_t)2 << 20, kGuard = 4096;
+    size_t bytes, size, at;
+    int64_t stride[3];
+    void* memory;
+    uint8_t* out;
+    Large(const Region& r, size_t sample, const int order[3], int gap, size_t offset, bool fresh) : bytes(sample), at(offset) {
+        uint64_t all = 1;
+        for(int k = 0; k < 3; ++k){
+            if(gap == k) all *= 2;
+            stride[order[k]] = (int64_t)all;
+            all *= r.end[order[k]] - r.start[order[k]];
+        }
+        size = (size_t)all*bytes;
+        const size_t room = size + 2*kGuard + 2*kBlock;
+        memory = std::calloc(room, 1);                       // (this large: from the system, without a page)
+        if(!memory) throw std::bad_alloc();
+        const uintptr_t first = ((uintptr_t)memory + kGuard + kBlock - 1)/kBlock*kBlock;
+        out = (uint8_t*)first + at;
+        if(!fresh) std::memset(out, 0xee, size);
+        std::memset(out - kGuard, 0xee, kGuard);
+        std::memset(out + size, 0xee, kGuard);
+    }
+    Large(const Large&) = delete;
+    ~Large(){ std::free(memory); }
+    bool guards() const {
+        for(size_t i = 0; i < kGuard; ++i) if(out[size + i] != 0xee || *(out - 1 - i) != 0xee) return false;
+        return true;
+    }
+    bool holds(const std::vector<uint8_t>& want) const {     // and the bytes round it are as they were
+        std::atomic<bool> same(want.size() == size && guards());
+        if(same) inParts(size, [&](size_t from, size_t to){ if(std::memcmp(out + from, want.data() + from, to - from)) same = false; });
+        return same;
+    }
+    piw::Status read(const std::string& file, const Image& m, const Region& r, int threads){
+        return piw::readIms(file, 0, 0, 0, r.start, r.end, m.type, out, stride, threads);
+    }
+};
+// The region's voxels in such an output, the gaps as they are before a read.
+static std::vector<uint8_t> expected(const Image& m, const Region& r, const Large& l){
+    std::vector<uint8_t> v(l.size, 0xee);
+    inParts((size_t)(r.end[2] - r.start[2]), [&](size_t from, size_t to){
+        for(uint64_t z = r.start[2] + from; z < r.start[2] + to; ++z) for(uint64_t y = r.start[1]; y < r.end[1]; ++y) for(uint64_t x = r.start[0]; x < r.end[0]; ++x)
+            put(v.data() + (size_t)((int64_t)(x - r.start[0])*l.stride[0] + (int64_t)(y - r.start[1])*l.stride[1] + (int64_t)(z - r.start[2])*l.stride[2])*l.bytes, m.voxel(x, y, z), l.bytes);
+    });
+    return v;
+}
+
+#if defined(__linux__)
+// Which of n pages are the process's own. (One that was only read is not: it is the system's page of zeros. mincore counts it.)
+static std::vector<char> ownPages(const uint8_t* first, size_t n, size_t page){
+    std::vector<uint64_t> entries(n);
+    const ssize_t size = (ssize_t)(n*sizeof(uint64_t));
+    const int fd = open("/proc/self/pagemap", O_RDONLY);
+    const bool read = fd >= 0 && pread(fd, entries.data(), (size_t)size, (off_t)((uintptr_t)first/page*sizeof(uint64_t))) == size;
+    if(fd >= 0) close(fd);
+    std::vector<char> own(read ? n : 0);
+    for(size_t i = 0; i < own.size(); ++i) own[i] = ((entries[i] >> 63) && (entries[i] >> 56 & 1)) || (entries[i] >> 62 & 1);   // there and mapped here alone, or swapped out
+    return own;
+}
+#endif
+
+// Which blocks of 2 MiB one chunk's touch gets a page for: each block that a byte of its part of the region lies in, and no
+// other page; and that it changes no byte of an output that holds something.
+static void touched(const char* what, const Image& m, const Region& r, const int order[3], int gap, int threads, bool some){
+    Large l(r, m.bytes(), order, gap, 3*4096 + 4, false);
+    const uint64_t origin[3] = {m.chunk[0], m.chunk[1], 0};
+    piw::detail::OutputPages pages(l.out, r.start, r.end, l.stride, l.bytes, threads);
+    pages.touch(threads - 1, m.chunk, origin);
+    pages.touch(0, m.chunk, origin);
+    bool ok = l.guards() && std::count(l.out, l.out + l.size, 0xee) == (std::ptrdiff_t)l.size;
+    #if defined(__linux__)
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE), room = l.size + 2*Large::kBlock;
+    void* const memory = mmap(NULL, room, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);   // without a page
+    ok = ok && memory != MAP_FAILED;
+    if(!ok){ check(false, std::string("pages: ") + what); return; }
+    madvise(memory, room, MADV_NOHUGEPAGE);
+    uint8_t* const first = (uint8_t*)(((uintptr_t)memory + Large::kBlock - 1)/Large::kBlock*Large::kBlock);   // the output begins l.at bytes behind it
+    piw::detail::OutputPages fresh(first + l.at, r.start, r.end, l.stride, l.bytes, threads);
+    fresh.touch(threads - 1, m.chunk, origin);
+    std::vector<char> want((l.at + l.size + page - 1)/page, 0);
+    if(some) for(uint64_t z = r.start[2]; z < m.chunk[2]; ++z) for(uint64_t y = m.chunk[1]; y < 2*m.chunk[1]; ++y) for(uint64_t x = m.chunk[0]; x < 2*m.chunk[0]; ++x){
+        const size_t byte = (size_t)((int64_t)(x - r.start[0])*l.stride[0] + (int64_t)(y - r.start[1])*l.stride[1] + (int64_t)(z - r.start[2])*l.stride[2])*l.bytes;
+        for(size_t b : {byte, byte + l.bytes - 1}){
+            const size_t block = (l.at + b)/Large::kBlock*Large::kBlock;
+            want[std::max(block, l.at)/page] = 1;
+        }
+    }
+    ok = ownPages(first, want.size(), page) == want;
+    munmap(memory, room);
+    #else
+    (void)some;
+    #endif
+    check(ok, std::string("pages: ") + what);
+}
+
+#ifndef _WIN32
+// Gives the file new times when it was read, so that the call runs again, as long as gRuns is above 0.
+static std::string gRunsFile;
+static int gRuns = 0, gOpened = 0;
+static void runAgain(piw::detail::ReadStep s){
+    gOpened += s == piw::detail::ReadStep::Opened;
+    if(s != piw::detail::ReadStep::Compared || gRuns-- <= 0) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));   // (the clock of a file's times advances in steps)
+    fs::last_write_time(gRunsFile, fs::file_time_type::clock::now());
+}
+#endif
+
+static void pages(const fs::path& work){
+    static const int orders[6][3] = {{0, 1, 2}, {1, 0, 2}, {0, 2, 1}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
+    static const piw::DataType types[4] = {piw::DataType::UInt8, piw::DataType::UInt16, piw::DataType::UInt32, piw::DataType::Float32};
+    static const uint32_t fills[4] = {7, 777, 70001, 0x3fc00001};
+    const std::string file = (work/"pages.ims").string();
+    const auto start = std::chrono::steady_clock::now();
+    #if defined(__linux__)
+    mallopt(M_MMAP_THRESHOLD, 1 << 20);                      // else malloc keeps this memory, with its pages, for the next output
+    #endif
+    std::mt19937 random(11);
+    for(int t = 0; t < 4; ++t){
+        const uint64_t z = t == 0 ? 216 : t == 1 ? 108 : 54;
+        const Image m = {{330, 270, z}, {64, 64, 16}, types[t], 11, t ? 3u : 0u, fills[t]};      // 18.4 MiB
+        const Region part = {{5, 3, 1}, {322, 269, z}};                                           // 17.0 MiB and more
+        bool ok = writeFile(file, m);
+        int reads = 0;
+        std::string what;
+        for(const Region& r : {whole(m), part}) for(int o = 0; o < 6; ++o) for(int gap = -1; gap < 3; ++gap){
+            const bool touches = o < 2 && gap < 0;
+            if(o >= 2 && gap > 0) continue;
+            std::vector<uint8_t> want;
+            for(int i = 0; i < (touches ? 21 : gap < 0 ? 2 : 1); ++i){
+                const int threads = touches ? (i == 20 ? 1 : i%2 ? 3 : 8) : i ? 3 : 8;
+                // with a gap behind each sample a block begins in one; else anywhere
+                Large l(r, m.bytes(), orders[o], gap, gap == 0 ? m.bytes() : random()%Large::kBlock/4*4, touches);
+                if(want.empty()) want = expected(m, r, l);
+                const piw::Status s = l.read(file, m, r, threads);
+                ++reads;
+                if(s.ok() && l.holds(want)) continue;
+                ok = false;
+                what = ": region from " + std::to_string(r.start[0]) + ", order " + std::to_string(o) + ", gap " + std::to_string(gap) + ", " + std::to_string(threads) +
+                       " threads: " + (s.ok() ? "wrong bytes" : s.message);
+            }
+        }
+        check(ok, "pages: " + std::to_string(reads) + " outputs above 16 MiB, sample type " + std::to_string(t) + what);
+    }
+
+    const Image m = {{330, 270, 120}, {64, 64, 16}, piw::DataType::UInt16, 0, 0};
+    const Region all = whole(m), part = {{5, 3, 1}, {322, 269, 120}}, small = {{0, 0, 0}, {330, 270, 90}};   // the last: 15.3 MiB
+    touched("the blocks of a chunk, x fastest", m, all, orders[0], -1, 8, true);
+    touched("the blocks of a chunk, y fastest", m, all, orders[1], -1, 8, true);
+    touched("the blocks of a chunk, a part of the image", m, part, orders[1], -1, 3, true);
+    const Image wide = {{1500, 1100, 12}, {600, 512, 8}, piw::DataType::UInt16, 0, 0};       // planes of 3.1 MiB: each has blocks of its own
+    touched("the blocks of a chunk, large planes, x fastest", wide, whole(wide), orders[0], -1, 8, true);
+    touched("the blocks of a chunk, large planes, y fastest", wide, whole(wide), orders[1], -1, 3, true);
+    touched("none for one thread", m, all, orders[0], -1, 1, false);
+    touched("none in an output below 16 MiB", m, small, orders[0], -1, 8, false);
+    touched("none with a gap behind each sample", m, all, orders[0], 0, 8, false);
+    touched("none with a gap behind each row", m, all, orders[0], 1, 8, false);
+    touched("none with a gap behind each plane", m, all, orders[0], 2, 8, false);
+    touched("none where z is not the slowest axis", m, all, orders[2], -1, 8, false);
+
+    const std::string copy = (work/"pages_bad.ims").string();
+    std::string good;
+    const bool written = writeFile(file, m) && readBytes(file, good);
+    const std::vector<Entry> chunks = entries(good);
+    check(written && chunks.size() == 6*5*8, "pages: a file of " + std::to_string(chunks.size()) + " chunks");
+    if(chunks.size() != 6*5*8) return;
+    int errors = 0;
+    for(int i = 0; i < 24; ++i){                             // the stored block's size is wrong: the chunk does not decode
+        std::string b = good;
+        b[(size_t)chunks[(size_t)i*10].address + 12] ^= 0x40;
+        Large l(all, 2, orders[i%2], -1, 0, true);
+        errors += writeBytes(copy, b) && !l.read(copy, m, all, i%3 ? 8 : 3).ok() && l.guards();
+    }
+    check(errors == 24, "pages: a chunk that does not decode: " + std::to_string(errors) + " of 24 reads ended with an error");
+    std::vector<uint8_t> want[2];
+    for(int o = 0; o < 2; ++o) want[o] = expected(m, all, Large(all, 2, orders[o], -1, 0, true));
+    #ifndef _WIN32
+    int again = 0;
+    piw::detail::gReadWatchTest.step = runAgain;
+    piw::detail::gReadWatchTest.otherNetwork = true;
+    gRunsFile = file;
+    for(int i = 0; i < 12; ++i){                             // all voxels are there when the second and the third try begin
+        Large l(all, 2, orders[i%2], -1, 0, true);
+        gRuns = 1 + i%3/2; gOpened = 0;
+        const int tries = gRuns + 1;
+        const piw::Status s = l.read(file, m, all, i%3 ? 8 : 3);
+        again += s.ok() && gOpened == tries && l.holds(want[i%2]);
+    }
+    piw::detail::gReadWatchTest.step = NULL;
+    piw::detail::gReadWatchTest.otherNetwork = false;
+    check(again == 12, "pages: a call that runs again: " + std::to_string(again) + " of 12 reads right");
+    #endif
+    #if defined(__linux__)
+    int right = 0;
+    bool refused = true;
+    for(int i = 0; i < 24; ++i){                             // 0 to 3 threads besides the caller's, 7 wanted
+        Large l(all, 2, orders[i%2], -1, 0, true);
+        gMayStart = i%4; gRefused = 0; gFewer = true;
+        const piw::Status s = l.read(file, m, all, 8);
+        gFewer = false;
+        refused = refused && gRefused > 0;
+        right += s.ok() && l.holds(want[i%2]);
+    }
+    check(right == 24 && refused, "pages: fewer threads than asked for: " + std::to_string(right) + " of 24 reads right");
+    #endif
+
+    // A region of less than 1 in 200 of the dataset's chunks is looked up chunk by chunk, up to 4096 at a time. Here one behind
+    // those is not stored: all of the region is then read once more into the output that has voxels already.
+    Image deep = {{256, 256, 4004*16}, {16, 16, 16}, piw::DataType::UInt8, 9000, 0, 7};   // 1,025,024 chunks, the first 5120 stored but for number 4500
+    deep.layers = 20;
+    const Region top = {{0, 0, 0}, {256, 256, 320}};         // 20 MiB
+    bool twice = writeFile(file, deep);
+    for(int i = 0; i < 8; ++i){
+        Large l(top, 1, orders[i%2], -1, i < 4 ? 0 : random()%Large::kBlock, true);
+        if(i < 2) want[i] = expected(deep, top, l);
+        twice = l.read(file, deep, top, i%3 ? 8 : 3).ok() && l.holds(want[i%2]) && twice;
+    }
+    check(twice, "pages: chunks looked up one by one, and once more");
+    std::error_code ec;
+    fs::remove(copy, ec);
+    fs::remove(file, ec);
+    std::printf("  pages: %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 }
 
 static void grown(const fs::path& work){
@@ -1072,6 +1329,7 @@ int main(int argc, char** argv){
     filters(work);
     foreign(work);
     layouts(work);
+    pages(work);
     grown(work);
     user(work);
     damaged(work);

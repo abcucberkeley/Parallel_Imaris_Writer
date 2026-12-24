@@ -111,6 +111,86 @@ void runTeam(size_t n, int threads, const Work& work, ReadFailure& failure){
     if(thrown) std::rethrow_exception(thrown);
 }
 
+// ---------------- the pages of the output ----------------
+// The output is often memory that nobody has touched yet: the system gives it a page at the first write to it, and Linux
+// fills a page of 2 MiB (transparent huge pages) with zeros before it sees that another thread was given the same one
+// meanwhile. Threads that decode neighbouring chunks write to the same planes, so most of that work was done several
+// times. Here one thread touches each 2 MiB of the output first, just before a chunk needs it, and the others wait for it.
+// A touch leaves every byte as it is: the output may hold an image already, which a read that fails, or one of the same
+// image by another process into shared memory, must not change. Other systems have no such pages: nothing is done there.
+#ifdef __linux__
+class OutputPages {
+public:
+    static const uint64_t kBlock = (uint64_t)2 << 20;
+    // Of the output of the region [start, end) with these strides (positive, in samples of bytes bytes). Only one of some
+    // size, without gaps, since the memory in them is the caller's and may have no page yet, and with its Z planes one after
+    // the other (else a chunk's runs are as long as the output, and looking through them for every chunk takes long); else
+    // nothing is touched.
+    OutputPages(void* out, const uint64_t start[3], const uint64_t end[3], const int64_t stride[3], size_t bytes, int threads)
+        : mOut((uint8_t*)out), mFirst(0), mBlocks(0), mBytes(bytes), mThreads((size_t)std::max(threads, 1)) {
+        uint64_t voxels = 1;
+        bool dense = true;
+        const int fast = stride[0] < stride[1] ? 0 : 1;
+        for(int a : {fast, 1 - fast, 2}){
+            mStart[a] = start[a];
+            mEnd[a] = end[a];
+            mStride[a] = (uint64_t)stride[a]*bytes;
+            const uint64_t n = end[a] - start[a];
+            dense = dense && (n == 1 || (uint64_t)stride[a] == voxels);
+            voxels *= n;
+        }
+        if(threads < 2 || !dense || voxels*bytes < 8*kBlock) return;
+        mFirst = (uint64_t)(uintptr_t)mOut/kBlock;
+        const size_t blocks = (size_t)(((uint64_t)(uintptr_t)mOut + voxels*bytes - 1)/kBlock - mFirst + 1);
+        mState.reset(new std::atomic<uint8_t>[blocks]);
+        for(size_t i = 0; i < blocks; ++i) mState[i].store(0, std::memory_order_relaxed);
+        mBlocks = blocks;
+    }
+    // Touches what the part of a chunk (dims chunk, at origin) inside the region lies in: a run of the output in each Z
+    // plane. Each thread begins with another plane, so that those of neighbouring chunks take different blocks.
+    void touch(int thread, const uint64_t chunk[3], const uint64_t origin[3]){
+        if(!mBlocks) return;
+        uint64_t n[3], at = (uint64_t)(uintptr_t)mOut, length = mBytes;
+        for(int a = 0; a < 3; ++a){
+            const uint64_t lo = std::max(origin[a], mStart[a]), hi = std::min(origin[a] + chunk[a], mEnd[a]);
+            if(lo >= hi) return;
+            n[a] = hi - lo;
+            at += (lo - mStart[a])*mStride[a];
+            if(a < 2) length += (n[a] - 1)*mStride[a];
+        }
+        const uint64_t begin = (uint64_t)thread*n[2]/mThreads;
+        for(int round = 0; round < 2; ++round) for(uint64_t z = 0; z < n[2]; ++z){   // first what nobody has taken, then wait for the rest
+            const uint64_t from = at + (z + begin)%n[2]*mStride[2];
+            for(uint64_t b = from/kBlock; b <= (from + length - 1)/kBlock; ++b){
+                std::atomic<uint8_t>& state = mState[(size_t)(b - mFirst)];
+                if(state.load(std::memory_order_acquire) == 2) continue;
+                uint8_t none = 0;
+                if(state.compare_exchange_strong(none, 1)){
+                    // A 0 for a 0, else nothing: for the system a write, which gives the page. (Not a read first, nor an
+                    // addition of 0, which a compiler may turn into a read: a page of a read is not yet the output's own.)
+                    uint8_t zero = 0;
+                    __atomic_compare_exchange_n(std::max(mOut, (uint8_t*)(uintptr_t)(b*kBlock)), &zero, (uint8_t)0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+                    state.store(2, std::memory_order_release);
+                }
+                else if(round) while(state.load(std::memory_order_acquire) != 2) std::this_thread::yield();
+            }
+        }
+    }
+private:
+    uint8_t* mOut;
+    uint64_t mFirst;                                  // the first block's number: its address over kBlock
+    size_t mBlocks, mBytes, mThreads;
+    uint64_t mStart[3], mEnd[3], mStride[3];          // the strides in bytes
+    std::unique_ptr<std::atomic<uint8_t>[]> mState;   // 0: not touched, 1: a thread is at it, 2: done
+};
+#else
+class OutputPages {
+public:
+    OutputPages(void*, const uint64_t[3], const uint64_t[3], const int64_t[3], size_t, int) {}
+    void touch(int, const uint64_t[3], const uint64_t[3]) {}
+};
+#endif
+
 #ifndef _WIN32
 const size_t kMostRead = (size_t)1 << 30;   // bytes of one pread: macOS refuses more than INT_MAX, Linux reads less than asked
 

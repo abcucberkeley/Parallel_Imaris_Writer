@@ -1961,8 +1961,12 @@ Status readLocked(const std::string& aFile, unsigned aLevel, unsigned aTimepoint
         auto sizeOf = [&](size_t i){ return (uint64_t)vChunks[i].size; };
         const int vUse = std::min<int>(vThreads, (int)std::min<size_t>(vChunks.size(), INT_MAX));
         #ifndef _WIN32
+        detail::OutputPages vPages(aOut, aStart, aEnd, aStride, vBytes, vFd >= 0 ? vUse : 1);
         if(vFd >= 0) detail::readChunks(vFd, vChunks.size(), vLimit, vUse, [&](size_t i){ return vChunks[i].address; }, sizeOf,
                                         [&](int aThread, size_t i, const uint8_t* aBytes, std::string& aText){
+            uint64_t vOrigin[3];
+            vRegion.origin(vChunks[i].number, vOrigin);
+            vPages.touch(aThread, vChunk, vOrigin);
             place(aThread, vChunks[i].number, aBytes, vChunks[i].size, vChunks[i].mask, aText);
         }, vFailure);
         #endif
