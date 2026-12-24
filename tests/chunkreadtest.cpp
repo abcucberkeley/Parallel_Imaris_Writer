@@ -997,6 +997,10 @@ static bool writeUnseen(const std::string& path, uint64_t at, const std::string&
     return utimensat(AT_FDCWD, path.c_str(), t, 0) == 0;
 }
 
+// The settled time (see readwatch.h) for a file that was changed just now and counts as left alone, in place of waiting. Not 0:
+// a file's times may be a tick ahead of time(), and so in the next second already (Linux 6.13 and later).
+static const long kNow = -1;
+
 // The mount options that let a lock be asked for, as systems show them, and the ones that do not.
 static void mounts(){
     const std::string plain = "rw,vers=3,rsize=1048576,wsize=1048576,namlen=255,hard,proto=tcp,timeo=600,retrans=2,sec=sys,mountaddr=192.0.2.1,"
@@ -1044,7 +1048,7 @@ static void firstReads(const fs::path& work, const std::string& good, const Imag
     const auto changed = [&](const std::string& what, const std::function<void()>& how){
         nextTick();
         how();
-        t.settled = 0;                                                  // (in place of waiting)
+        t.settled = kNow;
         locks(true, what);
         locks(false, "again");
         t.settled = 5;
@@ -1101,7 +1105,7 @@ static void borders(const fs::path& work, const std::string& good, const Image& 
         const Result after = read(file, m, whole(m), 2, XYZ);
         check(after.status.ok() && !after.wrong && t.asked == a && t.taken > b, "watched: the lock is taken after " + what + ": " + text(after));
     };
-    t.settled = 0;
+    t.settled = kNow;
     writeOld(file, good);
     gCalls.noLocks = true;
     const Result without = read(file, m, whole(m), 2, XYZ);
@@ -1157,7 +1161,7 @@ static void watched(const fs::path& work){
         // The same with the lock taken (0: every state is new to the process; 2: on a mount where none may be asked for)
         // and asked for (1: after a read in this state).
         const auto begin = [&](int asks){
-            t.settled = asks ? 0 : 3600;
+            t.settled = asks ? kNow : 3600;
             t.neverAsk = asks == 2;
             gAt = 0;
             if(asks) call(0);
