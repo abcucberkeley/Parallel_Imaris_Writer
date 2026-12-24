@@ -21,11 +21,15 @@
 //     file) has one owner at a time, also while its lock is changed;
 //   - the ways of writing (PIW_ENGINE_IO: through the page cache, past it, and with the first direct write refused)
 //     give equal files; a cancel at any poll and a failed write in each end at once, with no file and no thread left.
+//   - a part of a shared file (openPartEngine): its places do not depend on the threads or on how long the ranges' places
+//     take; every chunk is there, with its checksum; a layer of chunks lies in the file in runs of a quarter of a range
+//     or more, over all of its regions; with a claim that fails, a cancel, or no thread for the claims it ends as it should.
+//     And the blocks in which such a part is read (wideBlock).
 // The whole files are uint8 and uint16; enginefloattest.cpp has those of float32 and uint32.
 // PIW_ENGINETEST_LONG=1 runs the long matrix (several times the time): uint8 through every image too, larger Zarr
 // inputs, more thread counts, more chunks held up, more failed allocations, 10^8 averages of each kind of box.
 // Reports "skipped" (exit status 77) on Windows, where the engine is not built.
-//   usage: engineTest <path-to-parallelimariswriter (not used)> [workdir]
+//   usage: engineTest <path-to-parallelimariswriter (not used)> [workdir] [parts]   (parts: only the parts of a shared file)
 //          engineTest --write <file> <seed> [<poll to be killed at>]   (the tests' second process)
 #include <cstdio>
 #ifdef _WIN32
@@ -43,6 +47,8 @@ int main(){ std::printf("the direct engine is not built on Windows: skipped\n");
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <new>
 #include <random>
 #include <string>
@@ -66,6 +72,8 @@ int main(){ std::printf("the direct engine is not built on Windows: skipped\n");
 #include "parallelwritezarr.h"
 #include "filesizelimit.h"
 #include "imsutil.h"
+#define XXH_NAMESPACE LZ4_   // as lz4_static is built
+#include "xxhash.h"
 
 namespace fs = std::filesystem;
 using namespace piw::detail;
@@ -1208,6 +1216,282 @@ static void adoptTests(const fs::path& work){
     fs::remove(work/"adopted.ims");
 }
 
+// A shared file whose ranges get their places in the order they are asked for, each after a page that stays empty.
+class TestPlaces : public piw::detail::PartPlaces {
+public:
+    TestPlaces(const fs::path& file, uint64_t range, int threads) : mRange(range), mThreads(threads){
+        mFd = ::open(file.string().c_str(), O_RDWR | O_CREAT | O_TRUNC, 0666); }
+    ~TestPlaces(){ ::close(mFd); }
+    int descriptor() const override { return mFd; }
+    uint64_t rangeBytes() const override { return mRange; }
+    int claimers() const override { return mThreads; }
+    piw::Status begin(const std::vector<MonoIdxLevel>&) override { return piw::Status(); }
+    piw::Status claim(int claimer, size_t range, uint64_t bytes, uint64_t sum, uint64_t& offset) override {
+        if(delayMs) std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+        while(hold) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if(outlast >= 0){   // that range's claim lasts until the engine stops its claims; no other ends before it has begun
+            if((long)range == outlast) begun = true;
+            while(range == 0 ? !begun : (long)range == outlast && piw::detail::engineProbe().stops == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::lock_guard<std::mutex> lock(mMutex);
+        if(claimer < 0 || claimer >= std::max(1, mThreads) || claimed.count(range)) wrong = true;
+        if((long)range == failAt) return piw::Status(piw::Code::WriteFailed, "no place");
+        offset = mEnd; mEnd += (bytes + 4095)/4096*4096 + 4096;
+        claimed[range] = std::make_pair(bytes, sum);
+        return piw::Status(); }
+    int delayMs = 0; long failAt = -1; bool wrong = false; std::atomic<bool> hold{false}, begun{false}; long outlast = -1;
+    std::map<size_t, std::pair<uint64_t, uint64_t> > claimed;
+private:
+    const uint64_t mRange; const int mThreads; int mFd; std::mutex mMutex; uint64_t mEnd = 1u << 20;
+};
+// A volume in regions of block voxels, x first, as a -C conversion gives them.
+template<class T> static piw::Status writePart(const std::vector<T>& v, const Dims& d, const Dims& block, TestPlaces& places, int threads,
+                                               piw::detail::PartChunks& part, const piw::Callbacks& callbacks = piw::Callbacks(), int cancelAt = -1,
+                                               const std::atomic<bool>* cancel = NULL, std::atomic<bool>* given = NULL){   // given: all regions were
+    piw::detail::EngineImage image; image.type = typeOf<T>();
+    for(int a = 0; a < 3; ++a) image.size[a] = d[a];
+    piw::Status s;
+    std::unique_ptr<piw::detail::Engine> engine = piw::detail::openPartEngine(image, places, "the shared file", threads, callbacks, s);
+    if(!s.ok()) return s;
+    const int64_t stride[3] = {1, (int64_t)d[0], (int64_t)(d[0]*d[1])};
+    int regions = 0;
+    Dims lo;
+    for(lo[2] = 0; lo[2] < d[2]; lo[2] += block[2]) for(lo[1] = 0; lo[1] < d[1]; lo[1] += block[1]) for(lo[0] = 0; lo[0] < d[0]; lo[0] += block[0]){
+        uint64_t hi[3]; for(int a = 0; a < 3; ++a) hi[a] = std::min(d[a], lo[a] + block[a]);
+        const int now = regions++;
+        s = engine->writeRegion(0, 0, lo.data(), hi, v.data() + lo[0] + d[0]*(lo[1] + d[1]*lo[2]), stride, 3, [&]{ return now == cancelAt || (cancel && *cancel); });
+        if(!s.ok()) return s;
+    }
+    if(given) *given = true;
+    return engine->finishPart(part);
+}
+template<class T> static void partTest(const fs::path& work, const Dims& d, const Dims& block, Data kind, uint64_t range){
+    const std::string what = std::string(typeName<T>()) + " " + text(d) + ", regions " + text(block) + ", " + kDataNames[(int)kind] + ", ranges of " + std::to_string(range);
+    const std::vector<T> v = makeVolume<T>(d, kind, 5);
+    piw::detail::PartChunks first;
+    std::map<size_t, std::pair<uint64_t, uint64_t> > claimed;
+    for(int run = 0; run < 5; ++run){
+        const int threads[] = {1, 8, 3, 24, 8}, claimers[] = {1, 3, 0, 3, 2}, delays[] = {0, 0, 0, 15, 3};
+        const fs::path file = work/"part.bin";
+        TestPlaces places(file, range, claimers[run]); places.delayMs = delays[run];
+        piw::detail::PartChunks part;
+        const piw::Status s = writePart(v, d, block, places, threads[run], part);
+        check(s.ok() && !places.wrong, what + ", run " + std::to_string(run) + ": " + s.message);
+        if(!s.ok()) return;
+        if(run == 0){ first = part; claimed = places.claimed; }
+        check(places.claimed == claimed && part.sums == first.sums && part.counts == first.counts, what + ": other ranges with " + std::to_string(threads[run]) + " threads");
+        // every chunk is in its range, and the file has its bytes there
+        const int fd = ::open(file.string().c_str(), O_RDONLY);
+        uint64_t chunks = 0, wrong = 0;
+        for(const MonoIdxLevel& level : part.levels) chunks += level.nChunks;
+        for(size_t i = 0; i < part.chunks.size(); ++i){
+            const MonoChunk &c = part.chunks[i], &f = first.chunks[i];
+            std::vector<uint8_t> bytes(c.size);
+            bool in = false, same = false;
+            for(size_t k = 0; k < part.ranges.size(); ++k){
+                const MonoRange &r = part.ranges[k], &q = first.ranges[k];
+                in = in || (c.offset >= r.offset && c.offset + c.size <= r.offset + r.size);
+                same = same || (c.offset >= r.offset && c.offset < r.offset + r.size && c.offset - r.offset == f.offset - q.offset && c.size == f.size);
+            }
+            wrong += !in || !same || pread(fd, bytes.data(), c.size, (off_t)c.offset) != (ssize_t)c.size || XXH64(bytes.data(), c.size, 0) != part.sums[i];
+        }
+        ::close(fd);
+        check(part.chunks.size() == chunks && wrong == 0, what + ": " + std::to_string(wrong) + " of " + std::to_string(part.chunks.size()) + " chunks are not where they should be");
+        for(size_t k = 0; k < part.ranges.size(); ++k)
+            check(part.ranges[k].size == places.claimed[k].first && part.ranges[k].sum == places.claimed[k].second, what + ": range " + std::to_string(k));
+        fs::remove(file);
+    }
+    // the layers: runs of neighbours
+    size_t at = 0;
+    for(size_t r = 0; r < first.levels.size(); ++r){
+        const MonoIdxLevel& level = first.levels[r];
+        const uint64_t hold = std::max<uint64_t>(range/4 >> 2*r, 1);
+        for(uint32_t z = 0; z < level.grid[2]; ++z){
+            std::vector<std::pair<uint64_t, uint64_t> > places;
+            uint64_t bytes = 0;
+            for(uint64_t i = 0; i < (uint64_t)level.grid[0]*level.grid[1]; ++i, ++at){ places.push_back(std::make_pair(first.chunks[at].offset, (uint64_t)first.chunks[at].size)); bytes += first.chunks[at].size; }
+            std::sort(places.begin(), places.end());
+            uint64_t runs = 1;
+            for(size_t i = 1; i < places.size(); ++i){
+                const uint64_t end = places[i - 1].first + places[i - 1].second;
+                runs += places[i].first != end && places[i].first != (end + 4095)/4096*4096;   // a segment begins on a page
+            }
+            check(runs <= bytes/hold + 1, what + ": layer " + std::to_string(z) + " of level " + std::to_string(r) + ", " + std::to_string(bytes) + " bytes, lies in " + std::to_string(runs) + " runs");
+        }
+    }
+    std::printf("  %s: %zu ranges\n", what.c_str(), first.ranges.size());
+}
+// A storage that is slow for as long as the test likes: its writes, or its claims, stand still until the engine waits for
+// them (or has taken the whole part, which is what this looks for). What waits then must not depend on the image's size.
+static void slowStorageTests(const fs::path& work){
+    piw::detail::EngineProbe& probe = piw::detail::engineProbe();
+    const Dims d = {{1024, 1024, 128}}, block = {{1024, 1024, 32}};   // more than 70 segments
+    const std::vector<uint16_t> v = makeVolume<uint16_t>(d, Data::Noise, 7);
+    setenv("PIW_ENGINE_IO", "buffered", 1);   // one writer, 32 segments; the same on every file system
+    enum End { Goes, Fails, Cancelled };
+    const char* const ends[] = {"it goes on", "it fails", "a cancel"};
+    for(const bool claims : {false, true}) for(const int threads : {1, 8}) for(const End end : {Goes, Fails, Cancelled}){
+        const std::string what = std::string(claims ? "claims" : "writes") + " that stand still, " + std::to_string(threads) + " threads, then " + ends[end] + ": ";
+        TestPlaces places(work/"part.bin", claims ? 4u << 20 : 8u << 20, claims ? 3 : 0);
+        std::atomic<bool> cancel(false), given(false), ended(false);
+        probe.mostQueued = probe.bufferWaits = probe.mostReady = probe.rangeWaits = 0;
+        if(claims) places.hold = true;
+        else probe.writes = piw::detail::EngineProbe::Hold;
+        piw::detail::PartChunks part;
+        piw::Status s;
+        std::thread engine([&]{ s = writePart(v, d, block, places, threads, part, piw::Callbacks(), -1, &cancel, &given); ended = true; });
+        std::atomic<size_t>& waits = claims ? probe.rangeWaits : probe.bufferWaits;
+        while(waits == 0 && !given && !ended) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const bool waited = waits != 0;
+        if(end == Cancelled) cancel = true;
+        if(end == Fails && claims) places.failAt = 5;
+        probe.writes = end == Fails && !claims ? piw::detail::EngineProbe::Fail : piw::detail::EngineProbe::Go;
+        places.hold = false;
+        engine.join();
+        probe.writes = piw::detail::EngineProbe::Go;
+        const size_t most = claims ? probe.mostReady : probe.mostQueued;
+        std::printf("  %s%zu waited at most\n", what.c_str(), most);
+        check(waited, what + "the engine took the whole part meanwhile");
+        // claims: one for each claiming thread. writes: the queue's 32, the one more that is let in, and what the threads were copying then (40 chunks of 1 MB at most)
+        check(claims ? most == 3 : most <= 33 + 10, what + std::to_string(most) + " waited");
+        check(s.code == (end == Goes ? piw::Code::Ok : end == Fails ? piw::Code::WriteFailed : piw::Code::Cancelled), what + s.message);
+    }
+    unsetenv("PIW_ENGINE_IO");
+}
+// A write fails while another range's claim is under way: the claim, which then succeeds, must have ended before the
+// writer is closed. All claims come from finishPart here (no range is complete before), so that no region fails first.
+static void lateClaimTest(const fs::path& work){
+    piw::detail::EngineProbe& probe = piw::detail::engineProbe();
+    const Dims d = {{768, 1000, 40}};
+    const std::vector<uint16_t> v = makeVolume<uint16_t>(d, Data::Noise, 8);
+    for(const char* io : {"buffered", "direct"}){
+        setenv("PIW_ENGINE_IO", io, 1);
+        TestPlaces places(work/"part.bin", 256u << 20, 3); places.outlast = 1;
+        probe.stops = probe.lateSegments = 0;
+        probe.writes = piw::detail::EngineProbe::Fail;
+        piw::detail::PartChunks part;
+        const piw::Status s = writePart(v, d, d, places, 8, part);
+        probe.writes = piw::detail::EngineProbe::Go;
+        check(s.code == piw::Code::WriteFailed && places.begun && places.claimed.count(1), std::string(io) + ": a write that fails during a claim: " + s.message);
+        check(probe.lateSegments == 0, std::string(io) + ": a claim gave the closed writer " + std::to_string(probe.lateSegments) + " segments");
+    }
+    unsetenv("PIW_ENGINE_IO");
+}
+// Many segments wait for their places, in ranges that no claim ends for and in layers: there must be a buffer for the
+// next chunk all the same, since only that may free one.
+static void heldBuffersTest(const fs::path& work){
+    piw::detail::EngineProbe& probe = piw::detail::engineProbe();
+    const Dims d = {{1024, 1024, 160}};
+    const std::vector<uint16_t> v = makeVolume<uint16_t>(d, Data::Noise, 9);
+    setenv("PIW_ENGINE_IO", "buffered", 1);   // one writer, 32 segments
+    for(const int threads : {1, 8}){
+        TestPlaces places(work/"part.bin", 32u << 20, 3); places.hold = true;
+        std::atomic<bool> given(false), ended(false);
+        probe.bufferWaits = probe.rangeWaits = 0;
+        piw::detail::PartChunks part;
+        piw::Status s;
+        std::thread engine([&]{ s = writePart(v, d, d, places, threads, part, piw::Callbacks(), -1, NULL, &given); ended = true; });
+        while(probe.rangeWaits == 0 && probe.bufferWaits == 0 && !given && !ended) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const bool waited = probe.rangeWaits != 0;
+        const size_t buffers = probe.bufferWaits;
+        places.hold = false;
+        engine.join();
+        check(waited && buffers == 0 && s.ok(), "claims that stand still with ranges of 32 MB, " + std::to_string(threads) + " threads: " +
+              (buffers ? "a chunk waited for a buffer" : waited ? s.message : "the engine took the whole part meanwhile"));
+    }
+    unsetenv("PIW_ENGINE_IO");
+}
+// What the layers of a deep block hold together is limited; those of a shallower one hold as much as ever.
+static void heldLayersTest(const fs::path& work){
+    piw::detail::EngineProbe& probe = piw::detail::engineProbe();
+    const Dims d = {{512, 512, 512}};
+    const std::vector<uint8_t> v = makeVolume<uint8_t>(d, Data::Noise, 10);
+    const uint64_t depths[] = {512, 128};
+    uint64_t full[2] = {0, 0};
+    for(const uint64_t budget : {(uint64_t)0, (uint64_t)40 << 20}) for(int i = 0; i < 2; ++i){
+        const Dims block = {{64, 64, depths[i]}};
+        TestPlaces places(work/"part.bin", 64u << 20, 3);
+        probe.heldBytes = budget;
+        probe.mostHeld = 0;
+        piw::detail::PartChunks part;
+        const piw::Status s = writePart(v, d, block, places, 8, part);
+        probe.heldBytes = 0;
+        uint64_t layers = 0; for(const MonoIdxLevel& level : part.levels) layers += level.grid[2];
+        const std::string what = "regions " + text(block) + (budget ? ", 40 MB for the layers" : "") + ": they held " + std::to_string(probe.mostHeld) + " bytes in " + std::to_string(layers) + " layers";
+        std::printf("  %s\n", what.c_str());
+        check(s.ok(), what + ": " + s.message);
+        if(!budget) full[i] = probe.mostHeld;
+        else if(i) check(probe.mostHeld == full[1], what + ", without a limit " + std::to_string(full[1]));
+        else check(full[0] > 2*budget && probe.mostHeld <= budget + (10u << 20), what + ", without a limit " + std::to_string(full[0]));
+    }
+}
+// A bit that changes between a chunk's compression and its writing: the part must fail, and not hold another voxel.
+static void damageTest(const fs::path& work){
+    const Dims d = {{768, 1000, 40}}, block = {{256, 256, 40}};
+    const std::vector<uint16_t> v = makeVolume<uint16_t>(d, Data::Noise, 6);
+    for(const long chunk : {0L, 17L}){
+        TestPlaces places(work/"part.bin", 8u << 20, 3);
+        piw::detail::engineProbe().damage = chunk;
+        piw::detail::PartChunks part;
+        const piw::Status s = writePart(v, d, block, places, 8, part);
+        piw::detail::engineProbe().damage = -1;
+        check(s.code == piw::Code::Internal && s.message.find("does not decompress to its voxels") != std::string::npos, "a changed bit in chunk " + std::to_string(chunk) + ": " + s.message);
+    }
+}
+static void partTests(const fs::path& work){
+    std::printf("[a part of a shared file]\n");
+    partTest<uint16_t>(work, {{768, 1000, 40}}, {{256, 256, 40}}, Data::Noise, 24u << 20);
+    partTest<uint16_t>(work, {{768, 1000, 40}}, {{300, 130, 13}}, Data::Camera, 1u << 20);
+    partTest<uint8_t>(work, {{768, 1000, 60}}, {{768, 256, 30}}, Data::Noise, 16u << 20);
+    partTest<uint8_t>(work, {{500, 300, 60}}, {{64, 64, 64}}, Data::Corner, 256u << 20);
+    partTest<uint16_t>(work, {{500, 300, 60}}, {{500, 300, 60}}, Data::Zero, 4096);
+    partTest<uint16_t>(work, {{1, 1, 1}}, {{1, 1, 1}}, Data::Noise, 256u << 20);
+    const Dims d = {{768, 1000, 40}}, block = {{256, 256, 40}};
+    const std::vector<uint16_t> v = makeVolume<uint16_t>(d, Data::Noise, 6);
+    for(const char* io : {"buffered", "direct", "einval"}){
+        setenv("PIW_ENGINE_IO", io, 1);
+        for(const long failAt : {0L, 2L}) for(const int claimers : {0, 1, 3}){
+            TestPlaces places(work/"part.bin", 8u << 20, claimers); places.failAt = failAt;
+            piw::detail::PartChunks part;
+            const piw::Status s = writePart(v, d, block, places, 8, part);
+            check(s.code == piw::Code::WriteFailed && s.message == "no place", std::string(io) + ": claim " + std::to_string(failAt) + " fails: " + s.message);
+        }
+        for(const int cancelAt : {0, 5}){
+            TestPlaces places(work/"part.bin", 8u << 20, 3); places.delayMs = 5;
+            piw::detail::PartChunks part;
+            check(writePart(v, d, block, places, 8, part, piw::Callbacks(), cancelAt).code == piw::Code::Cancelled, std::string(io) + ": a cancel");
+        }
+        TestPlaces places(work/"part.bin", 8u << 20, 3);
+        piw::detail::PartChunks part;
+        const piw::Status s = writePart(v, d, block, places, 8, part);
+        check(s.ok(), std::string(io) + ": " + s.message);
+    }
+    unsetenv("PIW_ENGINE_IO");
+    slowStorageTests(work);
+    lateClaimTest(work);
+    heldBuffersTest(work);
+    heldLayersTest(work);
+    damageTest(work);
+#if defined(__linux__)
+    check(noThreadLeft(), "a thread of a part is left");
+#endif
+    fs::remove(work/"part.bin");
+    // input chunks along X and Y, their rows, the output chunks' rows; the block; the wide one
+    struct Wide { uint64_t nX, nY, rows, chunkRows, x, y, toX, toY; };
+    const Wide wides[] = {
+        {20, 40, 256, 256, 8, 8, 20, 3}, {20, 40, 128, 256, 8, 8, 20, 2}, {20, 40, 128, 256, 8, 16, 20, 6}, {20, 40, 64, 256, 8, 16, 20, 4},
+        {20, 40, 128, 256, 4, 5, 20, 1}, {20, 40, 100, 256, 8, 8, 20, 3},   // less than a chunk's rows; rows that do not divide them
+        {20, 5, 256, 256, 8, 8, 20, 2},                                    // the block is longer than the image
+        {8, 40, 256, 256, 8, 8, 8, 8}, {3, 40, 256, 256, 8, 8, 8, 8},      // as wide as the image already
+        {100, 40, 256, 256, 8, 8, 64, 1}, {100, 40, 256, 256, 1, 1, 1, 1}};   // too small to span it
+    for(const Wide& w : wides){
+        uint64_t x = w.x, y = w.y;
+        piw::detail::wideBlock(w.nX, w.nY, w.rows, w.chunkRows, x, y);
+        check(x == w.toX && y == w.toY && std::min(x, w.nX)*y <= w.x*w.y, "a block of " + std::to_string(w.x) + "x" + std::to_string(w.y) + " of " + std::to_string(w.nX) + "x" + std::to_string(w.nY) +
+              " became " + std::to_string(x) + "x" + std::to_string(y));
+    }
+}
+
 int main(int argc, char** argv){
     if(argc > 3 && !std::strcmp(argv[1], "--write")) return writeAlone(argv[2], (unsigned)std::atoi(argv[3]), argc > 4 ? std::atoi(argv[4]) : 0);
     gSelf = fs::absolute(argv[0]).string();
@@ -1216,6 +1500,7 @@ int main(int argc, char** argv){
     unsetenv("PIW_ENGINE"); unsetenv("PIW_ENGINE_IO");
     const char* const longRun = std::getenv("PIW_ENGINETEST_LONG");
     gLong = longRun && std::strcmp(longRun, "1") == 0;
+    if(argc <= 3 || std::strcmp(argv[3], "parts")){
     kernelTests<uint8_t>();
     kernelTests<uint16_t>();
     wideKernelTests<uint32_t>("uint32");
@@ -1238,6 +1523,8 @@ int main(int argc, char** argv){
     allocationTests(work);
     partialFileTests(work);
     adoptTests(work);
+    }
+    partTests(work);
     if(gFailures == 0){
         std::printf("enginetest PASSED (%d checks)\n", gChecks);
         fs::remove_all(work);

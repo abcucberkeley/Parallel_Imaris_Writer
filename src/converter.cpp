@@ -635,10 +635,12 @@ bool validDataType(DataType aType){
 // ImarisWriter C interface. open, writeRegion and finish make the file, under partialName(aOutputFile) until
 // finish has checked it (aVerify) and renamed it; without a successful finish the destructor stops the writer
 // and removes the partial file.
+// With aPlaces it makes a part of a shared file instead (engine.h), which finish describes in aPart, and has no file of
+// its own to rename or remove.
 class ImsWriter {
 public:
-    ImsWriter(const Callbacks& aCallbacks, bool aVerify)
-        : mCallbacks(aCallbacks), mVerify(aVerify), mConverter(NULL), mDataType(DataType::UInt16), mBuffer(NULL),
+    ImsWriter(const Callbacks& aCallbacks, bool aVerify, detail::PartPlaces* aPlaces = NULL, detail::PartChunks* aPart = NULL)
+        : mPlaces(aPlaces), mPart(aPart), mCallbacks(aCallbacks), mVerify(aVerify), mConverter(NULL), mDataType(DataType::UInt16), mChunkRows(1), mBuffer(NULL),
           mBlockBytes(0), mBatch(1), mByEngine(false), mFinished(false), mKeepPartial(false), mFeedSeconds(0), mFinishSeconds(0), mVerifySeconds(0) {}
     ~ImsWriter();
 
@@ -652,6 +654,7 @@ public:
     // Finish, then (when that succeeded) destroys the Imaris writer, so the file is complete and
     // closed; checks it (verifyIms and the expected size, type and counts) and renames it.
     Status finish();
+    uint64_t chunkRows() const { return mChunkRows; }         // of a part: of the output's chunks, along Imaris Y
     double feedSeconds() const { return mFeedSeconds; }       // in writeRegion
     double finishSeconds() const { return mFinishSeconds; }   // in finish, up to the close
     double verifySeconds() const { return mVerifySeconds; }   // in finish, the check
@@ -671,6 +674,8 @@ private:
     Status verifyWritten();
     static void onProgress(bpConverterTypesC_Float aProgress, bpConverterTypesC_UInt64 aTotalBytesWritten, void* aUserData);
 
+    detail::PartPlaces* const mPlaces;
+    detail::PartChunks* const mPart;
     const Callbacks& mCallbacks;
     const bool mVerify;
     detail::OwnFile mOwn;                      // the partial file, when the engine writes it
@@ -682,6 +687,7 @@ private:
     float mVoxelSize[3];
     imsmeta::Metadata mMetadata;
     std::string mOutputFile, mPartialFile;
+    uint64_t mChunkRows;
     void* mBuffer;          // mBatch blocks of mBlockBytes
     uint64_t mBlockBytes;
     uint64_t mBatch;        // blocks filled at a time: 1 for blocks of 8 MiB or more
@@ -732,9 +738,11 @@ Status ImsWriter::open(DataType aDataType, const bpConverterTypesC_Size5D& aImag
     mVoxelSize[2] = aVoxelSize[2];
     mMetadata = aMetadata;
     mOutputFile = aOutputFile;
-    const std::string vParts = detail::placedPartsIn(aOutputFile);
-    if(!vParts.empty()) return Status(Code::InvalidArgument, vParts);
-    mPartialFile = partialName(aOutputFile);   // (removed after an error from here on)
+    if(!mPlaces){
+        const std::string vParts = detail::placedPartsIn(aOutputFile);
+        if(!vParts.empty()) return Status(Code::InvalidArgument, vParts);
+        mPartialFile = partialName(aOutputFile);   // (removed after an error from here on)
+    }
 
     detail::EngineImage vImage;
     vImage.type = aDataType;
@@ -748,6 +756,13 @@ Status ImsWriter::open(DataType aDataType, const bpConverterTypesC_Size5D& aImag
     vImage.timepoints = (int)aImageSize.mValueT;
     for(int i = 0; i < 3; ++i) vImage.voxelSize[i] = aVoxelSize[i];
     vImage.metadata = aMetadata;
+    if(mPlaces){
+        if(!detail::engineTakes(vImage)) return Status(Code::Unsupported, "The direct engine does not write this image.");
+        mChunkRows = detail::engineChunkRows(vImage);
+        Status vStatus;
+        mEngine = detail::openPartEngine(vImage, *mPlaces, mOutputFile, omp_get_max_threads(), mCallbacks, vStatus);
+        return vStatus;
+    }
     if(detail::engineTakes(vImage)){
         piwNoFilterPlugins();
         mByEngine = true;
@@ -1010,6 +1025,12 @@ void ImsWriter::writeMetadata(){
 
 Status ImsWriter::finish(){
     const Clock::time_point vStart = Clock::now();
+    if(mPlaces){
+        const Status vStatus = mEngine->finishPart(*mPart);
+        mEngine.reset();
+        mFinishSeconds = secondsSince(vStart);
+        return vStatus;
+    }
     mFill.stop();
     // One line at the start of each step, so that a slow or stuck end shows where it is.
     say(mCallbacks, "Finishing the file\n");
@@ -1128,7 +1149,8 @@ Status inspectInputs(const ConvertOptions& aOptions, imsmeta::Metadata& aMetadat
     return checkInputs(aOptions, vTiff, aShape, vSampleType, aShapes);
 }
 
-Status convertValidated(const ConvertOptions& aOptions, const Callbacks& aCallbacks){
+Status convertValidated(const ConvertOptions& aOptions, const Callbacks& aCallbacks, detail::PartPlaces* aPlaces = NULL,
+                        detail::PartChunks* aPart = NULL){
     const bool vTiff = aOptions.reader == "tiff";
     const uint64_t channels = aOptions.files.size();
     const uint64_t timepoints = aOptions.files[0].size();
@@ -1192,7 +1214,7 @@ Status convertValidated(const ConvertOptions& aOptions, const Callbacks& aCallba
         (unsigned int)vChunks[vAxis[0]], (unsigned int)vChunks[vAxis[1]], (unsigned int)vChunks[vAxis[2]], 1, 1
     };
 
-    ImsWriter vWriter(aCallbacks, aOptions.verify);
+    ImsWriter vWriter(aCallbacks, aOptions.verify, aPlaces, aPart);
     vStatus = vWriter.open(vType, aImageSize, aBlockSize, vVoxelSize, vMetadata, aOptions.outputFile);
     if(!vStatus.ok()) return vStatus;
 
@@ -1215,6 +1237,7 @@ Status convertValidated(const ConvertOptions& aOptions, const Callbacks& aCallba
         if(!vTiff){   // non-tiff (zarr): also block X and Y
             cbX = userX < aBlockSize.mValueX ? 1 : (userX + aBlockSize.mValueX - 1) / aBlockSize.mValueX;
             cbY = userY < aBlockSize.mValueY ? 1 : (userY + aBlockSize.mValueY - 1) / aBlockSize.mValueY;
+            if(aPlaces) detail::wideBlock(vNBlocksX, vNBlocksY, aBlockSize.mValueY, vWriter.chunkRows(), cbX, cbY);
         }
         say(aCallbacks, "Processing Block (chunks XYZ): %llu,%llu,%llu\n",
             (unsigned long long)cbX, (unsigned long long)cbY, (unsigned long long)cbZ);
@@ -1597,6 +1620,30 @@ Status convert(const ConvertOptions& options, const Callbacks& callbacks) noexce
     catch(const std::exception& vError){ return internalError(vError); }
     catch(...){ return internalError("unknown exception"); }
 }
+
+namespace detail {
+Status convertPart(const ConvertOptions& options, const Callbacks& callbacks, PartPlaces& places, PartChunks& part) noexcept{
+    try{
+        Status vStatus = validate(options);
+        if(!vStatus.ok()) return vStatus;
+        std::lock_guard<std::mutex> vLock(libraryMutex());
+        ThreadCount vThreads(options.numThreads);
+        return convertValidated(options, callbacks, &places, &part);
+    }
+    catch(const std::exception& vError){ return internalError(vError.what()); }
+    catch(...){ return internalError("unknown exception"); }
+}
+
+void wideBlock(uint64_t aInputX, uint64_t aInputY, uint64_t aInputRows, uint64_t aChunkRows, uint64_t& aX, uint64_t& aY){
+    if(aX >= aInputX) return;
+    const uint64_t vArea = aX*std::min(aY, aInputY);
+    aX = std::min(vArea, aInputX);
+    aY = vArea/aX;
+    // whole chunks of the output, so that none stays open until the next block
+    const uint64_t vWhole = aInputRows && aChunkRows % aInputRows == 0 ? aChunkRows/aInputRows : 1;
+    if(aY > vWhole) aY -= aY % vWhole;
+}
+}  // namespace detail
 
 Status writeVolumes(const WriteOptions& options, const std::vector<Volume>& volumes, const Callbacks& callbacks) noexcept{
     piw::detail::takeStandardDescriptors();
