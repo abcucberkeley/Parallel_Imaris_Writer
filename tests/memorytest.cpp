@@ -62,6 +62,7 @@
 #ifdef __linux__
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include "readwatch.h"
 #endif
 
@@ -226,6 +227,7 @@ struct Sweep {
     bool nodes = false;                              // also with the nodes of lists failing
 };
 static bool gGotBy = false;   // the call of this run did its work though an allocation failed
+static long gAllGotBy = 0;    // such calls of the whole part
 // A first run in which nothing fails has begun and ended before (threads that stay, such as OpenMP's, are there then).
 static void sweep(const Sweep& s, Fail kind){
     const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
@@ -248,7 +250,7 @@ static void sweep(const Sweep& s, Fail kind){
         const piw::Status r = s.call();
         const bool threw = kind == LASTING ? gLargeOnes >= n : gFailAllocation <= 0;
         gFailAllocation = 0;
-        ++runs; failed += !r.ok(); calm = threw ? 0 : calm + 1; gGotBy = threw && r.ok(); gotBy += gGotBy;
+        ++runs; failed += !r.ok(); calm = threw ? 0 : calm + 1; gGotBy = threw && r.ok(); gotBy += gGotBy; gAllGotBy += gGotBy;
         const std::string what = gCall + ", allocation " + std::to_string(n) + ": ";
         check(r.ok() || threw, what + "an error though none failed: " + r.message);
         check(r.ok() || !r.message.empty(), what + "an error without a message");
@@ -326,6 +328,24 @@ static bool byImarisWriter(){
 #endif
 }
 
+// Whether files lie in a folder besides one ("" = none). On NFS a file that is removed while it is open, as the unfinished one is
+// (so that no other program's file is removed), is renamed to .nfs... by the client, which removes it once it is closed, a
+// moment after close() returned: such a one may stay for that moment, and no longer.
+static std::string leftIn(const fs::path& folder, const fs::path& besides = fs::path()){
+    std::string name;
+    for(int i = 0; i < 1000; ++i){
+        name.clear();
+        std::error_code ec;
+        for(fs::directory_iterator e(folder, ec), end; !ec && e != end; e.increment(ec)) if(e->path() != besides){
+            name = e->path().filename().string();
+            if(name.compare(0, 4, ".nfs") != 0) return "left " + name;
+        }
+        if(name.empty()) return "";
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return "left " + name + " for 10 s";
+}
+
 // Whether out is the reference ("" = yes). For float32, ImarisWriter's histograms of the levels above 0 depend on the
 // order in which its threads finish: they, and nothing else, may differ, and only in files that it wrote.
 static std::string otherFile(const fs::path& reference, const fs::path& out, bool isFloat){
@@ -394,7 +414,7 @@ static void writeOther(const std::string& path){
     }
     if(!ok){ std::printf("  FAIL: %s was not written\n", path.c_str()); std::fflush(stdout); std::exit(1); }
 }
-// How the reads open their files: as local ones, or, on Linux, as on NFS: a file that was read before and not
+// How the reads open their files: as what they are, or, on Linux, as on NFS: a file that was read before and not
 // changed in the last seconds without a lock, another one with it.
 enum Opened { PLAIN, WATCHED_OLD, WATCHED_NEW };
 static void openAs(Opened how){
@@ -464,11 +484,21 @@ static void readPart(const fs::path& work){
 #else
     const std::vector<Opened> ways = {PLAIN};
 #endif
+#ifdef __linux__
+    struct statfs on;
+    const bool nfs = statfs(file.c_str(), &on) == 0 && on.f_type == 0x6969;
+#endif
     for(const Opened how : ways){
         const std::string as = how == PLAIN ? "" : how == WATCHED_OLD ? " (as on network storage)" : " (as on network storage, a new file)";
         openAs(how);
         const auto read = [&]{ return piw::readIms(file, 0, 0, 0, start, end, piw::DataType::UInt16, out.data(), stride, 2); };
         mustBeOk(read(), "readIms");
+        const long gotBy = gAllGotBy;
+#ifdef __linux__
+        const long before = piw::detail::gReadWatchTest.asked;
+        mustBeOk(read(), "readIms again");
+        const bool asks = piw::detail::gReadWatchTest.asked > before;   // of files on NFS: whether this mount lets a read do so
+#endif
         piw::Status r;
         Sweep s;
         s.name = "readIms" + as; s.least = 10; s.leastGotBy = 1;   // a thread that cannot start
@@ -510,7 +540,10 @@ static void readPart(const fs::path& work){
 #ifdef __linux__
         const long asked = piw::detail::gReadWatchTest.asked, taken = piw::detail::gReadWatchTest.taken;
         const std::string locks = std::to_string(asked) + " locks asked for, " + std::to_string(taken) + " taken" + as;
-        if(gOnly.empty()) check(how == PLAIN ? !asked && taken > 100 : how == WATCHED_OLD ? asked > 100 && taken <= 2 : !asked && taken > 100, locks);
+        // On NFS a read asks as soon as the file was read once with the lock; one that has no memory to look at the mount's
+        // options takes the lock too, and does its work.
+        if(gOnly.empty() && how == PLAIN && nfs && asks) check(asked > 100 && taken >= 2 && taken <= 2 + gAllGotBy - gotBy, locks + ", " + std::to_string(gAllGotBy - gotBy) + " calls did without the memory");
+        else if(gOnly.empty()) check(how == PLAIN ? !asked && taken > 100 : how == WATCHED_OLD ? asked > 100 && taken <= 2 : !asked && taken > 100, locks);
         std::printf("  %s\n", locks.c_str());
 #endif
     }
@@ -635,7 +668,7 @@ template<class T> static void writePart(const fs::path& work, bool small){
     if(!small && !gLong) s.every = 100;
     s.call = [&]{ const piw::Status r = piw::writeVolumes(o, volumes); ok = r.ok(); return r; };
     s.after = [&]{
-        if(!ok){ for(const fs::directory_entry& e : fs::directory_iterator(work)) if(e.path() != reference) return "left " + e.path().filename().string(); return std::string(); }
+        if(!ok) return leftIn(work, reference);
         const std::string wrong = gGotBy ? otherFile(reference, out, true) : "";
         fs::remove(out);
         return wrong; };
@@ -858,10 +891,7 @@ static void clusterPart(const fs::path& work, const std::string& kind, const std
         for(const piw::ClusterStageStatus& g : st.stages) if(g.name == name) return g.missing;
         return std::vector<long>();
     };
-    const auto staged = [&]{
-        std::error_code ec;
-        for(const fs::directory_entry& e : fs::directory_iterator(stage, ec)) return "left " + e.path().filename().string();
-        return std::string(); };
+    const auto staged = [&]{ return leftIn(stage); };
 
     // without failures: the reference, and the threads that stay
     mustBeOk(piw::clusterPlan(o, &plan), "clusterPlan");

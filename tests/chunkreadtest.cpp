@@ -59,6 +59,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <time.h>
 #endif
@@ -583,6 +584,27 @@ static bool imsOf(const std::string& path, uint16_t value, std::string& bytes){
 static ReadStep gOn;                            // stepOn runs gChange at each of these steps
 static void stepOn(ReadStep s){ gSteps.push_back(s); if(s == gOn) gChange(); }
 #endif
+#if defined(__linux__)
+// Whether a file's times come from this machine's clock: then a read waits for the clock's next step where it has to. A
+// server's clock it does not know: two changes within one of its steps look like one.
+static bool local(const std::string& path){
+    struct statfs on;
+    if(statfs(path.c_str(), &on) != 0) return false;
+    for(const unsigned long type : {0x01021994UL, 0x0000ef53UL, 0x58465342UL, 0x9123683eUL, 0x2fc12fc1UL, 0xf2f52010UL}) if(((unsigned long)on.f_type & 0xffffffffUL) == type) return true;   // tmpfs, ext, xfs, btrfs, zfs, f2fs
+    return false;
+}
+// A file's state as the server has it: opening asks for it.
+static struct stat asked(const std::string& path){
+    struct stat s;
+    std::memset(&s, 0, sizeof s);
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if(fd >= 0){ if(fstat(fd, &s) != 0) std::memset(&s, 0, sizeof s); close(fd); }
+    return s;
+}
+static bool sameTimes(const struct stat& a, const struct stat& b){
+    return a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec && a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec;
+}
+#endif
 static void compared(const fs::path& work){
     piw::detail::ReadWatchTest& t = piw::detail::gReadWatchTest;
     const std::string file = (work/"compared.ims").string();
@@ -635,20 +657,29 @@ static void compared(const fs::path& work){
     }
     t.everyFile = t.otherNetwork = false;
 #if defined(__linux__)
-    // Changed right after it was opened, when the last change was just before: often in the same tick of the clock.
-    int unseen = 0;
+    // Changed right after it was opened, when the last change was just before: often in the same tick of the clock. On
+    // network storage only those may go unnoticed to which the server gave one time.
+    const bool here = local(file);
+    int unseen = 0, alike = 0;
     t.step = stepOn;
     gChange = [&]{ writeAt(file, 0, v3.substr(0, 1)); };
     for(int i = 0; i < 300; ++i){
         writeAt(file, 0, v3.substr(0, 1));
+        struct stat first;
+        if(!here) first = asked(file);
         gOn = i%2 ? ReadStep::Opened : ReadStep::Compared;                       // (verify: before its comparison)
-        unseen += !isChange(call(i%2 ? 1 : 5));
+        const bool noticed = isChange(call(i%2 ? 1 : 5));
+        const bool one = !here && first.st_ino && sameTimes(first, asked(file));
+        alike += one;
+        unseen += !noticed && !one;
     }
-    check(!unseen, "compared: 300 files changed twice in a row, the second time while read, " + std::to_string(unseen) + " not noticed");
+    check(!unseen && alike < 300, "compared: 300 files changed twice in a row, the second time while read, " + std::to_string(unseen) + " not noticed" +
+          (here ? "" : ", not counting " + std::to_string(alike) + " whose two changes have one time of the server"));
     // Changed in every tick while the read waits for one without a change, and again after each of the call's three tries:
     // an error too, though nothing changes from the opening to the closing. A try that comes a tick later finds the file
     // at rest and is right, so this goes on until all three had to wait to the end. Where a change after a look at the
-    // times always gets a new time (Linux 6.13), a read hardly ever has to wait: there every call must end right.
+    // times always gets a new time (Linux 6.13), a read hardly ever has to wait, and on network storage it never does: there
+    // every call must end right.
     int looks = 0, shared = 0;
     for(int i = 0; i < 1000; ++i){
         struct stat first, second;
@@ -659,10 +690,11 @@ static void compared(const fs::path& work){
         shared += looked && first.st_ctim.tv_sec == second.st_ctim.tv_sec && first.st_ctim.tv_nsec == second.st_ctim.tv_nsec;
     }
     std::printf("  compared: 1000 times two changes with a look at the times in between, %d with the same time%s\n", shared,
-                shared ? "" : ": this file system gives each its own, so a read need not wait for the clock");
+                !shared ? ": this file system gives each its own, so a read need not wait for the clock" : here ? "" : ": the server's clock, for which a read does not wait");
     int busy = 0, calls = 0, wrong = 0;
     t.step = [](ReadStep s){ gSteps.push_back(s); if(s == ReadStep::Waited || s == ReadStep::Closed) gChange(); };
-    while(calls < 500 && !(busy && shared)){
+    const bool waits = here && shared;
+    while(calls < 500 && !(busy && waits)){
         writeAt(file, 0, v3.substr(0, 1));
         gSteps.clear();
         const piw::Status r = call(4);
@@ -671,7 +703,7 @@ static void compared(const fs::path& work){
         busy += always;
         wrong += always ? !isChange(r) : !r.ok();
     }
-    check(looks == 1000 && (busy || !shared) && !wrong, "compared: a file changed in every tick before it is read, call " + std::to_string(calls) + ": " + std::to_string(busy) + " waited to the end three times, " + std::to_string(wrong) + " wrong");
+    check(looks == 1000 && (busy || !waits) && !wrong, "compared: a file changed in every tick before it is read, call " + std::to_string(calls) + ": " + std::to_string(busy) + " waited to the end three times, " + std::to_string(wrong) + " wrong");
     // Written all the time, one version after the other.
     t.step = NULL;
     std::atomic<bool> stop(false);
