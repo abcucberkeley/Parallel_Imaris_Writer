@@ -26,6 +26,7 @@
 #include "parallelimariswriter.h"
 #include "imsmeta.h"
 #include "piwfile.h"
+#include "pairing.h"
 #include "h5plugins.h"
 #include "blockcopy.h"
 #include "engine.h"
@@ -1511,8 +1512,10 @@ Status writeValidated(const WriteOptions& aOptions, const std::vector<Volume>& a
 }  // namespace
 
 Status findInputFiles(const std::vector<std::string>& folders, const std::vector<std::string>& patterns,
-                      const std::string& reader, std::vector<std::vector<std::string> >& files) noexcept{
+                      const std::string& reader, std::vector<std::vector<std::string> >& files,
+                      std::vector<std::string>& warnings) noexcept{
     try{
+        warnings.clear();
         if(!reader.empty() && reader != "tiff" && reader != "zarr"){
             return Status(Code::InvalidArgument, "Reader type \"" + reader + "\" is not a supported reader type.");
         }
@@ -1570,6 +1573,7 @@ Status findInputFiles(const std::vector<std::string>& folders, const std::vector
             return Status(Code::InvalidArgument, "The channels have different numbers of files: " + vCounts +
                           "; every channel needs one file per time point.");
         }
+        detail::checkPairing(patterns, vFiles, warnings);
         files.swap(vFiles);
         return Status();
     }
@@ -1602,6 +1606,12 @@ Status inspectConversion(const ConvertOptions& aOptions, uint64_t aSize[3], Data
     catch(...){ return internalError("unknown exception"); }
 }
 }  // namespace detail
+
+Status findInputFiles(const std::vector<std::string>& folders, const std::vector<std::string>& patterns,
+                      const std::string& reader, std::vector<std::vector<std::string> >& files) noexcept{
+    std::vector<std::string> vWarnings;
+    return findInputFiles(folders, patterns, reader, files, vWarnings);
+}
 
 Status findInputFiles(const std::vector<std::string>& folders, const std::vector<std::string>& patterns,
                       std::vector<std::vector<std::string> >& files) noexcept{

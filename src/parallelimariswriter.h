@@ -137,6 +137,13 @@ struct WriteOptions {
 // pattern without a match (NotFound), an entry that matches two patterns, a folder given twice (under
 // two spellings or through a link too), and channels with
 // different numbers of files (InvalidArgument).
+// warnings: what may be wrong with the files (they are found nevertheless: names cannot prove it), as sentences: channels
+// that may not belong together (equal counts because each lacks another file, for example), and names whose order is not
+// that of their numbers (t10 before t2). The library prints nothing: show them. src/pairing.h has the rules; no file is opened for them.
+PIW_API Status findInputFiles(const std::vector<std::string>& folders, const std::vector<std::string>& patterns,
+                              const std::string& reader, std::vector<std::vector<std::string> >& files,
+                              std::vector<std::string>& warnings) noexcept;
+// The same without the warnings.
 PIW_API Status findInputFiles(const std::vector<std::string>& folders, const std::vector<std::string>& patterns,
                               const std::string& reader, std::vector<std::vector<std::string> >& files) noexcept;
 // The same with an empty reader.

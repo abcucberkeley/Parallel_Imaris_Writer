@@ -538,16 +538,20 @@ pybind11::tuple pybind11_ims_dataset(const std::string& aFile, unsigned aLevel, 
 
 // piw::findInputFiles: files[channel][timepoint] as str (names that are not UTF-8 with surrogates,
 // as os.fsdecode gives them). aReader "tiff", "zarr", or "" for both (not both for one pattern).
+// aWarnings: a list that gets the warnings, or None.
 pybind11::list pybind11_find_input_files(const std::vector<std::string>& aFolders,
-                                         const std::vector<std::string>& aPatterns, const std::string& aReader)
+                                         const std::vector<std::string>& aPatterns, const std::string& aReader,
+                                         const pybind11::object& aWarnings)
 {
     std::vector<std::vector<std::string> > vFiles;
+    std::vector<std::string> vWarnings;
     piw::Status vStatus;
     {
         pybind11::gil_scoped_release vRelease;
-        vStatus = piw::findInputFiles(aFolders, aPatterns, aReader, vFiles);
+        vStatus = piw::findInputFiles(aFolders, aPatterns, aReader, vFiles, vWarnings);
     }
     throwIfFailed(vStatus);
+    if(!aWarnings.is_none()) for(size_t i = 0; i < vWarnings.size(); ++i) aWarnings.attr("append")(text(vWarnings[i]));
     pybind11::list vChannels;
     for(size_t vC = 0; vC < vFiles.size(); ++vC){
         pybind11::list vChannel;
@@ -811,8 +815,8 @@ PYBIND11_MODULE(parallel_imaris_writer, m) {
           "(size along Imaris X, Y, Z, data type name) of one dataset, without listing chunks (piw::imsDataset)");
 
     m.def("pybind11_find_input_files", &pybind11_find_input_files, pybind11::arg("folders"), pybind11::arg("patterns"),
-          pybind11::arg("reader") = std::string(),
-          "The command line's input files: files[channel][timepoint] (reader 'tiff', 'zarr' or '' for both)");
+          pybind11::arg("reader") = std::string(), pybind11::arg("warnings") = pybind11::none(),
+          "The command line's input files: files[channel][timepoint] (reader 'tiff', 'zarr' or '' for both); warnings: a list that gets the warnings");
 
     m.def("pybind11_cluster_plan", &pybind11_cluster_plan, pybind11::arg("workdir"), pybind11::arg("reader"),
           pybind11::arg("files"), pybind11::arg("output_file"), pybind11::arg("voxel_size"),

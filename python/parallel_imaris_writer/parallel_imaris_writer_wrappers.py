@@ -663,11 +663,21 @@ def find_input_files(folders, channel_patterns, reader=None):
     for a folder given twice (under two spellings or through a link too), an entry that matches two
     patterns or channels with different numbers of files; RuntimeError for a folder that cannot be
     read to its end.
+    A warning (warnings.warn, a UserWarning) where by the names a time point may pair files of
+    different ones (equal counts because each channel lacks another file, for example; names cannot
+    prove it), and where the name order is not that of the names' numbers (t10 before t2).
     """
     folders = _folders(folders)
     patterns = _patterns(channel_patterns)
     reader = _reader(reader)
-    return pybind11_find_input_files([_native(f) for f in folders], [_native(p) for p in patterns], reader or '')
+    found = []
+    files = pybind11_find_input_files([_native(f) for f in folders], [_native(p) for p in patterns], reader or '', found)
+    level, frame = 2, sys._getframe(1)      # the warning is for the line that called this module
+    while frame.f_back is not None and frame.f_globals is globals():
+        level, frame = level + 1, frame.f_back
+    for text in found:
+        warnings.warn(text, stacklevel=level)
+    return files
 
 
 def _conversion(folders, channel_patterns, files, reader, voxel_size, block_size, input_bbox, process_block_size,
@@ -710,8 +720,9 @@ def convert_to_ims(file_name, folders=None, channel_patterns=None, files=None, r
     """Convert TIFF or Zarr volumes to one Imaris (.ims) file, as the command line does.
 
     The inputs: folders and channel_patterns (the command line's -F and -P: find_input_files picks
-    and orders the files), or files: a path, a list of paths (the time points of one channel), or
-    files[channel][timepoint] (a leading ~ is the home folder). reader: 'tiff' or 'zarr'; by default from the file names. Every
+    and orders the files, with a UserWarning where the channels may not belong together), or files:
+    a path, a list of paths (the time points of one channel), or files[channel][timepoint] (a
+    leading ~ is the home folder), your own order, whose names are not compared. reader: 'tiff' or 'zarr'; by default from the file names. Every
     input must have the first one's size (unless input_bbox lies inside all of them) and sample
     type (uint8, uint16, uint32 or float32); this is checked before anything is written.
 
@@ -805,6 +816,8 @@ def convert_dataset(data_paths, channel_patterns=('CamA_ch0', 'CamA_ch1', 'CamB_
     written, unless input_bbox lies inside all of them. Two different datasets with the same output
     (a result_dir_name such as '../ims') are refused before any is converted (ValueError naming
     both); one given twice is taken twice, and the second time overwrite applies.
+    A warning (UserWarning) for a dataset whose channels may not belong together, by their names, as
+    in find_input_files; it is converted nevertheless.
 
     Returns the .ims paths, one per dataset (on Windows written with '/', as find_input_files
     gives the inputs): None for a dataset without matching files (with a

@@ -18,6 +18,9 @@ Sections:
               (input_axes from the transpose codec, also inside sharding_indexed); errors (no match, no
               metadata, a truncated chunk, a box outside, inputs of different sizes, mixed orders, ...)
               leave nothing behind
+  pairing     channels that lack different time points (their counts are equal): one warning, and the files
+              are taken in name order, in find_input_files, convert_to_ims, cluster_plan and
+              convert_dataset; none for files=; numbers without leading zeros
   dataset     convert_dataset as PetaKit5D's MATLAB dataset wrapper: the file and path of its command
               line (on Windows written with '/'), overwrite, result_dir_name, TIFF datasets, a missing match (None, a warning), a
               list of datasets and one in two folders, inputs of different sizes refused before any
@@ -774,6 +777,61 @@ def test_convert(tmp):
     raises(ValueError, lambda: piw.convert_to_ims(e, files=[[tf], [tf, tf]]),
            'channels with different numbers of files')
     check(not leftovers(err), f'no file left behind by the refused conversions ({leftovers(err)})')
+
+
+# ---- pairing: channels whose files do not belong together
+
+def test_pairing(tmp):
+    shape = (4, 16, 16)
+    names = {'found': 'find_input_files', 'ims': 'convert_to_ims', 'plan': 'cluster_plan', 'dataset': 'convert_dataset'}
+    for kind in ('tiff', 'zarr'):
+        for lack in (5, 4):
+            # CamA lacks t3 and CamB t5 or t4: the counts are equal, and time point 3 pairs images of different times
+            d = os.path.join(tmp, f'{kind}_{lack}')
+            os.makedirs(d)
+            for cam, lacks in (('CamA', 3), ('CamB', lack)):
+                for t in range(7):
+                    if t != lacks:
+                        v = np.transpose(sample(shape, np.uint16, seed=t), (1, 2, 0))
+                        f = os.path.join(d, f'{cam}_t{t:04d}')
+                        write_zarr(f + '.zarr', v, chunks=(16, 16, 4)) if kind == 'zarr' else write_tiff(f + '.tif', v)
+            args = dict(folders=d, channel_patterns=['CamA', 'CamB'])
+            out, wd = os.path.join(tmp, f'{kind}_{lack}.ims'), os.path.join(tmp, f'wd_{kind}_{lack}')
+            calls = {'found': lambda: piw.find_input_files(**args),
+                     'ims': lambda: piw.convert_to_ims(out, **args),
+                     'dataset': lambda: piw.convert_dataset(d, channel_patterns=('CamA', 'CamB'), zarr_file=kind == 'zarr')}
+            if POSIX:       # (the plan of a time series is not supported on Windows)
+                calls['plan'] = lambda: piw.cluster_plan(wd, **args)
+            for call, run in calls.items():
+                with warnings.catch_warnings(record=True) as w:
+                    warnings.simplefilter('always')
+                    run()
+                text = ' '.join(str(x.message) for x in w)
+                check(len(w) == 1 and w[0].category is UserWarning and w[0].filename == __file__ and
+                      all(s in text for s in ('may not belong together: time point 3 (from 0)', 'CamA_t0004', 'CamB_t0003')),
+                      f'{names[call]}, {kind}: a UserWarning for this file ({[x.filename for x in w]}: {text})')
+            made = [os.path.exists(out), os.path.exists(wd), any(n.endswith('.ims') for _, _, fs in os.walk(d) for n in fs)]
+            check(made == [True, POSIX, True], f'... written: {made}')
+            check(np.array_equal(piw.read_ims(out, timepoint=3), sample(shape, np.uint16, seed=4)) and
+                  np.array_equal(piw.read_ims(out, timepoint=3, channel=1), sample(shape, np.uint16, seed=3)), '... in name order')
+            if lack == 4:
+                # files= is the caller's own order: not compared, and no warning
+                files = [[os.path.join(d, f'{c}_t{t:04d}.{"tif" if kind == "tiff" else "zarr"}') for t in ts]
+                         for c, ts in (('CamA', (6, 0, 1, 2)), ('CamB', (0, 1, 2, 6)))]
+                with warnings.catch_warnings(record=True) as w:
+                    warnings.simplefilter('always')
+                    piw.convert_to_ims(out, files=files)
+                check(not w and np.array_equal(piw.read_ims(out), sample(shape, np.uint16, seed=6)) and
+                      np.array_equal(piw.read_ims(out, channel=1), sample(shape, np.uint16, seed=0)), 'files= in another order: as given, silent')
+    d = os.path.join(tmp, 'unpadded')
+    os.makedirs(d)
+    for t in range(11):
+        open(os.path.join(d, f'CamA_t{t}.tif'), 'wb').close()
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter('always')
+        found = piw.find_input_files(d, 'CamA')
+    check(len(w) == 1 and 'CamA_t10.tif (10) comes before' in str(w[0].message) and len(found[0]) == 11,
+          f'numbers without leading zeros: a warning ({[str(x.message) for x in w]})')
 
 
 # ---- dataset: convert_dataset, the MATLAB dataset wrapper's behaviour
@@ -2165,7 +2223,7 @@ def test_cluster(tmp):
     check(sum(right) == 40, f'tasks of two plans in two threads: {sum(right)} of 40 files hold their own voxels')
 
 
-SECTIONS = [('cli', test_cli), ('convert', test_convert), ('dataset', test_dataset), ('axes', test_axes),
+SECTIONS = [('cli', test_cli), ('convert', test_convert), ('pairing', test_pairing), ('dataset', test_dataset), ('axes', test_axes),
             ('roundtrip', test_roundtrip), ('layout', test_layout), ('golden', test_golden),
             ('threads', test_threads), ('progress', test_progress),
             ('metadata', test_metadata), ('small_float32', test_small_float32), ('locale', test_locale),

@@ -864,6 +864,12 @@ if(PIW_BUILD_TESTS)
     target_include_directories(inputsTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
     set_tests_properties(inputs PROPERTIES TIMEOUT 600)
 
+    # Channels whose files do not belong together, by their names (src/pairing.cpp). Links the core like apiEquivalence.
+    piw_add_test(pairing tests/pairingtest.cpp LIBS ${PIW_LINK_LIBRARIES})
+    target_sources(pairingTest PRIVATE $<TARGET_OBJECTS:piw_core>)
+    target_include_directories(pairingTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
+    set_tests_properties(pairing PROPERTIES TIMEOUT 300)
+
     # A call that runs out of memory (one allocation after the other fails) returns an error, leaves nothing open and
     # works when called again: readIms, writeVolumes and, not on Windows, the cluster steps. Links the core like apiEquivalence.
     piw_add_test(memory tests/memorytest.cpp LIBS ${PIW_LINK_LIBRARIES})

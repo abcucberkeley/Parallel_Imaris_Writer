@@ -135,8 +135,8 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
   - uint32 values from 4294967168 up: 0 in the reduced levels (x86-64); chunks stored at their raw size: h5py,
     Imaris and 1.4.0's `read_ims` misread them, 1.5.0's reads them right;
   - wrong `ColorRange`: float32 of 0 to 1 (0 to 0), with NaN or infinities; values above 2147483647.
-- Up to 1.4.0 some float32 and uint32 images hung (+inf, masks of 1.0), thin, long ones crashed (SIGFPE, x86-64),
-  and `read_ims` gave zeros for chunks lost by a damaged chunk index.
+- Channels that lack different time points, by their names: only a `WARNING:` line (Python: `UserWarning`), as
+  for `t10` before `t2`; check the files it names. Never for `files=`. Through 1.5.0: silently mispaired.
 - 3-D only; `uint8`, `uint16`, `uint32`, `float32`; no RGB TIFFs; `-C` splits a TIFF along Z only. The
   single-file cluster steps need a shared POSIX file system and are not on Windows, where paths are written with `/`.
 - Exit status: 0 done; 1 any error (one `ERROR:` line on stderr); 2 a subcommand's usage error (`usage:`,

@@ -16,6 +16,7 @@
 #include "monoclaim.h"
 #include "monoidx.h"
 #include "piwfile.h"
+#include "pairing.h"
 #include "processlock.h"
 #include "zarr.h"
 #include "parallelreadzarr.h"
@@ -1070,6 +1071,8 @@ static int doSetup(int argc,char** argv){
     for(int c=0;c<m.nC;c++) if(perCh[(size_t)c].empty()){ fprintf(stderr,"no .zarr matching '%s' in %s\n",pats[(size_t)c].c_str(),folder.c_str()); return 1; }
     m.nT=(int)perCh[0].size();
     for(int c=0;c<m.nC;c++) if((int)perCh[c].size()!=m.nT){ fprintf(stderr,"channel '%s' has %zu timepoints, expected %d\n",pats[c].c_str(),perCh[c].size(),m.nT); return 1; }
+    std::vector<std::string> warnings; piw::detail::checkPairing(pats,perCh,warnings);
+    for(const std::string& w:warnings) fprintf(stderr,"WARNING: %s\n",w.c_str());
     m.zarrs.resize((size_t)m.nC*m.nT); for(int c=0;c<m.nC;c++)for(int t=0;t<m.nT;t++) m.zarrs[(size_t)c*m.nT+t]=perCh[c][t];
     s=readInputs(m); if(!s.ok()) return fail(s);
     m.vox[0]=m.vox[1]=m.vox[2]=0.108f;   // the single-node converter's default

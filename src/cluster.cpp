@@ -442,11 +442,11 @@ std::string seriesManifest(const piw::ConvertOptions& co,const uint64_t size[3],
 Status planValidated(const piw::ClusterPlanOptions& o,piw::ClusterPlan* plan){
     const std::string wd=absPath(trimSlash(o.workdir));
     if(o.kind!="series"&&o.kind!="tiles") return Status(Code::InvalidArgument,"unknown plan kind '"+o.kind+"' (expected series or tiles)");
-    piw::ConvertOptions co=o.convert;
+    piw::ConvertOptions co=o.convert; std::vector<std::string> warnings;
     if(co.reader!="tiff"&&co.reader!="zarr") return Status(Code::InvalidArgument,"Reader type \""+co.reader+"\" is not a supported reader type.");
     if(co.files.empty()){
         if(o.folders.empty()||o.patterns.empty()) return Status(Code::InvalidArgument,"plan needs input folders and channel patterns (or the files)");
-        Status s=piw::findInputFiles(o.folders,o.patterns,co.reader,co.files); if(!s.ok()) return s;
+        Status s=piw::findInputFiles(o.folders,o.patterns,co.reader,co.files,warnings); if(!s.ok()) return s;
     }
     if(co.channelNames.empty()&&o.patterns.size()==co.files.size()) co.channelNames=o.patterns;   // as the command line
     for(std::vector<std::string>& ch:co.files) for(std::string& f:ch) f=absPath(f);
@@ -516,7 +516,7 @@ Status planValidated(const piw::ClusterPlanOptions& o,piw::ClusterPlan* plan){
         }
         ms=imscore::writeFileAtomic(mp,text.data(),text.size()); if(!ms.ok()) return Status(Code::WriteFailed,ms.message);
     }
-    if(plan){ PlanFile pf; s=readPlanFile(wd,pf); if(!s.ok()) return s; *plan=planOf(pf); }
+    if(plan){ PlanFile pf; s=readPlanFile(wd,pf); if(!s.ok()) return s; *plan=planOf(pf); plan->warnings.swap(warnings); }
     return Status();
 }
 

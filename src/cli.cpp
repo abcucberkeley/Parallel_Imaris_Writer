@@ -324,7 +324,11 @@ struct ConversionArgs {
     const char* outputDir = NULL;                      // -o, -n
     const char* outName = NULL;
     std::vector<std::pair<int, std::string> > extra;   // a subcommand's own long options: (index, value)
+    std::vector<std::string> warnings;                 // findInputFiles's, which readConversion printed
 };
+void printWarnings(const std::vector<std::string>& aWarnings){
+    for(size_t i = 0; i < aWarnings.size(); ++i) fprintf(stderr, "WARNING: %s\n", aWarnings[i].c_str());
+}
 // A subcommand's own long option.
 struct ExtraOption {
     const char* name;
@@ -475,8 +479,9 @@ int readConversion(int argc, char** argv, ConversionArgs& aArgs, const std::vect
     vOptions.reader = reader;
 
     // Files and patterns: files[channel][timepoint], sorted by name
-    piw::Status vStatus = piw::findInputFiles(folders, patternList, reader, vOptions.files);
+    piw::Status vStatus = piw::findInputFiles(folders, patternList, reader, vOptions.files, aArgs.warnings);
     if(!vStatus.ok()) return cliExitCode(vStatus);
+    printWarnings(aArgs.warnings);
     const uint64_t nChannels = vOptions.files.size();
     const uint64_t nTimepoints = vOptions.files[0].size();
     if(channelsString && channels != nChannels){
@@ -571,7 +576,9 @@ int convertToImaris(int argc, char **argv)
     const char* vTiming = getenv("PIW_TIMING");
     if(vTiming && !strcmp(vTiming, "1")) vCallbacks.timing = TimingCallback;
 
-    return cliExitCode(piw::convert(vOptions, vCallbacks));
+    const piw::Status vStatus = piw::convert(vOptions, vCallbacks);
+    if(vStatus.ok()) printWarnings(vArgs.warnings);   // once more: a long run's output hides the first ones
+    return cliExitCode(vStatus);
 }
 
 void printPlanUsage(FILE* aOut)

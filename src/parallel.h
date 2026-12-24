@@ -111,6 +111,7 @@ struct ClusterPlan {
     // series: the conversion's axes (ConvertOptions's; a task's processBlock is along the input's axes)
     InputAxes inputAxes = InputAxes::YXZ;
     bool xOnImarisX = false;
+    std::vector<std::string> warnings;       // clusterPlan with folders and patterns: findInputFiles's
 };
 // Checks the options and every input (sample type, shape, bounding box: as convert() does) before anything is
 // written, then writes <workdir>/manifest.json. A workdir that already holds this same plan is kept as it is.
