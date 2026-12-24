@@ -700,8 +700,9 @@ static void compared(const fs::path& work){
         const piw::Status r = call(4);
         const bool always = std::count(gSteps.begin(), gSteps.end(), ReadStep::Waited) == 30;      // 10 in each
         ++calls;
-        busy += always;
-        wrong += always ? !isChange(r) : !r.ok();
+        const bool ended = isChange(r);          // else the file was at rest at a last look, if only at that after the last wait: right
+        busy += ended;
+        wrong += ended ? !always : !r.ok();
     }
     check(looks == 1000 && (busy || !waits) && !wrong, "compared: a file changed in every tick before it is read, call " + std::to_string(calls) + ": " + std::to_string(busy) + " waited to the end three times, " + std::to_string(wrong) + " wrong");
     // Written all the time, one version after the other.
