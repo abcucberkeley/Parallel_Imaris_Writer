@@ -133,16 +133,16 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
   - cluster steps: inputs changed after `plan`, two `finish` at once, a done task rerun and killed, tiled Zarrs
     unlike the first, another command writing `output.ims`, tasks of two plans in two threads;
   - uint32 values from 4294967168 up: 0 in the reduced levels (x86-64); chunks stored at their raw size: h5py,
-    Imaris and 1.4.0's `read_ims` misread them, 1.5.0's reads them right;
+    Imaris and 1.4.0's `read_ims` misread them, 1.5.0's does not;
   - wrong `ColorRange`: float32 of 0 to 1 (0 to 0), with NaN or infinities; values above 2147483647.
 - Channels that lack different time points, by their names: only a `WARNING:` line (Python: `UserWarning`), as
   for `t10` before `t2`; check the files it names. Never for `files=`. Through 1.5.0: silently mispaired.
-- 3-D only; `uint8`, `uint16`, `uint32`, `float32`; no RGB TIFFs; `-C` splits a TIFF along Z only. The
-  single-file cluster steps need a shared POSIX file system and are not on Windows, where paths are written with `/`.
+- 3-D only; `uint8`, `uint16`, `float32`, `uint32` (Imaris Viewer opens none); no RGB TIFFs; `-C` splits a TIFF along Z
+  only. The single-file cluster steps need a shared POSIX file system and are not on Windows, where paths take `/`.
 - Exit status: 0 done; 1 any error (one `ERROR:` line on stderr); 2 a subcommand's usage error (`usage:`,
   no `ERROR:`); 3 from `status`, `finish`, `monostatus`, `monofinish` while tasks are missing.
 - Python raises `TypeError` and `ValueError` (arguments, inputs), `FileNotFoundError`, `RuntimeError` (a failed read
-  or write, a `files=` input that is missing, no memory, a file changed meanwhile: not on Windows), `OSError` (the
+  or write, a missing `files=` input, no memory, a file changed meanwhile: not on Windows), `OSError` (the
   final rename) and `KeyboardInterrupt` (Ctrl-C).
 
 ## Work on it
