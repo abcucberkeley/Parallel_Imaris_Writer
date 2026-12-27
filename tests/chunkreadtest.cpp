@@ -840,6 +840,8 @@ static bool imsOf(const std::string& path, uint16_t value, std::string& bytes){
 #if defined(__linux__)
 static ReadStep gOn;                            // stepOn runs gChange at each of these steps
 static void stepOn(ReadStep s){ gSteps.push_back(s); if(s == gOn) gChange(); }
+static std::function<void()> gWhenOpen;         // stepBusy runs it at each opening, and gChange after each wait and closing
+static void stepBusy(ReadStep s){ gSteps.push_back(s); if(s == ReadStep::Opened) gWhenOpen(); if(s == ReadStep::Waited || s == ReadStep::Closed) gChange(); }
 #endif
 #if defined(__linux__)
 // Whether a file's times come from this machine's clock: then a read waits for the clock's next step where it has to. A
@@ -857,6 +859,12 @@ static struct stat asked(const std::string& path){
     const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if(fd >= 0){ if(fstat(fd, &s) != 0) std::memset(&s, 0, sizeof s); close(fd); }
     return s;
+}
+// Whether a file's last change is in the current tick of the clock: another one may still get the same time.
+static bool inThisTick(const std::string& path){
+    struct stat s;
+    struct timespec now;                         // read after the times, as the library does
+    return stat(path.c_str(), &s) == 0 && clock_gettime(CLOCK_REALTIME_COARSE, &now) == 0 && s.st_ctim.tv_sec == now.tv_sec && s.st_ctim.tv_nsec == now.tv_nsec;
 }
 static bool sameTimes(const struct stat& a, const struct stat& b){
     return a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec && a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec;
@@ -936,7 +944,8 @@ static void compared(const fs::path& work){
     // an error too, though nothing changes from the opening to the closing. A try that comes a tick later finds the file
     // at rest and is right, so this goes on until all three had to wait to the end. Where a change after a look at the
     // times always gets a new time (Linux 6.13), a read hardly ever has to wait, and on network storage it never does: there
-    // every call must end right.
+    // every call must end right. A call that ends right found the file at rest at the last look of its last try: right after it,
+    // when the file is open, its last change is not in the current tick any more.
     int looks = 0, shared = 0;
     for(int i = 0; i < 1000; ++i){
         struct stat first, second;
@@ -949,9 +958,11 @@ static void compared(const fs::path& work){
     std::printf("  compared: 1000 times two changes with a look at the times in between, %d with the same time%s\n", shared,
                 !shared ? ": this file system gives each its own, so a read need not wait for the clock" : here ? "" : ": the server's clock, for which a read does not wait");
     int busy = 0, calls = 0, wrong = 0;
-    t.step = [](ReadStep s){ gSteps.push_back(s); if(s == ReadStep::Waited || s == ReadStep::Closed) gChange(); };
+    bool moving = false;                         // at the last opening
+    gWhenOpen = [&]{ moving = here && inThisTick(file); };
+    t.step = stepBusy;
     const bool waits = here && shared;
-    while(calls < 500 && !(busy && waits)){
+    while(calls < 500 && !(busy >= 5 && waits)){   // five, since the first error says nothing of a fault that not every such call has
         writeAt(file, 0, v3.substr(0, 1));
         gSteps.clear();
         const piw::Status r = call(4);
@@ -959,7 +970,7 @@ static void compared(const fs::path& work){
         ++calls;
         const bool ended = isChange(r);          // else the file was at rest at a last look, if only at that after the last wait: right
         busy += ended;
-        wrong += ended ? !always : !r.ok();
+        wrong += ended ? !always : !r.ok() || moving;
     }
     check(looks == 1000 && (busy || !waits) && !wrong, "compared: a file changed in every tick before it is read, call " + std::to_string(calls) + ": " + std::to_string(busy) + " waited to the end three times, " + std::to_string(wrong) + " wrong");
     // Written all the time, one version after the other.
