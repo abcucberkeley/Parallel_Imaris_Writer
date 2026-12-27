@@ -359,7 +359,14 @@ static int engineThreads(){   // Linux; 0 elsewhere
         char name[64] = {0};
         if(FILE* f = std::fopen((e.path()/"comm").string().c_str(), "r")){ if(!std::fgets(name, sizeof name, f)) name[0] = 0; std::fclose(f); }
         name[std::strcspn(name, "\n")] = 0;
-        if(!std::strcmp(name, "piw-engine") || !std::strcmp(name, "piw-write")) ++n;   // not the helper "piw-writeback"
+        if(std::strcmp(name, "piw-engine") && std::strcmp(name, "piw-write")) continue;   // not the helper "piw-writeback"
+        // One that is ending does not count: on a busy machine it can stay in the list for more than a second after its join().
+        char line[256] = {0};
+        if(FILE* f = std::fopen((e.path()/"stat").string().c_str(), "r")){ if(!std::fgets(line, sizeof line, f)) line[0] = 0; std::fclose(f); }
+        const char* const rest = std::strrchr(line, ')');   // "<id> (<name>) <state> <5 numbers> <flags> ..."
+        unsigned long flags = 0;
+        if(!rest || std::sscanf(rest + 1, " %*c %*d %*d %*d %*d %*d %lu", &flags) != 1) continue;   // gone
+        n += !(flags & 4);   // PF_EXITING
     }
 #endif
     return n;
