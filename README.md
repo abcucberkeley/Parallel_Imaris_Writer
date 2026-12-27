@@ -258,7 +258,7 @@ The converter finds its inputs by matching a file-name pattern inside one or mor
 - Conversions whose input was replaced or cut short while they ran: wrong or missing images.
 - uint32 images with values of 4294967168 or more, written on Linux or Windows: these values can be 0 in the reduced resolution levels. The full resolution is right.
 - Cluster conversions in which an input was written again after `plan`, two `finish` ran at once, a finished task was started again and killed, a tiled Zarr had another size or type than the first, another command wrote to the workdir's `output.ims` before `finish`, or two threads of one Python process ran tasks of two plans.
-- Files with a compressed chunk that is exactly as long as its data (rare, in noisy images): h5py, Imaris and `read_ims` up to 1.4.0 show wrong voxels there. `read_ims` now reads them right, and `verify` does not find them.
+- Files with a compressed chunk that is exactly as long as its data (rare, in noisy images): h5py, the Imaris File Converter and `read_ims` up to 1.4.0 read wrong voxels there. The free Imaris Viewer (checked with 11.1.0) shows them right; Imaris itself was not checked. `read_ims` now reads them right, and `verify` does not find them.
 - float32 images of small values, such as 0 to 1, or with NaN, infinities or no-data values, and uint32 and float32 images with values above 2147483647: the display range can be wrong. The voxels are right.
 
 ### Options
