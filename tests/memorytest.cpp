@@ -425,7 +425,7 @@ static void openAs(Opened how){
 #ifdef __linux__
     piw::detail::ReadWatchTest& t = piw::detail::gReadWatchTest;
     t.everyFile = how != PLAIN;
-    t.settled = how == WATCHED_NEW ? 3600 : 0;
+    t.settled = how == WATCHED_NEW ? 3600 : -1;   // not 0: a file's times may be in the next second already (chunkreadtest.cpp's kNow)
     t.asked = t.taken = 0;
 #else
     (void)how;
