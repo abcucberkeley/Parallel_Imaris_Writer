@@ -151,8 +151,8 @@ PIW_API Status findInputFiles(const std::vector<std::string>& folders, const std
                               std::vector<std::vector<std::string> >& files) noexcept;
 
 // Writes options.outputFile. The inputs' sample type is the file's: uint8, uint16, uint32 or
-// float32 with one sample per pixel (Unsupported for any other: signed, float16/64, 64-bit, bool,
-// complex, RGB). Every input file is checked (sample type, shape; Zarr: 3-D; with a bounding box,
+// float32 (Imaris Viewer opens no uint32 file) with one sample per pixel (Unsupported for any other:
+// signed, float16/64, 64-bit, bool, complex, RGB). Every input file is checked (sample type, shape; Zarr: 3-D; with a bounding box,
 // that it contains the box) before the output is created. The file is written as
 // "<outputFile>.partial" in the same folder; once it is complete and closed, and (with
 // options.verify) verifyIms found it complete with the expected size, sample type, time points and

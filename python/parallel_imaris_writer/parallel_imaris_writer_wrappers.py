@@ -382,7 +382,9 @@ def write_ims(file_name, data, voxel_size=None, block_size=None, order='C', num_
     memory layout: arrays are read in place whatever their layout (a (z, y, x) C-contiguous
     array without a copy, an F-contiguous or strided one as its C-contiguous copy would be), and
     only arrays in the other byte order, unaligned ones and ones with negative strides are copied.
-    uint8, uint16, uint32 or float32; other types raise TypeError.
+    uint8, uint16, uint32 or float32; other types raise TypeError. Imaris Viewer (11.1.0) opens no
+    uint32 file: for images to look at in Imaris pass data.astype(np.float32) (whole numbers up to
+    16,777,216 stay exact), or uint16 where the values fit.
     Imaris X is the image's y, Imaris Y its x and Imaris Z its z (as the command line writes
     every image); x_on_imaris_x=True puts its x on Imaris X and its y on Imaris Y (read such a
     file back with x_on_imaris_x=True too).
@@ -724,7 +726,8 @@ def convert_to_ims(file_name, folders=None, channel_patterns=None, files=None, r
     a path, a list of paths (the time points of one channel), or files[channel][timepoint] (a
     leading ~ is the home folder), your own order, whose names are not compared. reader: 'tiff' or 'zarr'; by default from the file names. Every
     input must have the first one's size (unless input_bbox lies inside all of them) and sample
-    type (uint8, uint16, uint32 or float32); this is checked before anything is written.
+    type (uint8, uint16, uint32 or float32; Imaris Viewer opens no uint32 file, see write_ims); this
+    is checked before anything is written.
 
     voxel_size, block_size, process_block_size: three values in the order's axis order, (dz, dy,
     dx) by default, or a mapping with the keys 'x', 'y' and 'z'. voxel_size defaults to 0.108 for

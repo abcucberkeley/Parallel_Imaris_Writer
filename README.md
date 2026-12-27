@@ -61,7 +61,7 @@ Or with pip in `python/`: `pip wheel . --no-deps -w dist` (on Mac with `CC=gcc-1
 
 ### Conventions
 
-**Types.** uint8, uint16, uint32 and float32. Imaris Viewer 11.1.0 does not open uint32 files (Imaris File Converter reads them): for images to look at in Imaris pass `im.astype(np.float32)`, or uint16 where the values fit. Arrays of any other type raise `TypeError` (convert them with `astype` first); input files of another type raise `ValueError` before anything is written.
+**Types.** uint8, uint16, uint32 and float32. Imaris Viewer 11.1.0 does not open uint32 files (Imaris File Converter reads them): for images to look at in Imaris pass `im.astype(np.float32)` (exact up to 16,777,216), or uint16 where the values fit. Arrays of any other type raise `TypeError` (convert them with `astype` first); input files of another type raise `ValueError` before anything is written.
 
 **Axes.** `order` names the axes of arrays and of every per-axis value; it does not ask for a memory layout (any layout is read in place and means the same). By default **Imaris X is the image's y**, Imaris Y its x and Imaris Z its z, as in every file the command line and PetaKit5D's MATLAB wrapper write; `x_on_imaris_x=True` (on `write_ims`, `convert_to_ims`, `convert_dataset` and `cluster_plan`) puts the image's x on Imaris X instead. Read such a file with `x_on_imaris_x=True` too (`read_ims`, `ims_info`).
 
