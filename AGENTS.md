@@ -126,15 +126,9 @@ Tests only: `PIW_ENGINE` (`iw`: ImarisWriter for every type), `PIW_ENGINE_IO` (`
   its slices (through 1.3.1: only the first).
 - float32: NaN, infinities and no-data values such as -3.4e38 stay in the voxels; display limits (`HistogramMin`,
   `HistogramMax`, `ColorRange`) are finite, with 3+ decimals.
-- Files of 1.4.0 and earlier can be wrong despite exit status 0; convert again (README, "older files"):
-  - from Linux or a Mac to a full (or over quota) SMB mount: data missing, which `verify` can miss;
-  - `-B` on TIFFs not of the first's width and height (1.2.0 on), inputs changed during a run: wrong voxels;
-    Python's `files='~/...'` of a (z, y, x) Zarr (1.2.0 on): swapped axes;
-  - cluster steps: inputs changed after `plan`, two `finish` at once, a done task rerun and killed, tiled Zarrs
-    unlike the first, another command writing `output.ims`, tasks of two plans in two threads;
-  - uint32 values from 4294967168 up: 0 in the reduced levels (x86-64); chunks stored at their raw size: h5py,
-    Imaris and 1.4.0's `read_ims` misread them, 1.5.0's does not;
-  - wrong `ColorRange`: float32 of 0 to 1 (0 to 0), with NaN or infinities; values above 2147483647.
+- Files of 1.4.0 and earlier can be wrong despite exit status 0, which `verify` can miss: among others from full SMB
+  mounts, `-B` on TIFFs of different sizes, inputs changed meanwhile and some cluster runs, the top uint32 values,
+  and `ColorRange` of some float32 images. "Do not trust these older files" in `README.md` lists all: convert again.
 - Channels that lack different time points, by their names: only a `WARNING:` line (Python: `UserWarning`), as
   for `t10` before `t2`; check the files it names. Never for `files=`. Through 1.5.0: silently mispaired.
 - 3-D only; `uint8`, `uint16`, `float32`, `uint32` (Imaris Viewer opens none); no RGB TIFFs; `-C` splits a TIFF along Z
@@ -200,7 +194,7 @@ PYTHONPATH=python python python/tests/test_python.py
 
 | Tests | Need | Run, after changes to |
 |---|---|---|
-| the long matrices | 3 to 4 min each | `PIW_ENGINETEST_LONG=1`, `ctest -R engine`: `src/engine.cpp`; `PIW_MEMORYTEST_LONG=1`, `ctest -R memory`: error paths |
+| the long matrices | 3 to 4 min each | `PIW_ENGINETEST_LONG=1`, `ctest -R engine`: `src/engine.cpp`; `PIW_MEMORYTEST_LONG=1`, `ctest -R memory`: error paths; both before a release |
 | sanitizers | a fresh build folder, `-DPIW_SANITIZE=address` or `thread`, `-DCMAKE_BUILD_TYPE=RelWithDebInfo` | the suite: threads, buffers or error paths |
 | the finisher at scale | disk for a sparse file of the raw size | `monoScaleTest` with a size (`tests/monoscaletest.cpp`): `src/mono.cpp` |
 | many machines | a shared POSIX file system, a job system | the README's cluster examples: claims, staging or the finish |
@@ -236,6 +230,7 @@ PYTHONPATH=python python python/tests/test_python.py
 - A release: a tag `vX.Y.Z`; a GitHub release with the three systems' release folders, from the maintainers'
   builds; wheels on PyPI, which a maintainer uploads: Linux and Windows from a `wheels.yml` run of the release
   commit, macOS from the maintainers' builds (macOS 13 or newer).
+- Before the tag, on the exact commit that gets it: the suite and both long matrices ("Tests that CI does not run").
 - Wheels from a clone: `cibuildwheel python --output-dir wheelhouse` (Linux: Docker or Podman; about 10 min on 4
   cores; `CIBW_BUILD=cp312-*` for one Python).
 
