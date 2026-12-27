@@ -955,15 +955,25 @@ static int openDescriptors(){
     for(int fd = 0; fd < 1024; ++fd) n += fcntl(fd, F_GETFD) != -1;
     return n;
 }
-// bad_alloc by name, or, where it came in a callback of HDF5, which must not throw, the check that cannot read the file.
+// bad_alloc by name, also where it came in a callback of HDF5, which must not throw: never a file that is not complete.
 static bool outOfMemory(const piw::Status& s){
-    return s.message.find("bad_alloc") != std::string::npos || s.message.find("The written file is not complete: ") == 0;
+    return s.code == piw::Code::Internal && s.message.find("bad_alloc") != std::string::npos;
+}
+// The file of a conversion that did without the memory (a thread's, or read-ahead) must be the one of a conversion that had it.
+static void sameFile(const fs::path& whole, const fs::path& file, const std::string& what){
+    ImsCompareReport report;
+    ImsCompareOptions options;
+    options.threads = 4;
+    check(imsCompare(whole, file, report, options), what + ": done without the memory, but another file");
 }
 // Each allocation of the engine's threads, one a conversion. float32 has the histograms' chains (enginechains.h) too.
 template<class T> static void threadAllocationTests(const fs::path& work){
     const Dims d = {{500, 400, 90}};
     const std::vector<T> v = makeVolume<T>(d, Data::Noise, 3);
-    const fs::path out = work/"alloc.ims", partial = work/"alloc.ims.partial";
+    const fs::path out = work/"alloc.ims", partial = work/"alloc.ims.partial", whole = work/"whole.ims";
+    Watch none;
+    const piw::Status reference = writeSame<T>(whole.string(), d, 1, 1, {{64, 64, 64}}, v.data(), callbacksFor(none));
+    check(reference.ok(), "the file to compare with: " + reference.message);
     for(const std::string mode : {"buffered", "direct"}){
         setenv("PIW_ENGINE_IO", mode.c_str(), 1);
         piw::detail::engineProbe().workers = 6;
@@ -980,7 +990,7 @@ template<class T> static void threadAllocationTests(const fs::path& work){
             gFailAllocation = 0;
             tMayFail = true;
             if(s.ok()) ++survived; else { ++failed; survived = 0; }
-            // one the standard library or the engine can do without (a thread's) may pass unseen
+            if(s.ok() && threw) sameFile(whole, out, mode + ", allocation " + std::to_string(n));
             check(s.ok() || (threw && outOfMemory(s) && !fs::exists(out) &&
                              !fs::exists(partial) && noThreadLeft()), mode + ", allocation " + std::to_string(n) + ": " + s.message);
             check(openDescriptors() == descriptors, mode + ", allocation " + std::to_string(n) + ": " + std::to_string(openDescriptors() - descriptors) + " files left open");
@@ -990,12 +1000,13 @@ template<class T> static void threadAllocationTests(const fs::path& work){
         check(failed > 20, mode + ": too few failed allocations");
     }
     unsetenv("PIW_ENGINE_IO");
+    fs::remove(whole);
 }
 static void allocationTests(const fs::path& work){
     std::printf("[failed allocations]\n");
     threadAllocationTests<uint16_t>(work);
     threadAllocationTests<float>(work);
-    const fs::path out = work/"alloc.ims", partial = work/"alloc.ims.partial";
+    const fs::path out = work/"alloc.ims", partial = work/"alloc.ims.partial", first = work/"whole.ims";
     // the end by itself: the structure, the check, the rename. Nothing stays open in HDF5, which would write to the
     // file again at the exit.
     // Enough chunks for an index of two levels, which the check reads ahead with threads of its own.
@@ -1006,7 +1017,7 @@ static void allocationTests(const fs::path& work){
     count.cancel = volumeEnds;
     const piw::Status whole = writeSame<uint16_t>(out.string(), empty, 1, 1, {{1024, 1024, 40}}, zeros.data(), count);
     check(whole.ok() && dry.polls > 1, "the empty image: " + whole.message);
-    fs::remove(out);
+    if(whole.ok()) fs::rename(out, first);
     const ssize_t before = openHandles();
     int descriptors = openDescriptors();
     int failed = 0, survived = 0;
@@ -1026,12 +1037,14 @@ static void allocationTests(const fs::path& work){
         if(s.ok()) ++survived; else { ++failed; survived = 0; }
         closed = closed && openHandles() == before;
         check(s.ok() ? fs::exists(out) : threw && outOfMemory(s) && !fs::exists(out) && !fs::exists(partial) && noThreadLeft(), "allocation " + std::to_string(n) + " of the end: " + s.message);
+        if(s.ok() && threw) sameFile(first, out, "allocation " + std::to_string(n) + " of the end");
         const int left = openDescriptors() - descriptors;
         check(left == 0, "allocation " + std::to_string(n) + " of the end: " + std::to_string(left) + " files left open");
         descriptors += left;
         fs::remove(out);
     }
     std::printf("  the end: %d conversions ended by a failed allocation\n", failed);
+    fs::remove(first);
     check(failed > 50 && closed, "failed allocations of the end: " + std::to_string(failed) + (closed ? "" : ", HDF5 handles left open"));
     piw::detail::engineProbe().workers = 0;
 }

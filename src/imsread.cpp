@@ -363,6 +363,10 @@ void prefetchWorker(Prefetcher* aState){
 const long kNfs = 0x6969;   // NFS_SUPER_MAGIC
 #endif
 
+// Set when the driver could not open or read a file for want of memory. It must not throw through HDF5, which reports such
+// a file as one that it cannot read (verifyImsLocked).
+bool gPrefetchNoMemory = false;
+
 H5FD_t* prefetchOpen(const char* aName, unsigned aFlags, hid_t, haddr_t){
     const int vFd = openToRead(aName, aFlags);
     if(vFd < 0) return NULL;
@@ -380,17 +384,17 @@ H5FD_t* prefetchOpen(const char* aName, unsigned aFlags, hid_t, haddr_t){
         if(gReadWatch && (!(vWatching = startWatching(aName, vFd)) || !takeState(*vWatching, vFd))) throw 0;
         if(fstat(vFd, &vInfo) < 0) throw 0;
         vFile = newDriverFile<PrefetchFile>(vFd, vInfo);
-        if(!vFile) throw 0;
+        if(!vFile) throw std::bad_alloc();
         vFile->watching = vWatching;
         vFile->p = new Prefetcher(vFile->file);
+        return &vFile->file.pub;
     }
-    catch(...){
-        if(vWatching) endWatching(vWatching, vFd);
-        free(vFile);
-        close(vFd);
-        return NULL;
-    }
-    return &vFile->file.pub;
+    catch(const std::bad_alloc&){ gPrefetchNoMemory = true; }
+    catch(...){}
+    if(vWatching) endWatching(vWatching, vFd);
+    free(vFile);
+    close(vFd);
+    return NULL;
 }
 
 herr_t prefetchClose(H5FD_t* aFile){
@@ -442,6 +446,7 @@ herr_t prefetchRead(H5FD_t* aFile, H5FD_mem_t aType, hid_t, haddr_t aAddress, si
         }
         return 0;
     }
+    catch(const std::bad_alloc&){ gPrefetchNoMemory = true; return -1; }
     catch(...){ return -1; }
 }
 
@@ -2007,7 +2012,14 @@ namespace detail {
 // verifyIms for the converter, which holds the library mutex already. The file is its own, and not compared.
 Status verifyImsLocked(const std::string& aFile, ImsVerifyResult& aResult){
     QuietErrors vQuiet;
-    return verifyLocked(aFile, aResult);
+    #ifndef _WIN32
+    gPrefetchNoMemory = false;
+    #endif
+    const Status vStatus = verifyLocked(aFile, aResult);
+    #ifndef _WIN32
+    if(!vStatus.ok() && gPrefetchNoMemory) throw std::bad_alloc();   // not the file's fault
+    #endif
+    return vStatus;
 }
 }
 

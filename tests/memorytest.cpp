@@ -258,7 +258,7 @@ static void sweep(const Sweep& s, Fail kind){
         const std::string what = gCall + ", allocation " + std::to_string(n) + ": ";
         check(r.ok() || threw, what + "an error though none failed: " + r.message);
         check(r.ok() || !r.message.empty(), what + "an error without a message");
-        for(const char* blame : {"invalid ", "changed", "another", "replaced", "cannot be found", "does not have", "differ", "was not placed"})
+        for(const char* blame : {"invalid ", "changed", "another", "replaced", "cannot be found", "does not have", "differ", "was not placed", "is not complete"})
             check(r.message.find(blame) == std::string::npos, what + "the error blames a file or another program: " + r.message);
         const int left = openDescriptors() - descriptors;
         check(left == 0, what + std::to_string(left) + " descriptors left open (" + r.message + ")");

@@ -10,6 +10,7 @@
 #endif
 #include <algorithm>
 #include <cstddef>
+#include <new>
 #include <string>
 
 namespace imsthumb {
@@ -91,6 +92,7 @@ template<class T>
 imscore::Status buildCaught(const std::vector<imscore::Vec3>& levelSizes, const std::vector<Volume<T> >& volumes,
                             const std::vector<imscore::ChannelDisplay>& display, const float extentMax[3], Thumbnail& out){
     try{ return build(levelSizes, volumes, display, extentMax, out); }
+    catch(const std::bad_alloc&){ throw; }   // not a failed write: the caller reports it, as for its own allocations
     catch(const std::exception& e){ return imscore::Status::fail(std::string("thumbnail: ") + e.what()); }
     catch(const char* e){ return imscore::Status::fail(std::string("thumbnail: ") + e); }
     catch(...){ return imscore::Status::fail("thumbnail: unexpected error"); }
