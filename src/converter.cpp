@@ -31,6 +31,7 @@
 #include "blockcopy.h"
 #include "engine.h"
 #include "processlock.h"
+#include "teamend.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -1152,6 +1153,7 @@ Status inspectInputs(const ConvertOptions& aOptions, imsmeta::Metadata& aMetadat
 
 Status convertValidated(const ConvertOptions& aOptions, const Callbacks& aCallbacks, detail::PartPlaces* aPlaces = NULL,
                         detail::PartChunks* aPart = NULL){
+    detail::endTeamWithThread();
     const bool vTiff = aOptions.reader == "tiff";
     const uint64_t channels = aOptions.files.size();
     const uint64_t timepoints = aOptions.files[0].size();
@@ -1586,6 +1588,7 @@ namespace detail {
 // the options, the metadata, every input's sample type and shape, the bounding box. aSize: the
 // output's Imaris X, Y, Z; aMetadata: the metadata the conversion would write.
 Status inspectConversion(const ConvertOptions& aOptions, uint64_t aSize[3], DataType& aType, imsmeta::Metadata& aMetadata){
+    endTeamWithThread();
     try{
         Status vStatus = validate(aOptions);
         if(!vStatus.ok()) return vStatus;

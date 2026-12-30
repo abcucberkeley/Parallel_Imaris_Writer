@@ -846,6 +846,16 @@ if(PIW_BUILD_TESTS)
     target_include_directories(processTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
     set_tests_properties(process PROPERTIES TIMEOUT 600)
 
+    # The OpenMP threads of a thread that ends are joined first (src/teamend.h, which does nothing on other systems).
+    # A test program names the compiler's libgomp and the staged readers the bundled one, so that a test runs with both and
+    # each has its teams. This test needs one for all, as in what is shipped: the bundled one, by DYLD_LIBRARY_PATH.
+    if(APPLE)
+        piw_add_test(teamEnd tests/teamendtest.cpp LIBS ${PIW_LINK_LIBRARIES})
+        target_sources(teamEndTest PRIVATE $<TARGET_OBJECTS:piw_core>)
+        target_include_directories(teamEndTest PRIVATE ${SRC_DIR} ${PIW_INCLUDE_DIRS})
+        set_tests_properties(teamEnd PROPERTIES TIMEOUT 300 ENVIRONMENT "DYLD_LIBRARY_PATH=${ROUNDTRIP_STAGE}")
+    endif()
+
     # The direct engine (src/engine.h) writes ImarisWriter's file but for the chunks' places: its arithmetic, whole
     # files over sizes, blocks, slabs, threads and data, the ways of writing and failed writes. Links the core
     # like apiEquivalence. Reports "skipped" on Windows, where the engine is not built.

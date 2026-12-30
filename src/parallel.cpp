@@ -18,6 +18,7 @@
 #include "piwfile.h"
 #include "pairing.h"
 #include "processlock.h"
+#include "teamend.h"
 #include "zarr.h"
 #include "parallelreadzarr.h"
 #include <atomic>
@@ -62,19 +63,23 @@ static double now(){ return std::chrono::duration<double>(std::chrono::steady_cl
 static std::atomic<bool> forkedHere(false); static pthread_t forkingThread;
 static void inForkedChild(){ forkingThread=pthread_self(); forkedHere=true; }
 static const int forkSeen=pthread_atfork(NULL,NULL,inForkedChild);
+#if defined(__APPLE__) && !defined(__clang__)
+bool piw::detail::leftByFork(){ return forkSeen==0&&forkedHere&&pthread_equal(forkingThread,pthread_self()); }
+#endif
 #endif
 template<class Call> static void withOwnTeam(Call call){
 #ifndef _WIN32
     if(forkSeen==0&&forkedHere&&pthread_equal(forkingThread,pthread_self())){
         const int threads=omp_get_max_threads(); std::exception_ptr error;
         std::thread own;
-        try{ own=std::thread([&]{ try{ omp_set_num_threads(threads); call(); }catch(...){ error=std::current_exception(); } }); }
+        try{ own=std::thread([&]{ piw::detail::endTeamWithThread(); try{ omp_set_num_threads(threads); call(); }catch(...){ error=std::current_exception(); } }); }
         catch(const std::system_error& e){ throw std::runtime_error(std::string("this process was made by fork(), and the thread that this step needs there could not be started: ")+e.what()); }
         own.join();
         if(error) std::rethrow_exception(error);
         return;
     }
 #endif
+    piw::detail::endTeamWithThread();
     call();
 }
 static std::string fmt1(double v){ char b[32]; snprintf(b,sizeof b,"%.1f",v); return b; }
